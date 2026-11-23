@@ -247,6 +247,45 @@ const scenarios = [
     },
   },
   {
+    name: "run-details",
+    state: "seeded",
+    query: "&run=running",
+    async run(page, vp) {
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await page.getByRole("button", { name: "Run details" }).click();
+      await page.getByRole("heading", { level: 1, name: "Run details" }).waitFor();
+      await page.getByText("Exact arguments").waitFor();
+      await scan(page, vp, "run-details");
+      await page.getByRole("group", { name: "Stage" }).getByRole("button", { name: "Resolve" }).click();
+      await page.getByRole("heading", { name: "Resolve chunks" }).waitFor();
+      await page.getByRole("button", { name: "Back to pipeline" }).click();
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+    },
+  },
+  {
+    name: "dropped",
+    state: "seeded",
+    async run(page, vp) {
+      await page.getByRole("button", { name: /^Dropped by scope/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Dropped by scope" }).waitFor();
+      await page.getByText("*.legacy.acme.example").first().waitFor();
+      await scan(page, vp, "dropped");
+      await page.getByRole("group", { name: "Stage" }).getByRole("button", { name: /Check 3, resolve/ }).click();
+      await page.getByText("203.0.113.200/29").first().waitFor();
+      await scan(page, vp, "dropped-resolve");
+    },
+  },
+  {
+    name: "dropped-empty",
+    state: "seeded",
+    query: "&run=none",
+    async run(page, vp) {
+      await page.getByRole("button", { name: /^Dropped by scope/ }).click();
+      await page.getByText("Nothing dropped by scope").waitFor();
+      await scan(page, vp, "dropped-empty");
+    },
+  },
+  {
     name: "switcher",
     state: "seeded",
     async run(page, vp) {

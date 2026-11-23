@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
-import { Activity, AlertCircle, Check, Play } from "lucide-react";
+import { Activity, AlertCircle, ArrowRight, Check, History, Play } from "lucide-react";
 import { Screen } from "../../shell/Screen";
 import { useRun } from "../../state/run";
 import { asAppError, isActiveRun, runProfiles, scopeList, type ProfileName, type ProfileView, type RunView, type ScopeView } from "../../ipc";
@@ -40,7 +40,7 @@ function summaryNote(v: RunView, running: boolean): string {
 }
 
 // While a run is going: results so far, the four stage cards and the live log (pipeline-running).
-function RunningView({ v }: { v: RunView }) {
+function RunningView({ v, onDetails }: { v: RunView; onDetails: (id: number) => void }) {
   const { log, logCount } = useRun();
   const now = useNow(1000);
   const f = funnelOf(v);
@@ -53,7 +53,12 @@ function RunningView({ v }: { v: RunView }) {
     `${PROFILE_LABEL[v.profile]} profile, started ${fmtClock(started)}, ${fmtDur(now - started)} elapsed${v.state === "stopping" ? ", stopping" : v.state === "pausing" ? ", pausing" : ""}`;
   const waiting = v.state === "interrupted" || v.state === "paused";
   return (
-    <Screen title="Pipeline" count={`Run ${v.run_id}`} meta={meta}>
+    <Screen
+      title="Pipeline"
+      count={`Run ${v.run_id}`}
+      meta={meta}
+      actions={<button type="button" className="btn btn-sm" onClick={() => onDetails(v.run_id)}><History {...ic} />Run details</button>}
+    >
       <div className="page">
         <StateBanner v={v} />
         <FailedChunkBanner v={v} />
@@ -84,7 +89,7 @@ function RootRow({ root, view }: { root: string; view: ScopeView }) {
 }
 
 // No run going: pick a profile and start (pipeline.html), the last run and the history.
-function IdleView({ onEditScope, onCustomize }: { onEditScope: () => void; onCustomize: () => void }) {
+function IdleView({ onEditScope, onCustomize, onDetails }: { onEditScope: () => void; onCustomize: () => void; onDetails: (id: number) => void }) {
   const { view: last, history, start } = useRun();
   const [profiles, setProfiles] = useState<ProfileView[] | null>(null);
   const [profile, setProfile] = useState<ProfileName>("default");
@@ -220,6 +225,12 @@ function IdleView({ onEditScope, onCustomize }: { onEditScope: () => void; onCus
                 {last.started_at && last.ended_at ? `, ${fmtDur(last.ended_at - last.started_at)}` : ""}
               </span>
             )}
+            {last && (
+              <>
+                <span className="spacer" />
+                <button type="button" className="btn btn-sm btn-plain" onClick={() => onDetails(last.run_id)}>Run details<ArrowRight {...ic} /></button>
+              </>
+            )}
           </div>
           {last ? (
             <Funnel {...funnelOf(last)} note={summaryNote(last, false)} />
@@ -271,7 +282,9 @@ function IdleView({ onEditScope, onCustomize }: { onEditScope: () => void; onCus
   );
 }
 
-export function PipelineScreen({ onEditScope, onCustomize }: { onEditScope: () => void; onCustomize: () => void }) {
+type Nav = { onEditScope: () => void; onCustomize: () => void; onDetails: (id: number) => void };
+
+export function PipelineScreen({ onEditScope, onCustomize, onDetails }: Nav) {
   const { view } = useRun();
-  return isActiveRun(view) ? <RunningView v={view!} /> : <IdleView onEditScope={onEditScope} onCustomize={onCustomize} />;
+  return isActiveRun(view) ? <RunningView v={view!} onDetails={onDetails} /> : <IdleView onEditScope={onEditScope} onCustomize={onCustomize} onDetails={onDetails} />;
 }

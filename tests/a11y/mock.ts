@@ -7,7 +7,7 @@
 // ?run=done      (default) the last run completed; ?run=none no runs yet; ?run=running run 4 is going
 // ?run=interrupted|paused|queued  run 4 in that state
 import { emit } from "@tauri-apps/api/event";
-import type { ActiveEngagement, Decision, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
+import type { ActiveEngagement, ChunkRow, Decision, DropRow, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
 import type { Hint } from "../../src/ipc/bindings/Hint";
 import type { Kind } from "../../src/ipc/bindings/Kind";
 
@@ -147,6 +147,41 @@ const LOG: [string, LogLine["level"], string][] = [
   ["httpx", "warn", "https://grafana-staging.acme.example no response (timeout)"],
   ["httpx", "error", "Probe chunk 3 failed: exit status 2, retry 1 of 2 in 2 s"],
 ];
+// Dropped by scope for run 3 or 4: 26 at check 2, 11 at check 3, 6 at check 4 (dropped.html).
+const DROPS: DropRow[] = [];
+const W = ["intranet", "vpn", "mail", "ftp", "app", "old-api", "crm", "files", "sso", "backup", "db", "jira", "wiki", "hr", "portal", "admin", "v1", "test", "beta", "media", "cdn", "shop", "api", "dev", "www"];
+W.forEach((w) => DROPS.push({ id: DROPS.length + 1, value: `${w}.legacy.acme.example`, stage: "enumerate", check: 2, reason: "Hostname matches an out-of-scope rule", rule: "*.legacy.acme.example", rule_removed: false, at: now - 3000 + DROPS.length * 7 }));
+DROPS.push({ id: DROPS.length + 1, value: "status.acme.example", stage: "enumerate", check: 2, reason: "Hostname matches an out-of-scope rule", rule: "status.acme.example", rule_removed: false, at: now - 2900 });
+for (let i = 0; i < 11; i++) DROPS.push({ id: DROPS.length + 1, value: `${W[i]}-eu.acme.example → 203.0.113.${200 + (i % 8)}`, stage: "resolve", check: 3, reason: "Resolved IP matches an out-of-scope rule", rule: "203.0.113.200/29", rule_removed: false, at: now - 2400 + i * 30 });
+for (let i = 0; i < 6; i++) DROPS.push({ id: DROPS.length + 1, value: `login.partner.example (redirect from https://${W[i]}.acme.example)`, stage: "probe", check: 4, reason: "Redirect target matches no in-scope rule", rule: null, rule_removed: false, at: now - 1200 + i * 60 });
+
+function details(id: number) {
+  const h = history().find((x) => x.run_id === id) ?? { run_id: id, profile: "default", state: run?.state ?? "running", started_at: now - 41 * 60, ended_at: null, found: 1284, resolved: 891, live: 588, dropped: 42, probed: true };
+  const chunk = (stage: ChunkRow["stage"], seq: number, hosts: number, state: string, attempts: number, out: number, at: number | null): ChunkRow =>
+    ({ stage, seq, hosts, state, attempts, out_count: out, finished_at: at, error: state === "failed" ? "exit status 2" : null });
+  const probe: ChunkRow[] = [[96, "done"], [91, "done"], [0, "failed"], [88, "done"], [94, "done"], [90, "done"], [87, "done"], [0, "running"], [0, "pending"], [0, "pending"]]
+    .map(([out, st], i) => chunk("probe", i + 1, i === 9 ? 67 : 100, st as string, st === "failed" ? 3 : st === "pending" ? 0 : 1, out as number, st === "done" || st === "failed" ? now - 1800 + i * 200 : null));
+  return {
+    engagement: "acme.example",
+    app_version: "0.1.0",
+    details: {
+      run: h,
+      tools: [
+        { stage: "enumerate", tool: "subfinder", version: "2.17.0" },
+        { stage: "resolve", tool: "dnsx", version: "1.3.1" },
+        { stage: "probe", tool: "httpx", version: "1.12.0" },
+      ],
+      args: [
+        { stage: "enumerate", tool: "subfinder", command: "subfinder -silent -json -cs -config <temp config> -pc <temp provider config> -t 10 -timeout 30 -duc -nc" },
+        { stage: "resolve", tool: "dnsx", command: "dnsx -silent -json -a -aaaa -cname -or -r <resolvers, 8> -t 50 -rl 300 -retry 2 -duc -nc" },
+        { stage: "probe", tool: "httpx", command: "httpx -silent -json -probe -sc -title -server -td -ct -cl -rt -ip -cdn -location -ob -p 80,443 -r <resolvers, 8> -t 25 -rl 100 -timeout 10 -duc -nc" },
+      ],
+      chunks: [chunk("enumerate", 1, 1, "done", 1, 1284, now - 2400), chunk("resolve", 1, 1000, "done", 1, 712, now - 2100), chunk("resolve", 2, 284, "done", 1, 179, now - 2000), ...probe],
+      profile_json: JSON.stringify({ name: "default", version: 1, enumerate: { tool: "subfinder", all: false, threads: 10, timeout: 30, rate: 0 }, bruteforce: { enabled: false }, resolve: { tool: "dnsx", threads: 50, rate: 300, retry: 2, records: ["a", "aaaa", "cname"] }, probe: { enabled: true, tool: "httpx", threads: 25, rate: 100, timeout: 10, ports: [80, 443], follow_redirects: false }, chunk: { resolve_size: 1000, probe_size: 100, wait_s: 2, parallel: 2 } }, null, 2),
+    },
+  };
+}
+
 const logLines = (): LogLine[] => LOG.map(([tool, level, msg], i) => ({ t: (now - 600 + i * 20) * 1000, tool, level, msg }));
 const PROFILES: ProfileView[] = [
   { name: "default", label: "Default", hint: "subfinder with default sources, dnsx, then httpx on ports 80 and 443.", kv: [["Sources", "Default (no -all)"], ["Bruteforce", "Off, not available yet"], ["Ports", "80,443"], ["dnsx", "50 threads, 300/s"], ["httpx", "25 threads, 100/s, 10 s timeout"], ["Redirects", "Recorded, never followed"]] },
@@ -292,6 +327,13 @@ export function handler(cmd: string, a: any = {}): unknown {
     case "run_history": return st.active === "e-acme" ? history() : [];
     case "run_log_tail": return logLines();
     case "run_open_log": return null;
+    case "run_details": return details(a.runId);
+    case "run_drops": {
+      if (runParam === "none" && !run) return { rows: [], total: 0, by_stage: [] };
+      const rows = DROPS.filter((d) => a.filter === "all" || d.stage === a.filter).sort((x, y) => y.id - x.id);
+      const by = (st: string) => DROPS.filter((d) => d.stage === st).length;
+      return { rows: rows.slice(a.offset, a.offset + a.limit), total: rows.length, by_stage: [["enumerate", by("enumerate")], ["resolve", by("resolve")], ["probe", by("probe")]] };
+    }
     case "run_start": {
       run = { ...runView(4, "running"), profile: a.profile };
       // The real core streams log batches and state updates; send one of each.

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const APP_MIGRATIONS: &[&str] = &[include_str!("sql/app_v1.sql")];
-pub const ENGAGEMENT_MIGRATIONS: &[&str] = &[include_str!("sql/engagement_v1.sql")];
+pub const ENGAGEMENT_MIGRATIONS: &[&str] = &[include_str!("sql/engagement_v1.sql"), include_str!("sql/engagement_v2.sql")];
 
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)

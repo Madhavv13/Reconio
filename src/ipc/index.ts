@@ -125,3 +125,14 @@ export const onRunLog = (cb: (e: RunLogEvent) => void): Promise<UnlistenFn> => l
  *  bar shows it, including a paused or interrupted run waiting for Resume. */
 export const isActiveRun = (v: RunView | null | undefined) =>
   !!v && ["queued", "running", "pausing", "paused", "stopping", "interrupted"].includes(v.state);
+
+// ---------- run details and drops (RUN-11, SCOPE-05) ----------
+import type { RunDetailsView } from "./bindings/RunDetailsView";
+import type { DropPage } from "./bindings/DropPage";
+import type { DropFilter } from "./bindings/DropFilter";
+export type { RunDetailsView, DropPage, DropFilter };
+export type { DropRow } from "./bindings/DropRow";
+export type { ChunkRow } from "./bindings/ChunkRow";
+export const runDetails = (runId: number) => call<RunDetailsView>("run_details", { runId });
+export const runDrops = (runId: number, filter: DropFilter, offset: number, limit: number) =>
+  call<DropPage>("run_drops", { runId, filter, offset, limit });

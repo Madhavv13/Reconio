@@ -246,8 +246,9 @@ impl RunDb {
 
     pub fn chunk_state(&self, id: i64, state: &str, attempts: u32, error: Option<&str>) -> AppResult<()> {
         self.conn.execute(
-            "UPDATE run_chunk SET state = ?2, attempts = ?3, error = ?4 WHERE id = ?1",
-            params![id, state, attempts, error],
+            "UPDATE run_chunk SET state = ?2, attempts = ?3, error = ?4,
+               finished_at = CASE WHEN ?2 IN ('done', 'failed', 'skipped') THEN ?5 END WHERE id = ?1",
+            params![id, state, attempts, error, db::now()],
         )?;
         Ok(())
     }

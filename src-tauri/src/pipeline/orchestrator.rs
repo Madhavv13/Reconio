@@ -475,7 +475,7 @@ async fn exec_chunk(
     inputs: &[String],
     stats: &Arc<Mutex<ParseStats>>,
     mut make: impl FnMut() -> std::io::Result<(Vec<String>, Option<TempConfig>, Handler)>,
-) -> ChunkEnd {
+) -> (ChunkEnd, u32) {
     let tool = stage.tool();
     let prior = seq.and_then(|s| lock(&ctx.db).chunk_by_seq(ctx.run_id, stage, s).ok().flatten()).map(|(st, _)| st);
     let seq = seq.unwrap_or_else(|| ctx.seq[stage as usize].fetch_add(1, Ordering::Relaxed) + 1);
@@ -513,7 +513,7 @@ async fn exec_chunk(
             Ok(JobEnd { cancelled: true, .. }) => {
                 // Pause or Stop: the chunk goes back to pending; its output so far is kept (§11.4).
                 let _ = lock(&ctx.db).chunk_state(id, "pending", attempt, None);
-                return ChunkEnd::Cancelled;
+                return (ChunkEnd::Cancelled, seq);
             }
             Ok(JobEnd { code: Some(0), .. }) => {
                 let st = lock(stats).clone();
@@ -530,7 +530,7 @@ async fn exec_chunk(
                     ));
                 }
                 ctx.stage(stage, |s| s.chunks_done += 1);
-                return ChunkEnd::Done;
+                return (ChunkEnd::Done, seq);
             }
             Ok(JobEnd { code, .. }) => last_error = format!("exit status {}", code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())),
             Err(e) => last_error = e.to_string(),
@@ -543,7 +543,7 @@ async fn exec_chunk(
                 _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
                 _ = supervisor::cancelled(&mut c) => {
                     let _ = lock(&ctx.db).chunk_state(id, "pending", attempt, None);
-                    return ChunkEnd::Cancelled;
+                    return (ChunkEnd::Cancelled, seq);
                 }
             }
         }
@@ -555,7 +555,7 @@ async fn exec_chunk(
         s.chunks_failed += 1;
         s.error_count += 1;
     });
-    ChunkEnd::Failed
+    (ChunkEnd::Failed, seq)
 }
 
 fn finish_stage(ctx: &Ctx, stage: Stage) {
@@ -615,7 +615,7 @@ async fn enumerate_root(ctx: Arc<Ctx>, seq: Option<u32>, root: String, to_resolv
     let before = lock(&ctx.seen).len();
     let sources = if ctx.profile.enumerate.all { "all sources" } else { "default sources" };
     ctx.say("subfinder", Level::Info, format!("Enumerating {root} with {sources}"));
-    let end = exec_chunk(&ctx, Stage::Enumerate, seq, std::slice::from_ref(&root), &stats, || {
+    let (end, seq) = exec_chunk(&ctx, Stage::Enumerate, seq, std::slice::from_ref(&root), &stats, || {
         let temp = provider_config::write(&ctx.folder, &ctx.keys)?;
         let args = subfinder::args(&ctx.profile, &temp.config, &temp.provider_config);
         let (c, r, tx, st, ta) = (ctx.clone(), root.clone(), to_resolve.clone(), stats.clone(), tally.clone());
@@ -645,6 +645,7 @@ async fn enumerate_root(ctx: Arc<Ctx>, seq: Option<u32>, root: String, to_resolv
             st.lines - st.failures
         };
         let passed = lock(&ctx.seen).len() - before;
+        let _ = lock(&ctx.db).set_chunk_out(ctx.run_id, Stage::Enumerate, seq, found as u32);
         ctx.say("subfinder", Level::Ok, format!(
             "Found {} subdomains for {root} in {}, {} passed check 2",
             fmt_n(found), fmt_dur(db::now() - started), fmt_n(passed as u64)
@@ -795,7 +796,7 @@ async fn resolve_chunk(ctx: Arc<Ctx>, seq: Option<u32>, inputs: Vec<String>, to_
         "Resolve chunk started, {} hosts, {} threads, {}/s",
         fmt_n(inputs.len() as u64), ctx.profile.resolve.threads, ctx.profile.resolve.rate
     ));
-    let end = exec_chunk(&ctx, Stage::Resolve, seq, &inputs, &stats, || {
+    let (end, seq) = exec_chunk(&ctx, Stage::Resolve, seq, &inputs, &stats, || {
         let args = dnsx::args(&ctx.profile);
         let (c, tp, s, ss, ta) = (ctx.clone(), to_probe.clone(), st.clone(), stats.clone(), tally.clone());
         let handler: Handler = Box::new(move |batch: Vec<ToolLine>| {
@@ -834,6 +835,7 @@ async fn resolve_chunk(ctx: Arc<Ctx>, seq: Option<u32>, inputs: Vec<String>, to_
             Ok(())
         });
         let n = lock(&st).resolved;
+        let _ = lock(&ctx.db).set_chunk_out(ctx.run_id, Stage::Resolve, seq, n);
         ctx.say("dnsx", Level::Ok, format!("Resolve chunk done, {} of {} resolved", fmt_n(n as u64), fmt_n(inputs.len() as u64)));
     }
     if let Some(msg) = lock(&tally).summary(3, "host") {
@@ -966,7 +968,7 @@ async fn probe_chunk(ctx: Arc<Ctx>, seq: Option<u32>, inputs: Vec<String>) -> Ve
         ctx.stage(Stage::Probe, |s| s.in_count += inputs.len() as u32);
     }
     ctx.say("httpx", Level::Info, format!("Probe chunk started, {} hosts, ports {}", fmt_n(inputs.len() as u64), ctx.profile.ports()));
-    let end = exec_chunk(&ctx, Stage::Probe, seq, &inputs, &stats, || {
+    let (end, seq) = exec_chunk(&ctx, Stage::Probe, seq, &inputs, &stats, || {
         let args = httpx::args(&ctx.profile);
         let (c, s, ss, ta) = (ctx.clone(), st.clone(), stats.clone(), tally.clone());
         let handler: Handler = Box::new(move |batch: Vec<ToolLine>| {
@@ -1015,6 +1017,7 @@ async fn probe_chunk(ctx: Arc<Ctx>, seq: Option<u32>, inputs: Vec<String>) -> Ve
             ctx.say("httpx", Level::Warn, w);
         }
         let n = lock(&st).responses;
+        let _ = lock(&ctx.db).set_chunk_out(ctx.run_id, Stage::Probe, seq, n);
         ctx.say("httpx", Level::Ok, format!("Probe chunk done, {} responses", fmt_n(n as u64)));
     }
     if let Some(msg) = lock(&tally).summary(4, "item") {

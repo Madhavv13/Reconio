@@ -114,3 +114,36 @@ pub fn run_open_log(state: State<'_, AppState>, run_id: i64) -> Result<()> {
     tauri_plugin_opener::open_path(&path, None::<&str>)
         .map_err(|e| AppError::new(ErrorCode::Io, format!("Could not open the log file: {e}")))
 }
+
+#[derive(serde::Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct RunDetailsView {
+    pub details: crate::pipeline::details::RunDetails,
+    /// Reconio's own version, recorded beside the tools' (RUN-11).
+    pub app_version: String,
+    pub engagement: String,
+}
+
+/// RUN-11: tool versions, exact arguments, chunks and the saved profile of one run.
+#[tauri::command]
+pub fn run_details(app: AppHandle, state: State<'_, AppState>, run_id: i64) -> Result<RunDetailsView> {
+    let (id, folder) = state.active_folder()?;
+    let engagement = state.store().get(&id)?.name;
+    let details = RunDb::open(&folder)?
+        .details(run_id)?
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "That run no longer exists."))?;
+    Ok(RunDetailsView { details, app_version: app.package_info().version.to_string(), engagement })
+}
+
+/// SCOPE-05: one page of what the scope checks dropped in a run.
+#[tauri::command]
+pub fn run_drops(
+    state: State<'_, AppState>,
+    run_id: i64,
+    filter: crate::pipeline::details::DropFilter,
+    offset: u32,
+    limit: u32,
+) -> Result<crate::pipeline::details::DropPage> {
+    let (_, folder) = state.active_folder()?;
+    RunDb::open(&folder)?.drop_page(run_id, filter, offset, limit.min(1000))
+}

@@ -62,7 +62,7 @@ function StopDialog({ v, onClose }: { v: RunView; onClose: () => void }) {
 // The floating pipeline bar (design system: pipebar): each stage with its count, the current
 // stage's progress, the drop count and the run's actions. Shown on every screen while a run is
 // going, paused, interrupted or queued.
-export function PipelineBar() {
+export function PipelineBar({ onDropped }: { onDropped: () => void }) {
   const { view, pause, resume, stop } = useRun();
   const [dialog, setDialog] = useState<null | "stop" | "discard">(null);
   const [busy, setBusy] = useState(false);
@@ -143,10 +143,10 @@ export function PipelineBar() {
         </div>
         <Progress label="Current stage progress" value={value} />
       </div>
-      <span className="label muted row" style={{ gap: 6, whiteSpace: "nowrap" }} title="Dropped by scope this run">
+      <button type="button" className="btn btn-sm btn-plain" style={{ whiteSpace: "nowrap" }} title="Dropped by scope this run" onClick={onDropped}>
         <Ban {...ic} />
         {fmt(dropped)} dropped
-      </span>
+      </button>
       {waiting && (
         <button type="button" className="btn btn-sm" aria-disabled={busy} onClick={() => act(resume, `Run ${view.run_id} resumed.`)}>
           {st === "interrupted" ? <RotateCcw {...ic} /> : <Play {...ic} />}Resume

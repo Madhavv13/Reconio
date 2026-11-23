@@ -61,6 +61,8 @@ pub fn run() {
             run_cmd::run_resume,
             run_cmd::run_chunk_retry,
             run_cmd::run_chunk_skip,
+            run_cmd::run_details,
+            run_cmd::run_drops,
             run_cmd::run_current,
             run_cmd::run_history,
             run_cmd::run_log_tail,

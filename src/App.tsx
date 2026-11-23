@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactElement } from "react";
-import { Activity, Briefcase, Settings as SettingsIcon, Shield } from "lucide-react";
+import { Activity, Ban, Briefcase, Settings as SettingsIcon, Shield } from "lucide-react";
 import { Sidebar, type NavItem } from "./shell/Sidebar";
 import { Screen } from "./shell/Screen";
 import { ErrorBoundary } from "./shell/ErrorBoundary";
@@ -8,6 +8,8 @@ import { RunProvider, useRun } from "./state/run";
 import { PipelineBar } from "./shell/PipelineBar";
 import { PipelineScreen } from "./screens/pipeline/PipelineScreen";
 import { InterruptedDialog } from "./screens/pipeline/RunBanners";
+import { RunDetailsScreen } from "./screens/run-details/RunDetails";
+import { DroppedScreen } from "./screens/dropped/Dropped";
 import { isActiveRun, onboardingDone } from "./ipc";
 import { Onboarding } from "./screens/onboarding/Onboarding";
 import { NewEngagement } from "./screens/engagement-new/NewEngagement";
@@ -16,7 +18,9 @@ import { EngagementSettings } from "./screens/engagement-settings/EngagementSett
 import { Settings } from "./screens/settings/Settings";
 import { fmt } from "./ui/format";
 
-type ScreenId = "pipeline" | "scope" | "engagement" | "settings" | "new";
+type ScreenId = "pipeline" | "run-details" | "dropped" | "scope" | "engagement" | "settings" | "new";
+/** Screens that belong to a sidebar item without being one. */
+const NAV_OF: Partial<Record<ScreenId, ScreenId>> = { "run-details": "pipeline" };
 
 const RUN_WORD: Record<string, string> = { running: "Running", stopping: "Stopping", queued: "Queued", paused: "Paused", pausing: "Pausing", interrupted: "Interrupted" };
 
@@ -26,6 +30,10 @@ function Shell() {
   const [onboarded, setOnboarded] = useState<boolean | null>(null);
   // J1 step 5 and J2: the Pipeline screen, with Run full pipeline as its one primary action.
   const [screen, setScreen] = useState<ScreenId>("pipeline");
+  // The run that Run details and Dropped by scope show; null means the latest.
+  const [pickedRun, setPickedRun] = useState<number | null>(null);
+  const engagementId = active?.engagement.id;
+  useEffect(() => setPickedRun(null), [engagementId]);
 
   useEffect(() => {
     onboardingDone().then(setOnboarded);
@@ -60,6 +68,11 @@ function Shell() {
     : [
         { group: "Run" },
         { id: "pipeline", label: "Pipeline", icon: Activity, count: running && run ? RUN_WORD[run.state] : undefined },
+        { group: "Results" },
+        {
+          id: "dropped", label: "Dropped by scope", icon: Ban,
+          count: run ? fmt(run.stages.reduce((n, x) => n + x.drop_count, 0)) : undefined, countLabel: "dropped",
+        },
         { group: "Engagement" },
         { id: "scope", label: "Scope", icon: Shield, count: active ? fmt(active.rule_count) : undefined, countLabel: active?.rule_count === 1 ? "rule" : "rules" },
         { id: "engagement", label: "Engagement settings", icon: Briefcase },
@@ -72,7 +85,20 @@ function Shell() {
         <NewEngagement onCreated={() => setScreen("pipeline")} onCancel={noEngagement ? undefined : () => setScreen("pipeline")} />
       </Screen>
     ),
-    pipeline: () => <PipelineScreen onEditScope={() => setScreen("scope")} onCustomize={() => setScreen("settings")} />,
+    pipeline: () => (
+      <PipelineScreen
+        onEditScope={() => setScreen("scope")}
+        onCustomize={() => setScreen("settings")}
+        onDetails={(id) => { setPickedRun(id); setScreen("run-details"); }}
+      />
+    ),
+    "run-details": () => {
+      const id = pickedRun ?? run?.run_id;
+      return id == null ? <PipelineScreen onEditScope={() => setScreen("scope")} onCustomize={() => setScreen("settings")} onDetails={() => {}} /> : (
+        <RunDetailsScreen key={id} runId={id} onRun={setPickedRun} onBack={() => setScreen("pipeline")} />
+      );
+    },
+    dropped: () => <DroppedScreen runId={pickedRun} onRun={setPickedRun} onEditScope={() => setScreen("scope")} />,
     scope: () => <ScopeScreen />,
     engagement: () => <EngagementSettings />,
     settings: () => <Settings />,
@@ -84,15 +110,15 @@ function Shell() {
         <Sidebar
           items={nav}
           bottom={bottom}
-          current={current}
-          onSelect={(id) => setScreen(id as ScreenId)}
+          current={NAV_OF[current] ?? current}
+          onSelect={(id) => { setPickedRun(null); setScreen(id as ScreenId); }}
           onNewEngagement={() => setScreen("new")}
         />
       </div>
       <main className="app-main">
         <div className={running && current !== "new" ? "content" : "content no-pipe"}>
           <ErrorBoundary key={current}>{screens[current]()}</ErrorBoundary>
-          {running && current !== "new" && <PipelineBar />}
+          {running && current !== "new" && <PipelineBar onDropped={() => { setPickedRun(null); setScreen("dropped"); }} />}
         </div>
         {/* J3: after a crash, the interrupted run asks to be resumed or discarded. */}
         {run?.state === "interrupted" && active && <InterruptedDialog key={run.run_id} v={run} engagement={active.engagement.name} />}

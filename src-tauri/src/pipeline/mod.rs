@@ -3,6 +3,7 @@
 //! core builds every argument and writes every result (§9.2).
 
 pub mod adapters;
+pub mod details;
 pub mod log;
 pub mod manager;
 pub mod orchestrator;
