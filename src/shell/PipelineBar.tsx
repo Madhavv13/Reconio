@@ -1,12 +1,13 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import gsap from "gsap";
-import { AlertCircle, Ban, Check, Pause, Square } from "lucide-react";
+import { AlertCircle, Ban, Check, Pause, Play, RotateCcw, Square } from "lucide-react";
 import { useRun } from "../state/run";
 import { asAppError, isActiveRun, type RunView, type StageView } from "../ipc";
 import { Dialog } from "../ui/Dialog";
-import { announce } from "../ui/a11y";
+import { announce, keepFocus } from "../ui/a11y";
 import { fmt } from "../ui/format";
 import { Progress, STAGE_NAME, stageOf, stageProgress } from "../screens/pipeline/parts";
+import { DiscardDialog, stoppedStage } from "../screens/pipeline/RunBanners";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -59,14 +60,17 @@ function StopDialog({ v, onClose }: { v: RunView; onClose: () => void }) {
 }
 
 // The floating pipeline bar (design system: pipebar): each stage with its count, the current
-// stage's progress, the drop count and Stop. Shown on every screen while a run is going.
+// stage's progress, the drop count and the run's actions. Shown on every screen while a run is
+// going, paused, interrupted or queued.
 export function PipelineBar() {
-  const { view } = useRun();
-  const [stopping, setStopping] = useState(false);
+  const { view, pause, resume, stop } = useRun();
+  const [dialog, setDialog] = useState<null | "stop" | "discard">(null);
+  const [busy, setBusy] = useState(false);
   const stages = useRef<HTMLDivElement>(null);
   const thumb = useRef<HTMLSpanElement>(null);
   const placed = useRef(false);
-  const cur = view && isActiveRun(view) ? currentStage(view) : null;
+  const waiting = view?.state === "paused" || view?.state === "interrupted";
+  const cur = view && isActiveRun(view) ? (waiting ? stageOf(view, stoppedStage(view)) : currentStage(view)) : null;
 
   useLayoutEffect(() => {
     const el = stages.current?.querySelector<HTMLElement>('[aria-current="step"]');
@@ -75,37 +79,56 @@ export function PipelineBar() {
     if (!placed.current || reduced()) gsap.set(thumb.current, to);
     else gsap.to(thumb.current, { ...to, duration: 0.34, ease: "expo.out" });
     placed.current = true;
-  }, [cur?.stage, cur?.out_count]);
+  }, [cur?.stage, cur?.out_count, view?.state]);
 
   if (!view || !cur) return null;
+  const act = async (f: () => Promise<void>, done: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await f();
+      announce(done);
+    } catch (e) {
+      announce(asAppError(e).message);
+    } finally {
+      setBusy(false);
+      keepFocus();
+    }
+  };
   const shown = view.stages.filter((s) => s.stage !== "bruteforce" && s.state !== "skipped");
   const p = stageProgress(cur);
   const dropped = view.stages.reduce((n, s) => n + s.drop_count, 0);
-  const isStopping = view.state === "stopping";
-  // Short, as in the mockup: "Probe, chunk 7 of 10".
-  const meterText = isStopping
-    ? "Stopping"
-    : cur.stage === "enumerate"
-      ? `Enumerate, ${fmt(cur.chunks_done)} of ${fmt(cur.in_count)} roots`
-      : cur.total_known
-        ? `${STAGE_NAME[cur.stage]}, chunk ${fmt(Math.min(cur.chunks_done + (cur.state === "running" ? 1 : 0), cur.chunks_total))} of ${fmt(cur.chunks_total)}`
-        : `${STAGE_NAME[cur.stage]}, ${fmt(cur.chunks_done)} chunks done`;
+  const st = view.state;
+  const settling = st === "stopping" || st === "pausing";
+  const name = STAGE_NAME[cur.stage];
+  const done = cur.chunks_total ? cur.chunks_done / cur.chunks_total : null;
+  // Short, as in the mockup: "Probe, chunk 7 of 10", "Paused, probe", "Interrupted, probe".
+  const meterText =
+    st === "stopping" ? "Stopping" :
+    st === "pausing" ? "Pausing" :
+    st === "queued" ? `Queued, position ${view.queue_position ?? 1}` :
+    st === "paused" ? `Paused, ${name.toLowerCase()}` :
+    st === "interrupted" ? `Interrupted, ${name.toLowerCase()}` :
+    cur.stage === "enumerate" ? `Enumerate, ${fmt(cur.chunks_done)} of ${fmt(cur.in_count)} roots` :
+    cur.total_known ? `${name}, chunk ${fmt(Math.min(cur.chunks_done + (cur.state === "running" ? 1 : 0), cur.chunks_total))} of ${fmt(cur.chunks_total)}` :
+    `${name}, ${fmt(cur.chunks_done)} chunks done`;
+  const value = settling || st === "queued" ? null : waiting ? done : p?.value ?? null;
 
-  // The dialog is a sibling, not a child: the bar's backdrop-filter would contain a fixed scrim.
+  // The dialogs are siblings, not children: the bar's backdrop-filter would contain a fixed scrim.
   return (
     <>
     <div className="pipebar float-bottom" role="region" aria-label="Pipeline">
       <div className="pipe-stages" ref={stages}>
         <span className="pipe-thumb" ref={thumb} />
         {shown.map((s) => {
-          const current = s.stage === cur.stage && !isStopping;
+          const current = s.stage === cur.stage && !settling && st !== "queued";
           const mark =
             s.state === "done" ? <Check {...ic} /> :
             s.state === "failed" ? <AlertCircle {...ic} /> :
-            s.state === "paused" ? <Pause {...ic} /> :
+            s.state === "paused" || (current && waiting) ? <Pause {...ic} /> :
             current ? <span className="live" aria-hidden="true" /> : null;
           return (
-            <span key={s.stage} className="pipe-stage" data-state={s.state} aria-current={current ? "step" : undefined}>
+            <span key={s.stage} className="pipe-stage" data-state={current && waiting ? "paused" : s.state} aria-current={current ? "step" : undefined}>
               {mark}
               {STAGE_NAME[s.stage]} <span className="mono">{fmt(s.out_count)}</span>
               <span className="sr-only">, {s.state}</span>
@@ -116,26 +139,50 @@ export function PipelineBar() {
       <div className="pipe-meter">
         <div className="pipe-count">
           <span>{meterText}</span>
-          {p?.value != null && !isStopping && <span>{Math.round(p.value * 100)}%</span>}
+          {value != null && <span>{Math.round(value * 100)}%</span>}
         </div>
-        <Progress label="Current stage progress" value={isStopping ? null : p?.value ?? null} />
+        <Progress label="Current stage progress" value={value} />
       </div>
       <span className="label muted row" style={{ gap: 6, whiteSpace: "nowrap" }} title="Dropped by scope this run">
         <Ban {...ic} />
         {fmt(dropped)} dropped
       </span>
-      <button
-        type="button"
-        className="btn btn-icon btn-sm"
-        aria-label={`Stop run ${view.run_id}`}
-        title="Stop run"
-        aria-disabled={isStopping}
-        onClick={() => !isStopping && setStopping(true)}
-      >
-        <Square {...ic} />
-      </button>
+      {waiting && (
+        <button type="button" className="btn btn-sm" aria-disabled={busy} onClick={() => act(resume, `Run ${view.run_id} resumed.`)}>
+          {st === "interrupted" ? <RotateCcw {...ic} /> : <Play {...ic} />}Resume
+        </button>
+      )}
+      {(st === "running" || st === "pausing") && (
+        <button
+          type="button"
+          className="btn btn-icon btn-sm"
+          aria-label={`Pause run ${view.run_id}`}
+          title="Pause run"
+          aria-disabled={st !== "running" || busy}
+          onClick={() => st === "running" && act(pause, `Pausing run ${view.run_id}. Unfinished chunks wait for Resume.`)}
+        >
+          <Pause {...ic} />
+        </button>
+      )}
+      {st === "queued" ? (
+        <button type="button" className="btn btn-icon btn-sm" aria-label={`Remove run ${view.run_id} from the queue`} title="Remove from queue" aria-disabled={busy} onClick={() => act(stop, `Run ${view.run_id} removed from the queue.`)}>
+          <Square {...ic} />
+        </button>
+      ) : st !== "interrupted" && (
+        <button
+          type="button"
+          className="btn btn-icon btn-sm"
+          aria-label={`Stop run ${view.run_id}`}
+          title="Stop run"
+          aria-disabled={settling}
+          onClick={() => !settling && setDialog(st === "paused" ? "discard" : "stop")}
+        >
+          <Square {...ic} />
+        </button>
+      )}
     </div>
-    {stopping && <StopDialog v={view} onClose={() => setStopping(false)} />}
+    {dialog === "stop" && <StopDialog v={view} onClose={() => setDialog(null)} />}
+    {dialog === "discard" && <DiscardDialog v={view} onClose={() => setDialog(null)} />}
     </>
   );
 }

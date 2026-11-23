@@ -7,7 +7,8 @@ import { Segmented } from "../../ui/Segmented";
 import { TableWrap } from "../../ui/TableWrap";
 import { fmt, fmtTime } from "../../ui/format";
 import { LogPanel } from "./LogPanel";
-import { Funnel, PROFILE_LABEL, StageCard, fmtClock, fmtDur, funnelOf, stageOf, useNow } from "./parts";
+import { Funnel, PROFILE_LABEL, STAGE_NAME, StageCard, fmtClock, fmtDur, funnelOf, stageOf, useNow } from "./parts";
+import { FailedChunkBanner, StateBanner, stoppedStage } from "./RunBanners";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
@@ -44,13 +45,21 @@ function RunningView({ v }: { v: RunView }) {
   const now = useNow(1000);
   const f = funnelOf(v);
   const started = v.started_at ?? now;
-  const meta = `${PROFILE_LABEL[v.profile]} profile, started ${fmtClock(started)}, ${fmtDur(now - started)} elapsed${v.state === "stopping" ? ", stopping" : ""}`;
+  const where = STAGE_NAME[stoppedStage(v)].toLowerCase();
+  const meta =
+    v.state === "interrupted" ? `Interrupted, Reconio exited during the ${where} stage` :
+    v.state === "paused" ? `Paused during the ${where} stage` :
+    v.state === "queued" ? `${PROFILE_LABEL[v.profile]} profile, waiting for a free slot` :
+    `${PROFILE_LABEL[v.profile]} profile, started ${fmtClock(started)}, ${fmtDur(now - started)} elapsed${v.state === "stopping" ? ", stopping" : v.state === "pausing" ? ", pausing" : ""}`;
+  const waiting = v.state === "interrupted" || v.state === "paused";
   return (
     <Screen title="Pipeline" count={`Run ${v.run_id}`} meta={meta}>
       <div className="page">
+        <StateBanner v={v} />
+        <FailedChunkBanner v={v} />
         <section className="panel" aria-labelledby="so-far">
-          <div className="panel-head"><h2 className="panel-title" id="so-far">Results so far</h2></div>
-          <Funnel {...f} note={summaryNote(v, true)} />
+          <div className="panel-head"><h2 className="panel-title" id="so-far">{waiting ? "Results kept" : "Results so far"}</h2></div>
+          <Funnel {...f} note={waiting ? "Counts are from the last committed chunk. Repeated output after Resume is removed by deduplication." : summaryNote(v, true)} />
         </section>
         <div className="stage-grid" style={{ "--n": 4 } as CSSProperties}>
           {v.stages.map((s) => <StageCard key={s.stage} s={s} v={v} now={now} />)}
@@ -118,6 +127,7 @@ function IdleView({ onEditScope, onCustomize }: { onEditScope: () => void; onCus
   return (
     <Screen title="Pipeline" meta="Ready. No run is active in this engagement.">
       <div className="page">
+        {last && last.failed_chunks.length > 0 && <FailedChunkBanner v={last} />}
         <div className="cols-side">
           <section className="panel" aria-labelledby="new-run">
             <div className="panel-head"><h2 className="panel-title" id="new-run">New run</h2></div>

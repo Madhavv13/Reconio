@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  isActiveRun, onRunLog, onRunState, runCurrent, runHistory, runLogTail, runStart, runStop,
-  type LogLine, type ProfileName, type RunSummary, type RunView,
+  isActiveRun, onRunLog, onRunState, runChunkRetry, runChunkSkip, runCurrent, runHistory, runLogTail, runPause, runResume, runStart, runStop,
+  type LogLine, type ProfileName, type RunSummary, type RunView, type Stage,
 } from "../ipc";
 import { useEngagement } from "./engagement";
 import { announce } from "../ui/a11y";
@@ -19,12 +19,16 @@ type Ctx = {
   logCount: number;
   start: (profile: ProfileName) => Promise<void>;
   stop: () => Promise<void>;
+  pause: () => Promise<void>;
+  resume: () => Promise<void>;
+  retry: (stage: Stage, seq: number) => Promise<void>;
+  skip: (stage: Stage, seq: number) => Promise<void>;
   refresh: () => Promise<void>;
 };
 
 const RunContext = createContext<Ctx | null>(null);
 
-const ENDED: Record<string, string> = { completed: "completed", stopped: "stopped", failed: "failed", interrupted: "was interrupted" };
+const ENDED: Record<string, string> = { completed: "completed", stopped: "stopped", failed: "failed", paused: "paused" };
 
 // Follows the run of the open engagement through run:state and run:log events (NFR-P4).
 // Runs in other engagements keep going; their events are ignored here (ENG-04).
@@ -69,7 +73,7 @@ export function RunProvider({ children }: { children: ReactNode }) {
       const prev = c.state;
       current.current = { ...c, run: v.run_id, state: v.state };
       setView(v);
-      if (!isActiveRun(v) && prev !== v.state && ENDED[v.state]) {
+      if (prev !== v.state && ENDED[v.state]) {
         // NFR-A3: only the end of a run is announced; progress is on screen.
         announce(`Run ${v.run_id} ${ENDED[v.state]}. ${fmt(v.stages[0].out_count)} subdomains found.`);
         runHistory().then(setHistory).catch(() => {});
@@ -106,7 +110,32 @@ export function RunProvider({ children }: { children: ReactNode }) {
         announce(`Run ${v.run_id} started.`);
       },
       stop: async () => {
-        setView(await runStop());
+        const v = await runStop();
+        if (v) setView(v);
+        if (v && !isActiveRun(v)) runHistory().then(setHistory).catch(() => {});
+      },
+      pause: async () => {
+        setView(await runPause());
+      },
+      resume: async () => {
+        if (!view) return;
+        const v = await runResume(view.run_id);
+        current.current = { eng: v.engagement_id, run: v.run_id, state: v.state };
+        setView(v);
+        announce(`Run ${v.run_id} resumed. Only the unfinished chunks run.`);
+      },
+      retry: async (stage, seq) => {
+        const v = await runChunkRetry(stage, seq);
+        if (v) {
+          current.current = { eng: v.engagement_id, run: v.run_id, state: v.state };
+          setView(v);
+        }
+        announce(`Chunk ${seq} is running again.`);
+      },
+      skip: async (stage, seq) => {
+        const v = await runChunkSkip(stage, seq);
+        if (v) setView(v);
+        announce(`Chunk ${seq} skipped.`);
       },
     }),
     [view, history, log, logCount, refresh],

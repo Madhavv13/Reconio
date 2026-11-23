@@ -3,11 +3,12 @@
 //! Every write deduplicates by natural key with `ON CONFLICT DO UPDATE`, so a retried or
 //! resumed chunk never doubles a row (RUN-06).
 
-use super::{ProfileName, RunState, RunSummary, RunView, Stage, StageState, StageView, StatusClasses};
+use super::{ChunkCount, ChunkRef, ProfileName, RunState, RunSummary, RunView, Stage, StageState, StageView, StatusClasses};
 use crate::db::{self, ENGAGEMENT_MIGRATIONS};
 use crate::error::AppResult;
 use crate::scope::Rule;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -59,13 +60,158 @@ impl RunDb {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Sets the run's state. An ended state records the end time; a going one clears it.
     pub fn set_run_state(&self, run: i64, state: RunState, error: Option<&str>) -> AppResult<()> {
         let ended = (!state.is_active()).then(db::now);
         self.conn.execute(
-            "UPDATE run SET state = ?2, ended_at = COALESCE(?3, ended_at), error = COALESCE(?4, error) WHERE id = ?1",
+            "UPDATE run SET state = ?2, ended_at = ?3, error = COALESCE(?4, error) WHERE id = ?1",
             params![run, state.as_str(), ended, error],
         )?;
         Ok(())
+    }
+
+    /// A queued run starts now (RUN-08).
+    pub fn set_run_started(&self, run: i64) -> AppResult<()> {
+        self.conn.execute("UPDATE run SET started_at = ?2 WHERE id = ?1", params![run, db::now()])?;
+        Ok(())
+    }
+
+    pub fn run_state(&self, run: i64) -> AppResult<Option<RunState>> {
+        let s: Option<String> = self.conn.query_row("SELECT state FROM run WHERE id = ?1", [run], |r| r.get(0)).optional()?;
+        Ok(s.map(|s| RunState::parse(&s)))
+    }
+
+    pub fn profile_json(&self, run: i64) -> AppResult<String> {
+        Ok(self.conn.query_row("SELECT profile FROM run WHERE id = ?1", [run], |r| r.get(0))?)
+    }
+
+    /// RUN-07: a run that was going when Reconio exited abnormally becomes interrupted, and its
+    /// running chunks go back to pending (§11.4). `at` gives when the run was last heard from.
+    /// Returns the interrupted run, if there was one.
+    pub fn recover(&self, at: impl Fn(i64) -> i64) -> AppResult<Option<i64>> {
+        let runs: Vec<i64> = {
+            let mut st = self.conn.prepare("SELECT id FROM run WHERE state IN ('queued','running','pausing','stopping')")?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        for &run in &runs {
+            self.conn.execute("UPDATE run SET state = 'interrupted', ended_at = ?2 WHERE id = ?1", params![run, at(run)])?;
+            self.conn.execute("UPDATE run_chunk SET state = 'pending' WHERE run_id = ?1 AND state = 'running'", [run])?;
+            self.conn.execute("UPDATE run_stage SET state = 'paused' WHERE run_id = ?1 AND state = 'running'", [run])?;
+        }
+        Ok(runs.last().copied())
+    }
+
+    /// Every chunk of a stage: (seq, state, inputs).
+    pub fn chunks(&self, run: i64, stage: Stage) -> AppResult<Vec<(u32, String, Vec<String>)>> {
+        let mut st = self.conn.prepare_cached("SELECT seq, state, inputs FROM run_chunk WHERE run_id = ?1 AND stage = ?2 ORDER BY seq")?;
+        let rows = st
+            .query_map(params![run, stage.as_str()], |r| {
+                let inputs: String = r.get(2)?;
+                Ok((r.get::<_, i64>(0)? as u32, r.get(1)?, inputs.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn chunk_by_seq(&self, run: i64, stage: Stage, seq: u32) -> AppResult<Option<(String, Vec<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT state, inputs FROM run_chunk WHERE run_id = ?1 AND stage = ?2 AND seq = ?3",
+                params![run, stage.as_str(), seq],
+                |r| {
+                    let inputs: String = r.get(1)?;
+                    Ok((r.get(0)?, inputs.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()))
+                },
+            )
+            .optional()?)
+    }
+
+    /// Moves a chunk from one state to another. False if it was not in `from`.
+    pub fn set_chunk_state_by_seq(&self, run: i64, stage: Stage, seq: u32, from: &str, to: &str) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE run_chunk SET state = ?5 WHERE run_id = ?1 AND stage = ?2 AND seq = ?3 AND state = ?4",
+            params![run, stage.as_str(), seq, from, to],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Hosts that passed check 2 in this run and are still stored: (host, pending).
+    pub fn run_hosts(&self, run: i64) -> AppResult<Vec<(String, bool)>> {
+        let mut st = self.conn.prepare("SELECT host, scope_state = 'pending' FROM subdomain WHERE last_seen_run = ?1")?;
+        let rows = st.query_map([run], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Hosts resolved and in scope in this run: (host, wildcard).
+    pub fn resolved_hosts(&self, run: i64) -> AppResult<Vec<(String, bool)>> {
+        let mut st = self.conn.prepare(
+            "SELECT s.host, s.wildcard FROM subdomain s WHERE s.scope_state = 'in' AND s.resolved = 1
+             AND EXISTS (SELECT 1 FROM dns_record d WHERE d.subdomain_id = s.id AND d.last_seen_run = ?1)",
+        )?;
+        let rows = st.query_map([run], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn live_urls(&self, run: i64) -> AppResult<HashSet<String>> {
+        let mut st = self.conn.prepare("SELECT url FROM http_service WHERE last_seen_run = ?1")?;
+        let rows = st.query_map([run], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn drops(&self, run: i64) -> AppResult<Vec<(Stage, String)>> {
+        let mut st = self.conn.prepare("SELECT stage, value FROM scope_drop WHERE run_id = ?1")?;
+        let rows = st
+            .query_map([run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter_map(|(s, v)| Stage::parse(&s).map(|s| (s, v)))
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn stage_states(&self, run: i64) -> AppResult<Vec<(Stage, StageState)>> {
+        let mut st = self.conn.prepare("SELECT stage, state FROM run_stage WHERE run_id = ?1")?;
+        let rows = st
+            .query_map([run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter_map(|(s, st)| Stage::parse(&s).map(|s| (s, StageState::parse(&st))))
+            .collect();
+        Ok(rows)
+    }
+
+    /// Failed chunks (with Retry and Skip) and unfinished ones, per stage.
+    pub fn chunk_lists(&self, run: i64) -> AppResult<(Vec<ChunkRef>, Vec<ChunkCount>)> {
+        let mut totals = std::collections::HashMap::new();
+        let mut failed = Vec::new();
+        let mut pending: Vec<ChunkCount> = Vec::new();
+        let mut st = self.conn.prepare_cached(
+            "SELECT stage, seq, state, attempts, error,
+               LENGTH(inputs) - LENGTH(REPLACE(inputs, char(10), '')) + (inputs <> '')
+             FROM run_chunk WHERE run_id = ?1 ORDER BY stage, seq",
+        )?;
+        let rows = st.query_map([run], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?))
+        })?;
+        for row in rows {
+            let (stage, seq, state, attempts, error, hosts) = row?;
+            let Some(stage) = Stage::parse(&stage) else { continue };
+            *totals.entry(stage).or_insert(0u32) += 1;
+            match state.as_str() {
+                "failed" => failed.push(ChunkRef { stage, seq: seq as u32, of: 0, hosts: u(hosts), attempts: u(attempts), error }),
+                "pending" | "running" => match pending.iter_mut().find(|c| c.stage == stage) {
+                    Some(c) => {
+                        c.chunks += 1;
+                        c.hosts += u(hosts);
+                    }
+                    None => pending.push(ChunkCount { stage, chunks: 1, hosts: u(hosts) }),
+                },
+                _ => {}
+            }
+        }
+        for f in failed.iter_mut() {
+            f.of = totals.get(&f.stage).copied().unwrap_or(0);
+        }
+        Ok((failed, pending))
     }
 
     pub fn init_stage(&self, run: i64, s: &StageView, version: &str, args_json: &str) -> AppResult<()> {
@@ -281,6 +427,7 @@ impl RunDb {
             })
             .optional()?;
         let Some((profile, state, started_at, ended_at, error)) = row else { return Ok(None) };
+        let (failed, pending) = self.chunk_lists(run)?;
         Ok(Some(RunView {
             engagement_id: engagement_id.to_string(),
             run_id: run,
@@ -293,6 +440,9 @@ impl RunDb {
             stages: self.stages(run)?,
             wildcard: self.wildcard_count(run)?,
             classes: self.classes(run)?,
+            queue_position: None,
+            failed_chunks: failed,
+            pending_chunks: pending,
         }))
     }
 

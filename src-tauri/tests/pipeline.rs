@@ -67,6 +67,28 @@ fn settings() -> Settings {
     s
 }
 
+fn one_at_a_time() -> Settings {
+    let mut s = Settings::default();
+    s.performance.chunks_per_stage = 1;
+    s.performance.runs_at_once = 1;
+    s
+}
+
+fn state_of(c: &Connection) -> String {
+    c.query_row("SELECT state FROM run ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap()
+}
+
+async fn wait_for(ev: &Collect, limit: Duration, f: impl Fn(&RunView) -> bool) {
+    let t = Instant::now();
+    loop {
+        if ev.states.lock().unwrap().last().is_some_and(&f) {
+            return;
+        }
+        assert!(t.elapsed() < limit, "condition not reached within {limit:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn run(eng: &Eng, profile: ProfileName) -> (Arc<RunManager>, Arc<Collect>, RunView) {
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
@@ -159,6 +181,9 @@ async fn wildcard_answers_are_kept_and_not_probed() {
     let (m, _, _) = run(&eng, ProfileName::Default).await;
     wait_done(&m, &eng.id, Duration::from_secs(30)).await;
     let c = db(&eng);
+    // `*.wild.example` does not put wild.example itself in scope: dropped at check 2.
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM scope_drop WHERE stage = 'enumerate' AND value = 'wild.example'"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM subdomain WHERE host = 'wild.example'"), 0);
     // Wildcard probe names answer 192.0.2.250, and so does www: a wildcard answer.
     assert_eq!(count(&c, "SELECT COUNT(*) FROM subdomain WHERE wildcard = 1 AND host = 'www.wild.example'"), 1);
     assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url LIKE '%www.wild.example%'"), 0, "wildcard answers are not probed");
@@ -171,7 +196,7 @@ async fn stop_ends_the_run_quickly_and_keeps_results() {
     let (m, ev, _) = run(&eng, ProfileName::Default).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let t = Instant::now();
-    let v = m.stop(&eng.id).unwrap();
+    let v = m.stop(&eng.id, &eng.folder).unwrap().unwrap();
     assert_eq!(v.state, RunState::Stopping);
     wait_done(&m, &eng.id, Duration::from_secs(3)).await;
     assert!(t.elapsed() < Duration::from_secs(3), "RUN-05: children exit within 3 s");
@@ -231,4 +256,118 @@ async fn real_tools_smoke() {
     assert_eq!(count(&c, "SELECT resolved FROM subdomain WHERE host = 'example.com'"), 1);
     assert!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url IN ('http://example.com', 'https://example.com')") >= 1);
     assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE parse_errors > 0 OR unknown_fields IS NOT NULL"), 0, "no output drift");
+}
+
+/// RUN-06: Pause ends the tools after their output is flushed; Resume runs only the unfinished
+/// chunks, and nothing is lost or duplicated.
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_and_resume_lose_and_duplicate_nothing() {
+    let eng = engagement("*.big.example", "");
+    let m = RunManager::new();
+    let ev = Arc::new(Collect::default());
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: one_at_a_time(), profile: ProfileName::Default, tools: Some(tools()) };
+    m.start(req, ev.clone()).await.unwrap();
+    wait_for(&ev, Duration::from_secs(30), |v| v.stage(Stage::Probe).chunks_done >= 1).await;
+    let v = m.pause(&eng.id).unwrap();
+    assert_eq!(v.state, RunState::Pausing);
+    wait_done(&m, &eng.id, Duration::from_secs(5)).await;
+    let c = db(&eng);
+    assert_eq!(state_of(&c), "paused");
+    assert!(count(&c, "SELECT COUNT(*) FROM http_service") > 0, "results before Pause are kept");
+    let run: i64 = c.query_row("SELECT id FROM run", [], |r| r.get(0)).unwrap();
+
+    // A new run cannot start while this one is paused.
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: one_at_a_time(), profile: ProfileName::Default, tools: Some(tools()) };
+    assert!(m.start(req, ev.clone()).await.unwrap_err().message.contains("paused"));
+
+    m.resume(eng.id.clone(), eng.folder.clone(), one_at_a_time(), Some(tools()), run, ev.clone()).await.unwrap();
+    wait_done(&m, &eng.id, Duration::from_secs(60)).await;
+    assert_eq!(state_of(&c), "completed");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE state <> 'done'"), 0);
+    let resolved = count(&c, "SELECT COUNT(*) FROM subdomain WHERE resolved = 1 AND wildcard = 0");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service"), resolved, "every resolved host probed exactly once");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run"), 1, "Resume continues the same run");
+    let last = ev.states.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.stage(Stage::Probe).out_count as i64, resolved);
+    assert!(ev.lines.lock().unwrap().iter().any(|l| l.msg.contains("resumed")));
+}
+
+/// RUN-07: a run left running by a crash is marked interrupted on the next look, its running
+/// chunks go back to pending, and Resume finishes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_run_is_interrupted_and_resumes() {
+    let eng = engagement("*.big.example", "");
+    let m = RunManager::new();
+    let ev = Arc::new(Collect::default());
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: one_at_a_time(), profile: ProfileName::Default, tools: Some(tools()) };
+    m.start(req, ev.clone()).await.unwrap();
+    wait_for(&ev, Duration::from_secs(30), |v| v.stage(Stage::Probe).chunks_done >= 1).await;
+    m.pause(&eng.id).unwrap();
+    wait_done(&m, &eng.id, Duration::from_secs(5)).await;
+    // What a crash leaves behind: the run and one chunk still marked running.
+    let c = db(&eng);
+    c.execute("UPDATE run SET state = 'running'", []).unwrap();
+    c.execute("UPDATE run_chunk SET state = 'running' WHERE id = (SELECT MIN(id) FROM run_chunk WHERE state = 'pending')", []).unwrap();
+
+    let fresh = RunManager::new(); // a new app session
+    let run = fresh.recover_once(&eng.id, &eng.folder).unwrap().expect("the run is recovered");
+    assert_eq!(state_of(&c), "interrupted");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE state = 'running'"), 0);
+    assert!(fresh.recover_once(&eng.id, &eng.folder).unwrap().is_none(), "once per session");
+
+    fresh.resume(eng.id.clone(), eng.folder.clone(), one_at_a_time(), Some(tools()), run, ev.clone()).await.unwrap();
+    wait_done(&fresh, &eng.id, Duration::from_secs(60)).await;
+    assert_eq!(state_of(&c), "completed");
+    let resolved = count(&c, "SELECT COUNT(*) FROM subdomain WHERE resolved = 1 AND wildcard = 0");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service"), resolved);
+}
+
+/// RUN-09: Retry runs a failed chunk again (here it fails again), Skip leaves it out.
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_and_skip_a_failed_chunk() {
+    let eng = engagement("fail.example\n*.acme.example", "");
+    let m = RunManager::new();
+    let ev = Arc::new(Collect::default());
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Passive, tools: Some(tools()) };
+    m.start(req, ev.clone()).await.unwrap();
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    let c = db(&eng);
+    let seq: u32 = c.query_row("SELECT seq FROM run_chunk WHERE inputs = 'fail.example'", [], |r| r.get(0)).unwrap();
+    let chunks = count(&c, "SELECT COUNT(*) FROM run_chunk");
+    let last = ev.states.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.failed_chunks.len(), 1);
+    assert_eq!(last.failed_chunks[0].seq, seq);
+
+    // Retry on a finished run resumes it with that one chunk.
+    let v = m.retry_chunk(eng.id.clone(), eng.folder.clone(), settings(), Some(tools()), Stage::Enumerate, seq, ev.clone()).await.unwrap().unwrap();
+    assert_eq!(v.state, RunState::Running);
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    assert_eq!(state_of(&c), "completed");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE state = 'failed'"), 1, "it failed again");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk"), chunks, "no chunk was added");
+
+    let v = m.skip_chunk(&eng.id, &eng.folder, Stage::Enumerate, seq).unwrap().unwrap();
+    assert!(v.failed_chunks.is_empty());
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE state = 'skipped'"), 1);
+}
+
+/// RUN-08: beyond the limit a run waits in the queue with its position, and starts when a slot frees.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_beyond_the_limit_wait_in_a_queue() {
+    let a = engagement("slow.example", "");
+    let b = engagement("*.acme.example", "");
+    let m = RunManager::new();
+    let ev = Arc::new(Collect::default());
+    let req = |e: &Eng| StartRequest { engagement_id: e.id.clone(), folder: e.folder.clone(), settings: one_at_a_time(), profile: ProfileName::Passive, tools: Some(tools()) };
+    let va = m.start(req(&a), ev.clone()).await.unwrap();
+    assert_eq!(va.state, RunState::Running);
+    let vb = m.start(req(&b), ev.clone()).await.unwrap();
+    assert_eq!(vb.state, RunState::Queued);
+    assert_eq!(vb.queue_position, Some(1));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(state_of(&db(&b)), "queued", "it waits while the slot is taken");
+    m.stop(&a.id, &a.folder).unwrap();
+    wait_done(&m, &b.id, Duration::from_secs(30)).await;
+    assert_eq!(state_of(&db(&a)), "stopped");
+    assert_eq!(state_of(&db(&b)), "completed");
 }

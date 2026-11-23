@@ -98,7 +98,10 @@ import type { LogLine } from "./bindings/LogLine";
 import type { RunLogEvent } from "./bindings/RunLogEvent";
 export type { RunView, RunSummary, ProfileView, ProfileName, LogLine, RunLogEvent };
 export type { RunState } from "./bindings/RunState";
-export type { Stage } from "./bindings/Stage";
+import type { Stage } from "./bindings/Stage";
+export type { Stage };
+export type { ChunkRef } from "./bindings/ChunkRef";
+export type { ChunkCount } from "./bindings/ChunkCount";
 export type { StageState } from "./bindings/StageState";
 export type { StageView } from "./bindings/StageView";
 export type { StatusClasses } from "./bindings/StatusClasses";
@@ -106,7 +109,11 @@ export type { Level } from "./bindings/Level";
 
 export const runProfiles = () => call<ProfileView[]>("run_profiles");
 export const runStart = (profile: ProfileName) => call<RunView>("run_start", { profile });
-export const runStop = () => call<RunView>("run_stop");
+export const runStop = () => call<RunView | null>("run_stop");
+export const runPause = () => call<RunView>("run_pause");
+export const runResume = (runId: number) => call<RunView>("run_resume", { runId });
+export const runChunkRetry = (stage: Stage, seq: number) => call<RunView | null>("run_chunk_retry", { stage, seq });
+export const runChunkSkip = (stage: Stage, seq: number) => call<RunView | null>("run_chunk_skip", { stage, seq });
 export const runCurrent = () => call<RunView | null>("run_current");
 export const runHistory = () => call<RunSummary[]>("run_history");
 export const runLogTail = (runId: number) => call<LogLine[]>("run_log_tail", { runId });
@@ -114,6 +121,7 @@ export const runOpenLog = (runId: number) => call<void>("run_open_log", { runId 
 export const onRunState = (cb: (v: RunView) => void): Promise<UnlistenFn> => listen<RunView>("run:state", (e) => cb(e.payload));
 export const onRunLog = (cb: (e: RunLogEvent) => void): Promise<UnlistenFn> => listen<RunLogEvent>("run:log", (e) => cb(e.payload));
 
-/** A run in this state is still going (the pipeline bar shows it). */
+/** A run in this state is not finished: the Pipeline screen shows its stages and the pipeline
+ *  bar shows it, including a paused or interrupted run waiting for Resume. */
 export const isActiveRun = (v: RunView | null | undefined) =>
-  !!v && ["queued", "running", "pausing", "paused", "stopping"].includes(v.state);
+  !!v && ["queued", "running", "pausing", "paused", "stopping", "interrupted"].includes(v.state);

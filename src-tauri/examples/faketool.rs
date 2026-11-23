@@ -3,12 +3,14 @@
 //! run needs no network:
 //!
 //! - subfinder (`-cs`): for each root on stdin, prints www, api, mail, vpn, shop, redir,
-//!   a.legacy, status and nx under it. A root containing `slow` sleeps 60 s first; `fail` exits 2.
+//!   a.legacy, status and nx under it, plus w1 to w250 under a root containing `big`. A root
+//!   containing `slow` sleeps 60 s first; `fail` exits 2.
 //! - dnsx (`-cname`): `nx.*` and wildcard probe names (`rw-*`) do not resolve, except under a root
 //!   containing `wild`, where they and `www.*` answer 192.0.2.250. `vpn.*` → 203.0.113.5, `mail.*` → 198.51.100.7, `shop.*` has a CNAME chain
 //!   to myshopify.com, anything else gets an address in 192.0.2.0/24.
 //! - httpx (`-probe`): every host answers 200 on https, `redir.*` answers 301 to
-//!   https://login.partner.example/, and `api.*` also times out on http.
+//!   https://login.partner.example/, and `api.*` also times out on http. A chunk with hosts under
+//!   a `big` root takes 2 s, so a test can pause in the middle of the probe stage.
 
 use std::io::{BufRead, Write};
 
@@ -46,6 +48,11 @@ fn main() {
             for w in ["www", "api", "mail", "vpn", "shop", "redir", "a.legacy", "status", "nx"] {
                 let _ = writeln!(out, r#"{{"host":"{w}.{root}","input":"{root}","sources":["fake","crtsh"]}}"#);
             }
+            if root.contains("big") {
+                for i in 1..=250 {
+                    let _ = writeln!(out, r#"{{"host":"w{i}.{root}","input":"{root}","sources":["fake"]}}"#);
+                }
+            }
         }
     } else if has("-cname") {
         for h in &input {
@@ -56,6 +63,9 @@ fn main() {
             let _ = writeln!(out, r#"{{"host":"{h}","a":["{}"]{cname},"status_code":"NOERROR"}}"#, ip_for(h));
         }
     } else if has("-probe") {
+        if input.iter().any(|h| h.contains("big.")) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
         for h in &input {
             let ip = ip_for(h);
             if h.starts_with("redir.") {

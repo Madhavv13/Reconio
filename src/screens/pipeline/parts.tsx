@@ -67,7 +67,8 @@ export function stageProgress(s: StageView): { text: string; value: number | nul
   return { text: `${fmt(done)} chunk${done === 1 ? "" : "s"} done, more coming`, value: null };
 }
 
-function Mark({ s }: { s: StageView }) {
+function Mark({ s, waiting }: { s: StageView; waiting: boolean }) {
+  if (waiting) return <span style={{ color: "var(--warning)" }}><Pause {...ic} /></span>;
   switch (s.state) {
     case "done":
       return <span style={{ color: "var(--success)" }}><CheckCircle2 {...ic} /></span>;
@@ -84,7 +85,11 @@ function Mark({ s }: { s: StageView }) {
   }
 }
 
-function stageWord(s: StageView, now: number): string {
+function stageWord(s: StageView, now: number, v: RunView): string {
+  if (s.state === "paused" || (s.state === "pending" && v.pending_chunks.some((c) => c.stage === s.stage))) {
+    if (v.state === "interrupted") return "Interrupted";
+    if (v.state === "paused") return "Paused";
+  }
   switch (s.state) {
     case "done":
       return s.started_at && s.ended_at ? `Done in ${fmtDur(s.ended_at - s.started_at)}` : "Done";
@@ -111,15 +116,19 @@ function offText(s: StageView, v: RunView): string {
 export function StageCard({ s, v, now }: { s: StageView; v: RunView; now: number }) {
   const p = stageProgress(s);
   const name = STAGE_NAME[s.stage];
+  // A paused or interrupted run shows how many chunks Resume will run (pipeline-interrupted).
+  const waiting = v.state === "paused" || v.state === "interrupted";
+  const pending = waiting ? v.pending_chunks.find((c) => c.stage === s.stage) : undefined;
+  const state = pending && v.state === "interrupted" ? "interrupted" : s.state;
   return (
-    <div className="stage" data-state={s.state}>
+    <div className="stage" data-state={state}>
       <div className="stage-head">
-        <Mark s={s} />
+        <Mark s={s} waiting={!!pending} />
         <h2 className="section">{name}</h2>
         <span className="spacer" />
         <span className="tag mono">{s.tool}</span>
       </div>
-      <p className="meta muted" style={{ marginTop: "calc(var(--space-2) * -1)" }}>{stageWord(s, now)}</p>
+      <p className="meta muted" style={{ marginTop: "calc(var(--space-2) * -1)" }}>{stageWord(s, now, v)}</p>
       {s.state === "skipped" && s.in_count === 0 ? (
         <p className="meta faint">{offText(s, v)}</p>
       ) : (
@@ -127,7 +136,11 @@ export function StageCard({ s, v, now }: { s: StageView; v: RunView; now: number
           <div><dt>In</dt><dd>{fmt(s.in_count)}</dd></div>
           <div><dt>Out</dt><dd>{fmt(s.out_count)}</dd></div>
           <div><dt>Dropped</dt><dd>{fmt(s.drop_count)}</dd></div>
-          <div><dt>Errors</dt><dd>{fmt(s.error_count)}</dd></div>
+          {pending ? (
+            <div><dt>Pending</dt><dd>{fmt(pending.chunks)}</dd></div>
+          ) : (
+            <div><dt>Errors</dt><dd>{fmt(s.error_count)}</dd></div>
+          )}
         </dl>
       )}
       {p && (

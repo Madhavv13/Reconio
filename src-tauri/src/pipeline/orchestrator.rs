@@ -8,15 +8,18 @@
 //!
 //! Every chunk is written to `run_chunk` before it starts and marked when it ends (§11.4).
 //! A failed chunk is retried twice with backoff, then listed as failed; the stage goes on (RUN-09).
-//! Results are committed as they stream in, batch by batch (NFR-R1).
+//! Results are committed as they stream in, batch by batch (NFR-R1). Pause and Stop end the tool
+//! processes at once; their chunks go back to pending and Resume runs only those (RUN-05, RUN-06).
 
 use super::adapters::{dnsx, httpx, subfinder, ParseStats};
 use super::log::{Level, RunLog};
 use super::provider_config::{self, TempConfig};
+use super::resume::{self, Loaded, Plan};
 use super::store::{HttpRow, RunDb};
 use super::wildcard::{self, Wildcards};
 use super::{Events, Profile, RunState, RunView, Stage, StageState};
 use crate::db;
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::scope::{Decision, Matcher, Reason, Verdict};
 use crate::supervisor::{self, JobEnd, Stream, ToolLine};
 use crate::tools::Tool;
@@ -26,11 +29,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender, WeakUnboundedSender};
 use tokio::sync::{watch, Semaphore};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 pub const ATTEMPTS: u32 = 3;
+/// Passes after the main one that pick up retried chunks and the hosts they produce.
+const FINAL_PASSES: usize = 4;
 
 /// The tool binaries a run uses, with their verified versions.
 #[derive(Debug, Clone)]
@@ -63,6 +68,8 @@ pub struct Ctx {
     view: Mutex<RunView>,
     events: Arc<dyn Events>,
     cancel: watch::Receiver<bool>,
+    /// Set with the cancel signal when the user pauses rather than stops.
+    pause: AtomicBool,
     /// Hosts sent to resolve in this run (check 2 passed): the Found count.
     seen: Mutex<HashSet<String>>,
     /// Hosts waiting for their IPs to decide them (SCOPE-10).
@@ -73,8 +80,14 @@ pub struct Ctx {
     live: Mutex<HashSet<String>>,
     dropped: Mutex<HashSet<(Stage, String)>>,
     wild: Mutex<Wildcards>,
+    wild_done: AtomicBool,
     seq: [AtomicU32; 4],
     dirty: AtomicBool,
+    /// The stage queues, while they are open, for chunks retried during the run.
+    resolve_tx: Mutex<Option<WeakUnboundedSender<String>>>,
+    probe_tx: Mutex<Option<WeakUnboundedSender<String>>>,
+    /// Chunks retried while the run goes on (RUN-09).
+    extra: Mutex<Vec<JoinHandle<()>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,6 +143,15 @@ fn fmt_dur(secs: i64) -> String {
     }
 }
 
+fn stage_label(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Enumerate => "Enumerate",
+        Stage::Bruteforce => "Bruteforce",
+        Stage::Resolve => "Resolve",
+        Stage::Probe => "Probe",
+    }
+}
+
 impl Ctx {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -163,6 +185,9 @@ impl Ctx {
             stages,
             wildcard: 0,
             classes: Default::default(),
+            queue_position: None,
+            failed_chunks: Vec::new(),
+            pending_chunks: Vec::new(),
         };
         Ctx {
             engagement_id,
@@ -178,6 +203,7 @@ impl Ctx {
             view: Mutex::new(view),
             events,
             cancel,
+            pause: AtomicBool::new(false),
             seen: Default::default(),
             pending: Default::default(),
             resolved: Default::default(),
@@ -186,13 +212,64 @@ impl Ctx {
             live: Default::default(),
             dropped: Default::default(),
             wild: Default::default(),
+            wild_done: AtomicBool::new(false),
             seq: Default::default(),
             dirty: AtomicBool::new(true),
+            resolve_tx: Mutex::new(None),
+            probe_tx: Mutex::new(None),
+            extra: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Continues a run: what it found, dropped and counted so far (RUN-06, RUN-07).
+    pub fn load(&self, l: Loaded, started_at: Option<i64>) {
+        *lock(&self.seen) = l.seen;
+        *lock(&self.pending) = l.pending;
+        *lock(&self.resolved) = l.resolved;
+        *lock(&self.wild_hosts) = l.wild_hosts;
+        *lock(&self.probed) = l.probed;
+        *lock(&self.live) = l.live;
+        let drops: Vec<(Stage, String)> = l.dropped.iter().cloned().collect();
+        *lock(&self.dropped) = l.dropped;
+        for s in Stage::ALL {
+            self.seq[s as usize].store(l.stages[s as usize].max_seq, Ordering::Relaxed);
+        }
+        let (seen, resolved, live) = (lock(&self.seen).len() as u32, lock(&self.resolved).len() as u32, lock(&self.live).len() as u32);
+        self.update(|v| {
+            v.started_at = started_at.or(v.started_at);
+            for s in v.stages.iter_mut() {
+                let c = &l.stages[s.stage as usize];
+                s.in_count = c.in_count;
+                s.chunks_total = c.chunks_total;
+                s.chunks_done = c.chunks_done;
+                s.chunks_failed = c.chunks_failed;
+                s.error_count = c.chunks_failed;
+                s.drop_count = drops.iter().filter(|(st, _)| *st == s.stage).count() as u32;
+                s.total_known = matches!(c.state, Some(StageState::Done | StageState::Failed));
+                if let Some(st) = c.state {
+                    s.state = match st {
+                        StageState::Running | StageState::Paused => StageState::Pending,
+                        other => other,
+                    };
+                }
+            }
+            v.stage_mut(Stage::Enumerate).out_count = seen;
+            v.stage_mut(Stage::Resolve).out_count = resolved;
+            v.stage_mut(Stage::Probe).out_count = live;
+        });
     }
 
     pub fn cancelled(&self) -> bool {
         *self.cancel.borrow()
+    }
+
+    /// Marks the coming cancel as a pause (RUN-06).
+    pub fn request_pause(&self) {
+        self.pause.store(true, Ordering::Relaxed);
+    }
+
+    pub fn pause_requested(&self) -> bool {
+        self.pause.load(Ordering::Relaxed)
     }
 
     pub fn view(&self) -> RunView {
@@ -208,7 +285,7 @@ impl Ctx {
         self.update(|v| f(v.stage_mut(s)));
     }
 
-    fn say(&self, tool: &str, level: Level, msg: impl Into<String>) {
+    pub fn say(&self, tool: &str, level: Level, msg: impl Into<String>) {
         self.log.push(tool, level, msg);
     }
 
@@ -268,13 +345,17 @@ impl Ctx {
     }
 
     /// The current view, with counts from the database, saved and sent to the UI.
-    fn publish(&self) {
-        let classes = lock(&self.db).classes(self.run_id).unwrap_or_default();
+    pub fn publish(&self) {
+        let (classes, lists) = {
+            let g = lock(&self.db);
+            (g.classes(self.run_id).unwrap_or_default(), g.chunk_lists(self.run_id).unwrap_or_default())
+        };
         let wildcard = lock(&self.wild_hosts).len() as u32;
         let v = {
             let mut v = lock(&self.view);
             v.classes = classes;
             v.wildcard = wildcard;
+            (v.failed_chunks, v.pending_chunks) = lists;
             v.clone()
         };
         {
@@ -292,6 +373,68 @@ impl Ctx {
             self.events.log(&self.engagement_id, self.run_id, &lines);
         }
     }
+
+    /// Writes the run's state, as the manager decides it (queued, running, stopped while queued).
+    pub fn save_state(&self, state: RunState) {
+        let _ = lock(&self.db).set_run_state(self.run_id, state, None);
+    }
+
+    pub fn mark_started(&self) {
+        let _ = lock(&self.db).set_run_started(self.run_id);
+        self.update(|v| v.started_at = Some(db::now()));
+    }
+
+    // ---------- Retry and Skip (RUN-09) ----------
+
+    /// Runs a failed chunk again while the run goes on. Its output joins the stages that are
+    /// still open; anything that reaches a stage already finished is picked up by the final pass.
+    pub fn retry_chunk(self: &Arc<Self>, stage: Stage, seq: u32) -> AppResult<()> {
+        let (state, inputs) = lock(&self.db)
+            .chunk_by_seq(self.run_id, stage, seq)?
+            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "That chunk does not exist."))?;
+        if state != "failed" {
+            return Err(AppError::new(ErrorCode::Invalid, "Only a failed chunk can be retried."));
+        }
+        self.say("reconio", Level::Info, format!("{} chunk {seq} retried by the user", stage_label(stage)));
+        let c = self.clone();
+        let h = tokio::spawn(async move {
+            match stage {
+                Stage::Enumerate => {
+                    let tx = upgrade(&c.resolve_tx).unwrap_or_else(|| unbounded_channel().0);
+                    if let Some(root) = inputs.into_iter().next() {
+                        enumerate_root(c, Some(seq), root, tx).await;
+                    }
+                }
+                Stage::Resolve => {
+                    let tp = if c.profile.probe.enabled { upgrade(&c.probe_tx) } else { None };
+                    resolve_chunk(c, Some(seq), inputs, tp).await;
+                }
+                Stage::Probe => {
+                    probe_chunk(c, Some(seq), inputs).await;
+                }
+                Stage::Bruteforce => {}
+            }
+        });
+        lock(&self.extra).push(h);
+        Ok(())
+    }
+
+    /// Leaves a failed chunk out for good. Its hosts are not run in this run.
+    pub fn skip_chunk(&self, stage: Stage, seq: u32) -> AppResult<()> {
+        if !lock(&self.db).set_chunk_state_by_seq(self.run_id, stage, seq, "failed", "skipped")? {
+            return Err(AppError::new(ErrorCode::Invalid, "Only a failed chunk can be skipped."));
+        }
+        self.stage(stage, |s| {
+            s.chunks_failed = s.chunks_failed.saturating_sub(1);
+            s.error_count = s.error_count.saturating_sub(1);
+        });
+        self.say("reconio", Level::Warn, format!("{} chunk {seq} skipped by the user", stage_label(stage)));
+        Ok(())
+    }
+}
+
+fn upgrade(slot: &Mutex<Option<WeakUnboundedSender<String>>>) -> Option<UnboundedSender<String>> {
+    lock(slot).as_ref().and_then(|w| w.upgrade())
 }
 
 // ---------- chunks ----------
@@ -323,29 +466,36 @@ async fn next_chunk(rx: &mut UnboundedReceiver<String>, size: usize, wait: Durat
     Some(v)
 }
 
-/// Runs one chunk with retries. `make` builds the arguments, any temporary files and a fresh
-/// output handler for each attempt.
+/// Runs one chunk with retries. `seq` reuses an existing chunk (Resume, Retry); None makes a new
+/// one. `make` builds the arguments, any temporary files and a fresh output handler per attempt.
 async fn exec_chunk(
     ctx: &Arc<Ctx>,
     stage: Stage,
+    seq: Option<u32>,
     inputs: &[String],
     stats: &Arc<Mutex<ParseStats>>,
     mut make: impl FnMut() -> std::io::Result<(Vec<String>, Option<TempConfig>, Handler)>,
 ) -> ChunkEnd {
-    let seq = ctx.seq[stage as usize].fetch_add(1, Ordering::Relaxed) + 1;
     let tool = stage.tool();
+    let prior = seq.and_then(|s| lock(&ctx.db).chunk_by_seq(ctx.run_id, stage, s).ok().flatten()).map(|(st, _)| st);
+    let seq = seq.unwrap_or_else(|| ctx.seq[stage as usize].fetch_add(1, Ordering::Relaxed) + 1);
     let id = lock(&ctx.db).insert_chunk(ctx.run_id, stage, seq, inputs).unwrap_or(0);
-    let label = format!("{} chunk {seq}", match stage {
-        Stage::Enumerate => "Enumerate",
-        Stage::Bruteforce => "Bruteforce",
-        Stage::Resolve => "Resolve",
-        Stage::Probe => "Probe",
-    });
+    let label = format!("{} chunk {seq}", stage_label(stage));
     ctx.stage(stage, |s| {
-        s.chunks_total += 1;
-        if s.state == StageState::Pending || s.state == StageState::Done {
+        match prior.as_deref() {
+            None => s.chunks_total += 1,
+            Some("failed") => {
+                s.chunks_done = s.chunks_done.saturating_sub(1);
+                s.chunks_failed = s.chunks_failed.saturating_sub(1);
+                s.error_count = s.error_count.saturating_sub(1);
+            }
+            Some("done") | Some("skipped") => s.chunks_done = s.chunks_done.saturating_sub(1),
+            _ => {}
+        }
+        if matches!(s.state, StageState::Pending | StageState::Done | StageState::Failed | StageState::Paused) {
             s.state = StageState::Running;
             s.started_at.get_or_insert(db::now());
+            s.ended_at = None;
         }
     });
     let mut last_error = String::new();
@@ -361,7 +511,7 @@ async fn exec_chunk(
         };
         match end {
             Ok(JobEnd { cancelled: true, .. }) => {
-                // Stop or Pause: the chunk goes back to pending; its output so far is kept (§11.4).
+                // Pause or Stop: the chunk goes back to pending; its output so far is kept (§11.4).
                 let _ = lock(&ctx.db).chunk_state(id, "pending", attempt, None);
                 return ChunkEnd::Cancelled;
             }
@@ -458,14 +608,14 @@ fn accept_found(ctx: &Ctx, root: &str, found: Vec<subfinder::Found>, to_resolve:
     ctx.stage(Stage::Enumerate, |s| s.out_count = n);
 }
 
-async fn enumerate_root(ctx: Arc<Ctx>, root: String, to_resolve: UnboundedSender<String>) {
+async fn enumerate_root(ctx: Arc<Ctx>, seq: Option<u32>, root: String, to_resolve: UnboundedSender<String>) {
     let started = db::now();
     let stats = Arc::new(Mutex::new(ParseStats::default()));
     let tally = Arc::new(Mutex::new(DropTally::default()));
     let before = lock(&ctx.seen).len();
-    let sources = if ctx.profile.enumerate.all { "all sources".to_string() } else { "default sources".to_string() };
+    let sources = if ctx.profile.enumerate.all { "all sources" } else { "default sources" };
     ctx.say("subfinder", Level::Info, format!("Enumerating {root} with {sources}"));
-    let end = exec_chunk(&ctx, Stage::Enumerate, std::slice::from_ref(&root), &stats, || {
+    let end = exec_chunk(&ctx, Stage::Enumerate, seq, std::slice::from_ref(&root), &stats, || {
         let temp = provider_config::write(&ctx.folder, &ctx.keys)?;
         let args = subfinder::args(&ctx.profile, &temp.config, &temp.provider_config);
         let (c, r, tx, st, ta) = (ctx.clone(), root.clone(), to_resolve.clone(), stats.clone(), tally.clone());
@@ -490,7 +640,10 @@ async fn enumerate_root(ctx: Arc<Ctx>, root: String, to_resolve: UnboundedSender
         ctx.say("reconio", Level::Warn, msg);
     }
     if end == ChunkEnd::Done {
-        let found = { let st = lock(&stats); st.lines - st.failures };
+        let found = {
+            let st = lock(&stats);
+            st.lines - st.failures
+        };
         let passed = lock(&ctx.seen).len() - before;
         ctx.say("subfinder", Level::Ok, format!(
             "Found {} subdomains for {root} in {}, {} passed check 2",
@@ -499,48 +652,51 @@ async fn enumerate_root(ctx: Arc<Ctx>, root: String, to_resolve: UnboundedSender
     }
 }
 
-async fn enumerate(ctx: Arc<Ctx>, to_resolve: UnboundedSender<String>) {
-    ctx.stage(Stage::Enumerate, |s| {
-        s.in_count = ctx.roots.len() as u32;
-        s.state = StageState::Running;
-        s.started_at = Some(db::now());
-    });
-    // The root domains themselves are in scope (check 1 passed) and are resolved and probed too.
-    let roots = ctx.roots.clone();
-    ctx.write("root domains", |c| {
-        for r in &roots {
-            RunDb::upsert_subdomain(c, ctx.run_id, r, r, &["scope".to_string()], false)?;
-        }
-        Ok(())
-    });
-    for r in &roots {
-        if lock(&ctx.seen).insert(r.clone()) {
-            let _ = to_resolve.send(r.clone());
+async fn enumerate(ctx: Arc<Ctx>, roots: Vec<(Option<u32>, String)>, send_roots: bool, to_resolve: UnboundedSender<String>) {
+    if send_roots {
+        ctx.stage(Stage::Enumerate, |s| {
+            s.in_count = ctx.roots.len() as u32;
+            s.state = StageState::Running;
+            s.started_at = Some(db::now());
+        });
+        // The root domains themselves go through check 2 like any host: `*.acme.example` puts
+        // the subdomains in scope, not `acme.example` itself.
+        let tally = Mutex::new(DropTally::default());
+        for r in ctx.roots.clone() {
+            let found = vec![subfinder::Found { host: r.clone(), sources: vec!["scope".to_string()] }];
+            accept_found(&ctx, &r, found, &to_resolve, &tally);
         }
     }
+    let had_work = !roots.is_empty();
     let sem = Arc::new(Semaphore::new(ctx.profile.chunk.parallel.max(1) as usize));
     let mut set = JoinSet::new();
-    for root in roots {
+    for (seq, root) in roots {
         if ctx.cancelled() {
             break;
         }
         let Ok(permit) = sem.clone().acquire_owned().await else { break };
         let (c, tx) = (ctx.clone(), to_resolve.clone());
         set.spawn(async move {
-            enumerate_root(c, root, tx).await;
+            enumerate_root(c, seq, root, tx).await;
             drop(permit);
         });
     }
     while set.join_next().await.is_some() {}
     let n = lock(&ctx.seen).len() as u32;
     ctx.stage(Stage::Enumerate, |s| s.out_count = n);
-    finish_stage(&ctx, Stage::Enumerate);
+    if had_work || send_roots {
+        finish_stage(&ctx, Stage::Enumerate);
+    }
 }
 
 // ---------- resolve ----------
 
-/// Resolves random labels under every root to learn its wildcard answers (§11.2).
+/// Resolves random labels under every root to learn its wildcard answers (§11.2). Once per run
+/// session; a resumed run checks again.
 async fn detect_wildcards(ctx: &Arc<Ctx>) {
+    if ctx.wild_done.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let names: Vec<String> = ctx.roots.iter().flat_map(|r| wildcard::probe_names(r)).collect();
     let found = Arc::new(Mutex::new(Vec::<dnsx::Answer>::new()));
     let sink = found.clone();
@@ -576,7 +732,7 @@ struct ResolveChunk {
     resolved: u32,
 }
 
-/// Check 3 for one dnsx answer (§11.3, §12.3): hostname plus every IP, pending hosts decided.
+/// Check 3 for dnsx answers (§11.3, §12.3): hostname plus every IP, pending hosts decided.
 fn accept_answers(ctx: &Ctx, answers: Vec<dnsx::Answer>, to_probe: &Option<UnboundedSender<String>>, st: &Mutex<ResolveChunk>, tally: &Mutex<DropTally>) {
     if answers.is_empty() {
         return;
@@ -627,16 +783,19 @@ fn accept_answers(ctx: &Ctx, answers: Vec<dnsx::Answer>, to_probe: &Option<Unbou
     ctx.stage(Stage::Resolve, |s| s.out_count = n);
 }
 
-async fn resolve_chunk(ctx: Arc<Ctx>, inputs: Vec<String>, to_probe: Option<UnboundedSender<String>>) {
+async fn resolve_chunk(ctx: Arc<Ctx>, seq: Option<u32>, inputs: Vec<String>, to_probe: Option<UnboundedSender<String>>) {
+    detect_wildcards(&ctx).await;
     let stats = Arc::new(Mutex::new(ParseStats::default()));
     let st = Arc::new(Mutex::new(ResolveChunk::default()));
     let tally = Arc::new(Mutex::new(DropTally::default()));
-    ctx.stage(Stage::Resolve, |s| s.in_count += inputs.len() as u32);
+    if seq.is_none() {
+        ctx.stage(Stage::Resolve, |s| s.in_count += inputs.len() as u32);
+    }
     ctx.say("dnsx", Level::Info, format!(
         "Resolve chunk started, {} hosts, {} threads, {}/s",
         fmt_n(inputs.len() as u64), ctx.profile.resolve.threads, ctx.profile.resolve.rate
     ));
-    let end = exec_chunk(&ctx, Stage::Resolve, &inputs, &stats, || {
+    let end = exec_chunk(&ctx, Stage::Resolve, seq, &inputs, &stats, || {
         let args = dnsx::args(&ctx.profile);
         let (c, tp, s, ss, ta) = (ctx.clone(), to_probe.clone(), st.clone(), stats.clone(), tally.clone());
         let handler: Handler = Box::new(move |batch: Vec<ToolLine>| {
@@ -682,30 +841,41 @@ async fn resolve_chunk(ctx: Arc<Ctx>, inputs: Vec<String>, to_probe: Option<Unbo
     }
 }
 
-async fn resolve(ctx: Arc<Ctx>, mut rx: UnboundedReceiver<String>, to_probe: Option<UnboundedSender<String>>, wildcards: bool) {
+async fn resolve(ctx: Arc<Ctx>, mut rx: UnboundedReceiver<String>, to_probe: Option<UnboundedSender<String>>, again: Vec<(u32, Vec<String>)>) {
     let mut cancel = ctx.cancel.clone();
     let sem = Arc::new(Semaphore::new(ctx.profile.chunk.parallel.max(1) as usize));
     let mut set = JoinSet::new();
     let wait = Duration::from_secs(ctx.profile.chunk.wait_s);
-    let mut first = true;
-    while let Some(chunk) = next_chunk(&mut rx, ctx.profile.chunk.resolve_size, wait, &mut cancel).await {
-        if first && wildcards {
-            detect_wildcards(&ctx).await;
-        }
-        first = false;
+    let mut work = !again.is_empty();
+    // Unfinished chunks first, exactly as they were (§11.4).
+    for (seq, inputs) in again {
         let permit = tokio::select! {
             p = sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
             _ = supervisor::cancelled(&mut cancel) => break,
         };
         let (c, tp) = (ctx.clone(), to_probe.clone());
         set.spawn(async move {
-            resolve_chunk(c, chunk, tp).await;
+            resolve_chunk(c, Some(seq), inputs, tp).await;
+            drop(permit);
+        });
+    }
+    while let Some(chunk) = next_chunk(&mut rx, ctx.profile.chunk.resolve_size, wait, &mut cancel).await {
+        work = true;
+        let permit = tokio::select! {
+            p = sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
+            _ = supervisor::cancelled(&mut cancel) => break,
+        };
+        let (c, tp) = (ctx.clone(), to_probe.clone());
+        set.spawn(async move {
+            resolve_chunk(c, None, chunk, tp).await;
             drop(permit);
         });
     }
     ctx.stage(Stage::Resolve, |s| s.total_known = true);
     while set.join_next().await.is_some() {}
-    finish_stage(&ctx, Stage::Resolve);
+    if work {
+        finish_stage(&ctx, Stage::Resolve);
+    }
 }
 
 // ---------- probe ----------
@@ -788,13 +958,15 @@ fn accept_responses(ctx: &Ctx, rs: Vec<httpx::Response>, st: &Mutex<ProbeChunk>,
     ctx.stage(Stage::Probe, |s| s.out_count = n);
 }
 
-async fn probe_chunk(ctx: Arc<Ctx>, inputs: Vec<String>) -> Vec<String> {
+async fn probe_chunk(ctx: Arc<Ctx>, seq: Option<u32>, inputs: Vec<String>) -> Vec<String> {
     let stats = Arc::new(Mutex::new(ParseStats::default()));
     let st = Arc::new(Mutex::new(ProbeChunk::default()));
     let tally = Arc::new(Mutex::new(DropTally::default()));
-    ctx.stage(Stage::Probe, |s| s.in_count += inputs.len() as u32);
+    if seq.is_none() {
+        ctx.stage(Stage::Probe, |s| s.in_count += inputs.len() as u32);
+    }
     ctx.say("httpx", Level::Info, format!("Probe chunk started, {} hosts, ports {}", fmt_n(inputs.len() as u64), ctx.profile.ports()));
-    let end = exec_chunk(&ctx, Stage::Probe, &inputs, &stats, || {
+    let end = exec_chunk(&ctx, Stage::Probe, seq, &inputs, &stats, || {
         let args = httpx::args(&ctx.profile);
         let (c, s, ss, ta) = (ctx.clone(), st.clone(), stats.clone(), tally.clone());
         let handler: Handler = Box::new(move |batch: Vec<ToolLine>| {
@@ -854,19 +1026,33 @@ async fn probe_chunk(ctx: Arc<Ctx>, inputs: Vec<String>) -> Vec<String> {
 }
 
 /// Returns in-scope redirect targets not yet seen in this run.
-async fn probe(ctx: Arc<Ctx>, mut rx: UnboundedReceiver<String>) -> Vec<String> {
+async fn probe(ctx: Arc<Ctx>, mut rx: UnboundedReceiver<String>, again: Vec<(u32, Vec<String>)>) -> Vec<String> {
     let mut cancel = ctx.cancel.clone();
     let sem = Arc::new(Semaphore::new(ctx.profile.chunk.parallel.max(1) as usize));
     let mut set = JoinSet::new();
     let wait = Duration::from_secs(ctx.profile.chunk.wait_s);
-    while let Some(chunk) = next_chunk(&mut rx, ctx.profile.chunk.probe_size, wait, &mut cancel).await {
+    let mut work = !again.is_empty();
+    for (seq, inputs) in again {
         let permit = tokio::select! {
             p = sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
             _ = supervisor::cancelled(&mut cancel) => break,
         };
         let c = ctx.clone();
         set.spawn(async move {
-            let r = probe_chunk(c, chunk).await;
+            let r = probe_chunk(c, Some(seq), inputs).await;
+            drop(permit);
+            r
+        });
+    }
+    while let Some(chunk) = next_chunk(&mut rx, ctx.profile.chunk.probe_size, wait, &mut cancel).await {
+        work = true;
+        let permit = tokio::select! {
+            p = sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
+            _ = supervisor::cancelled(&mut cancel) => break,
+        };
+        let c = ctx.clone();
+        set.spawn(async move {
+            let r = probe_chunk(c, None, chunk).await;
             drop(permit);
             r
         });
@@ -876,7 +1062,9 @@ async fn probe(ctx: Arc<Ctx>, mut rx: UnboundedReceiver<String>) -> Vec<String> 
     while let Some(r) = set.join_next().await {
         redirects.extend(r.unwrap_or_default());
     }
-    finish_stage(&ctx, Stage::Probe);
+    if work {
+        finish_stage(&ctx, Stage::Probe);
+    }
     redirects.sort();
     redirects.dedup();
     redirects
@@ -884,13 +1072,24 @@ async fn probe(ctx: Arc<Ctx>, mut rx: UnboundedReceiver<String>) -> Vec<String> 
 
 // ---------- the run ----------
 
-async fn pipeline(ctx: &Arc<Ctx>) {
+/// One pass over the stages with the work in `plan`.
+async fn pipeline(ctx: &Arc<Ctx>, plan: Plan) {
     let probe_on = ctx.profile.probe.enabled;
     let (rtx, rrx) = unbounded_channel();
     let (ptx, prx) = unbounded_channel();
-    let e = tokio::spawn(enumerate(ctx.clone(), rtx));
-    let r = tokio::spawn(resolve(ctx.clone(), rrx, probe_on.then_some(ptx), true));
-    let p = probe_on.then(|| tokio::spawn(probe(ctx.clone(), prx)));
+    for h in plan.resolve_hosts {
+        let _ = rtx.send(h);
+    }
+    if probe_on {
+        for h in plan.probe_hosts {
+            let _ = ptx.send(h);
+        }
+    }
+    *lock(&ctx.resolve_tx) = Some(rtx.downgrade());
+    *lock(&ctx.probe_tx) = Some(ptx.downgrade());
+    let e = tokio::spawn(enumerate(ctx.clone(), plan.roots, plan.send_roots, rtx));
+    let r = tokio::spawn(resolve(ctx.clone(), rrx, probe_on.then_some(ptx), plan.resolve_chunks));
+    let p = probe_on.then(|| tokio::spawn(probe(ctx.clone(), prx, plan.probe_chunks)));
     let _ = e.await;
     let _ = r.await;
     let redirects = match p {
@@ -923,15 +1122,30 @@ async fn pipeline(ctx: &Arc<Ctx>) {
     drop(rtx);
     let n = lock(&ctx.seen).len() as u32;
     ctx.stage(Stage::Enumerate, |s| s.out_count = n);
-    let r = tokio::spawn(resolve(ctx.clone(), rrx, Some(ptx), false));
-    let p = tokio::spawn(probe(ctx.clone(), prx));
+    let r = tokio::spawn(resolve(ctx.clone(), rrx, Some(ptx), Vec::new()));
+    let p = tokio::spawn(probe(ctx.clone(), prx, Vec::new()));
     let _ = r.await;
     let _ = p.await;
 }
 
-/// Runs the pipeline to the end, or until Stop. Returns the final state.
-pub async fn run(ctx: Arc<Ctx>) -> RunState {
+/// Waits for chunks retried during the pass (RUN-09).
+async fn join_extra(ctx: &Ctx) {
+    loop {
+        let hs: Vec<JoinHandle<()>> = std::mem::take(&mut *lock(&ctx.extra));
+        if hs.is_empty() {
+            return;
+        }
+        for h in hs {
+            let _ = h.await;
+        }
+    }
+}
+
+/// Runs the pipeline to the end, or until Pause or Stop. Returns the final state. `plan` is a
+/// fresh run's roots, or what is left of a resumed one.
+pub async fn run(ctx: Arc<Ctx>, plan: Plan) -> RunState {
     provider_config::clean(&ctx.folder);
+    let resumed = !plan.send_roots;
     {
         let g = lock(&ctx.db);
         let v = ctx.view();
@@ -942,14 +1156,34 @@ pub async fn run(ctx: Arc<Ctx>) -> RunState {
                 Stage::Probe if ctx.profile.probe.enabled => httpx::display_args(&ctx.profile),
                 _ => Vec::new(),
             };
-            let _ = g.init_stage(ctx.run_id, s, &ctx.tools.version(s.tool), &serde_json::to_string(&args).unwrap_or_default());
+            if !resumed {
+                let _ = g.init_stage(ctx.run_id, s, &ctx.tools.version(s.tool), &serde_json::to_string(&args).unwrap_or_default());
+            }
         }
+        let _ = g.set_run_state(ctx.run_id, RunState::Running, None);
     }
-    ctx.say(
-        "reconio",
-        Level::Info,
-        format!("Run {} started with the {} profile. Root domains: {}", ctx.run_id, ctx.profile.name.label(), ctx.roots.join(", ")),
-    );
+    ctx.update(|v| {
+        v.state = RunState::Running;
+        v.ended_at = None;
+        v.queue_position = None;
+    });
+    if resumed {
+        let left = plan.chunk_count();
+        let hosts = plan.resolve_hosts.len() + plan.probe_hosts.len();
+        ctx.say("reconio", Level::Info, format!(
+            "Run {} resumed: {} unfinished chunk{}{}. It does not start over.",
+            ctx.run_id,
+            fmt_n(left as u64),
+            if left == 1 { "" } else { "s" },
+            if hosts > 0 { format!(" and {} hosts not yet sent to their next stage", fmt_n(hosts as u64)) } else { String::new() }
+        ));
+    } else {
+        ctx.say(
+            "reconio",
+            Level::Info,
+            format!("Run {} started with the {} profile. Root domains: {}", ctx.run_id, ctx.profile.name.label(), ctx.roots.join(", ")),
+        );
+    }
 
     // Log lines reach the UI every 50 ms (NFR-P4); the run state every 500 ms when it changed.
     let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -973,21 +1207,54 @@ pub async fn run(ctx: Arc<Ctx>) -> RunState {
     };
     ctx.publish();
 
-    pipeline(&ctx).await;
+    pipeline(&ctx, plan).await;
+    join_extra(&ctx).await;
+    // Final passes: work that a retried chunk produced after its next stage had closed.
+    for _ in 0..FINAL_PASSES {
+        if ctx.cancelled() {
+            break;
+        }
+        let next = {
+            let g = lock(&ctx.db);
+            resume::build(&g, ctx.run_id, &ctx.roots, ctx.profile.probe.enabled, false).map(|(p, _)| p)
+        };
+        match next {
+            Ok(p) if !p.is_empty() => {
+                pipeline(&ctx, Plan { send_roots: false, ..p }).await;
+                join_extra(&ctx).await;
+            }
+            _ => break,
+        }
+    }
+    *lock(&ctx.resolve_tx) = None;
+    *lock(&ctx.probe_tx) = None;
 
-    let state = if ctx.cancelled() { RunState::Stopped } else { RunState::Completed };
+    let paused = ctx.cancelled() && ctx.pause.load(Ordering::Relaxed);
+    let state = if paused {
+        RunState::Paused
+    } else if ctx.cancelled() {
+        RunState::Stopped
+    } else {
+        RunState::Completed
+    };
     let now = db::now();
     ctx.update(|v| {
         v.state = state;
-        v.ended_at = Some(now);
+        v.ended_at = (state != RunState::Paused).then_some(now);
         for s in v.stages.iter_mut() {
             if matches!(s.state, StageState::Pending | StageState::Running) {
-                s.state = if state == RunState::Stopped { StageState::Skipped } else { StageState::Done };
+                s.state = match state {
+                    RunState::Paused if s.state == StageState::Running => StageState::Paused,
+                    RunState::Paused => StageState::Pending,
+                    RunState::Stopped => StageState::Skipped,
+                    _ => StageState::Done,
+                };
             }
         }
     });
     let v = ctx.view();
     let msg = match state {
+        RunState::Paused => format!("Run {} paused. {} results are kept. Resume runs only the unfinished chunks.", ctx.run_id, fmt_n(v.kept() as u64)),
         RunState::Stopped => format!("Run {} stopped. {} results are kept.", ctx.run_id, fmt_n(v.kept() as u64)),
         _ => format!(
             "Run {} completed in {}: {} found, {} resolved, {} live, {} dropped by scope",

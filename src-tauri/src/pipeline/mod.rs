@@ -8,6 +8,7 @@ pub mod manager;
 pub mod orchestrator;
 pub mod profile;
 pub mod provider_config;
+pub mod resume;
 pub mod store;
 pub mod wildcard;
 
@@ -218,6 +219,33 @@ pub struct RunView {
     /// Hosts whose answers are wildcard DNS: kept, hidden and not probed (§11.2).
     pub wildcard: u32,
     pub classes: StatusClasses,
+    /// Position in the queue of runs waiting for a free slot (RUN-08). None when not queued.
+    pub queue_position: Option<u32>,
+    /// Chunks that failed after every retry, with Retry and Skip actions (RUN-09).
+    pub failed_chunks: Vec<ChunkRef>,
+    /// Unfinished chunks per stage: what Resume runs (RUN-06, RUN-07).
+    pub pending_chunks: Vec<ChunkCount>,
+}
+
+/// One chunk, as the failed-chunk banner and run details show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct ChunkRef {
+    pub stage: Stage,
+    pub seq: u32,
+    /// The stage's chunk count when this was read.
+    pub of: u32,
+    pub hosts: u32,
+    pub attempts: u32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct ChunkCount {
+    pub stage: Stage,
+    pub chunks: u32,
+    pub hosts: u32,
 }
 
 impl RunView {

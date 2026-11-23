@@ -5,6 +5,7 @@
 // ?state=fresh   first launch: onboarding, no engagements
 // ?state=seeded  onboarding done, two engagements, acme.example open with scope rules
 // ?run=done      (default) the last run completed; ?run=none no runs yet; ?run=running run 4 is going
+// ?run=interrupted|paused|queued  run 4 in that state
 import { emit } from "@tauri-apps/api/event";
 import type { ActiveEngagement, Decision, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
 import type { Hint } from "../../src/ipc/bindings/Hint";
@@ -98,23 +99,33 @@ const stage = (stage: StageView["stage"], o: Partial<StageView>): StageView => (
   total_known: false, started_at: null, ended_at: null, ...o,
 });
 function runView(id: number, state: RunView["state"]): RunView {
-  const running = state === "running" || state === "stopping";
+  const running = state !== "completed" && state !== "stopped";
+  const waiting = state === "paused" || state === "interrupted";
   const t0 = now - (running ? 41 * 60 : 7 * 86400);
   return {
     engagement_id: "e-acme", run_id: id, state, profile: "default", roots: ["acme.example"],
-    started_at: t0, ended_at: running ? null : t0 + 72 * 60, error: null, wildcard: 34,
+    started_at: t0, ended_at: state === "interrupted" ? now - 480 : running ? null : t0 + 72 * 60, error: null, wildcard: 34,
+    queue_position: state === "queued" ? 1 : null,
+    failed_chunks: state === "running" ? [{ stage: "probe", seq: 3, of: 10, hosts: 100, attempts: 3, error: "exit status 2" }] : [],
+    pending_chunks: waiting ? [{ stage: "probe", chunks: 3, hosts: 267 }] : [],
     classes: { s2xx: 331, s3xx: 98, s4xx: 117, s5xx: 19, err: 23 },
     stages: [
       stage("enumerate", { state: "done", in_count: 1, out_count: 1284, drop_count: 25, chunks_done: 1, chunks_total: 1, total_known: true, started_at: t0, ended_at: t0 + 161 }),
       stage("bruteforce", { state: "skipped" }),
       stage("resolve", { state: "done", in_count: 1284, out_count: 891, drop_count: 11, chunks_done: 2, chunks_total: 2, total_known: true, started_at: t0 + 3, ended_at: t0 + 372 }),
-      running
+      waiting
+        ? stage("probe", { state: "paused", in_count: 700, out_count: 588, drop_count: 6, chunks_done: 7, chunks_total: 10, total_known: true, started_at: t0 + 10 })
+        : running
         ? stage("probe", { state: "running", in_count: 700, out_count: 588, drop_count: 6, error_count: 1, chunks_done: 7, chunks_failed: 1, chunks_total: 10, total_known: true, started_at: t0 + 10 })
         : stage("probe", { state: "done", in_count: 891, out_count: 588, drop_count: 6, chunks_done: 9, chunks_total: 9, total_known: true, started_at: t0 + 10, ended_at: t0 + 72 * 60 }),
     ],
   };
 }
-let run: RunView | null = runParam === "none" ? null : runParam === "running" ? runView(4, "running") : runView(3, "completed");
+let run: RunView | null =
+  runParam === "none" ? null :
+  ["running", "interrupted", "paused", "queued"].includes(runParam) ? runView(4, runParam as RunView["state"]) :
+  runView(3, "completed");
+const later = (v: RunView) => setTimeout(() => emit("run:state", v), 50);
 const history = (): RunSummary[] =>
   runParam === "none" && (!run || run.state === "running")
     ? []
@@ -292,7 +303,22 @@ export function handler(cmd: string, a: any = {}): unknown {
     }
     case "run_stop":
       if (!run) fail("No run is active in this engagement.");
+      if (["paused", "interrupted", "queued"].includes(run!.state)) {
+        run = { ...run!, state: "stopped", pending_chunks: [], queue_position: null };
+        return run;
+      }
       run = { ...run!, state: "stopping" };
+      return run;
+    case "run_pause":
+      run = { ...run!, state: "pausing" };
+      later((run = { ...runView(4, "paused") }));
+      return { ...run, state: "pausing" };
+    case "run_resume":
+      run = { ...runView(4, "running"), failed_chunks: [] };
+      return run;
+    case "run_chunk_retry":
+    case "run_chunk_skip":
+      run = { ...run!, failed_chunks: run!.failed_chunks.filter((c) => !(c.stage === a.stage && c.seq === a.seq)) };
       return run;
     default:
       throw { code: "io", message: `The accessibility mock does not know the command ${cmd}.` };

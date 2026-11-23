@@ -15,7 +15,10 @@ pub fn settings_get(state: State<'_, AppState>) -> Result<Settings> {
 
 #[tauri::command]
 pub fn settings_set(state: State<'_, AppState>, settings: Settings) -> Result<Settings> {
-    state.store().save_settings(settings)
+    let saved = state.store().save_settings(settings)?;
+    // RUN-08: a higher limit lets queued runs start now.
+    state.runs.set_limit(saved.performance.runs_at_once);
+    Ok(saved)
 }
 
 /// ONB-01: onboarding shows until it is completed once.

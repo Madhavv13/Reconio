@@ -7,6 +7,7 @@ import { EngagementProvider, useEngagement } from "./state/engagement";
 import { RunProvider, useRun } from "./state/run";
 import { PipelineBar } from "./shell/PipelineBar";
 import { PipelineScreen } from "./screens/pipeline/PipelineScreen";
+import { InterruptedDialog } from "./screens/pipeline/RunBanners";
 import { isActiveRun, onboardingDone } from "./ipc";
 import { Onboarding } from "./screens/onboarding/Onboarding";
 import { NewEngagement } from "./screens/engagement-new/NewEngagement";
@@ -17,7 +18,7 @@ import { fmt } from "./ui/format";
 
 type ScreenId = "pipeline" | "scope" | "engagement" | "settings" | "new";
 
-const RUN_WORD: Record<string, string> = { running: "Running", stopping: "Stopping", queued: "Queued", paused: "Paused", pausing: "Pausing" };
+const RUN_WORD: Record<string, string> = { running: "Running", stopping: "Stopping", queued: "Queued", paused: "Paused", pausing: "Pausing", interrupted: "Interrupted" };
 
 function Shell() {
   const { loaded, list, active, open } = useEngagement();
@@ -93,6 +94,8 @@ function Shell() {
           <ErrorBoundary key={current}>{screens[current]()}</ErrorBoundary>
           {running && current !== "new" && <PipelineBar />}
         </div>
+        {/* J3: after a crash, the interrupted run asks to be resumed or discarded. */}
+        {run?.state === "interrupted" && active && <InterruptedDialog key={run.run_id} v={run} engagement={active.engagement.name} />}
       </main>
     </div>
   );

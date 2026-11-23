@@ -197,6 +197,56 @@ const scenarios = [
     },
   },
   {
+    name: "pipeline-interrupted",
+    state: "seeded",
+    query: "&run=interrupted",
+    async run(page, vp) {
+      // J3: the interrupted run asks to be resumed or discarded on launch.
+      await page.getByRole("alertdialog", { name: "Run 4 was interrupted" }).waitFor();
+      await scan(page, vp, "dialog-interrupted");
+      await page.getByRole("button", { name: "Decide later" }).click();
+      await expect(`${vp.label} decide later`, focusLost(page).then((x) => !x), "focus fell to the page body after Decide later");
+      await page.getByText("Run interrupted at").waitFor();
+      await scan(page, vp, "pipeline-interrupted");
+      await page.locator(".banner").getByRole("button", { name: "Discard the rest" }).click();
+      await page.getByRole("alertdialog", { name: "Discard the rest of run 4" }).waitFor();
+      await scan(page, vp, "dialog-discard");
+      await page.keyboard.press("Escape");
+      await expect(`${vp.label} discard dialog`, activeIs(page, () => document.activeElement?.textContent === "Discard the rest"), "Esc did not return focus to Discard the rest");
+      await page.locator(".banner").getByRole("button", { name: "Resume run" }).click();
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await expect(`${vp.label} resume`, focusLost(page).then((x) => !x), "focus fell to the page body after Resume");
+    },
+  },
+  {
+    name: "pipeline-pause",
+    state: "seeded",
+    query: "&run=running",
+    async run(page, vp) {
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      // RUN-09: Skip removes the failed-chunk banner; focus stays on the screen.
+      await page.getByText("Probe chunk 3 of 10 failed").waitFor();
+      await page.locator(".banner").getByRole("button", { name: "Skip" }).click();
+      await page.getByText("Probe chunk 3 of 10 failed").waitFor({ state: "detached" });
+      await expect(`${vp.label} skip chunk`, focusLost(page).then((x) => !x), "focus fell to the page body after Skip");
+      // RUN-06: Pause, then the paused state with Resume on the pipeline bar.
+      await page.getByRole("button", { name: "Pause run 4" }).click();
+      await page.getByText("Run 4 is paused").waitFor();
+      await scan(page, vp, "pipeline-paused");
+      await page.getByRole("region", { name: "Pipeline" }).getByRole("button", { name: "Resume" }).click();
+      await page.getByText("Run 4 is paused").waitFor({ state: "detached" });
+    },
+  },
+  {
+    name: "pipeline-queued",
+    state: "seeded",
+    query: "&run=queued",
+    async run(page, vp) {
+      await page.getByText("Run 4 is queued, position 1").waitFor();
+      await scan(page, vp, "pipeline-queued");
+    },
+  },
+  {
     name: "switcher",
     state: "seeded",
     async run(page, vp) {

@@ -57,6 +57,10 @@ pub fn run() {
             run_cmd::run_profiles,
             run_cmd::run_start,
             run_cmd::run_stop,
+            run_cmd::run_pause,
+            run_cmd::run_resume,
+            run_cmd::run_chunk_retry,
+            run_cmd::run_chunk_skip,
             run_cmd::run_current,
             run_cmd::run_history,
             run_cmd::run_log_tail,
@@ -65,11 +69,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Reconio")
         .run(|app, event| {
-            // Quitting stops active runs so they end as Stopped with every result kept. If Reconio
-            // dies instead, the Job Object ends the tools and the run is resumed as interrupted.
+            // Quitting pauses active runs: every result is kept and the next launch can resume
+            // them. If Reconio dies instead, the Job Object ends the tools and the run comes back
+            // as interrupted (RUN-07).
             if let tauri::RunEvent::Exit = event {
                 let runs = app.state::<AppState>().runs.clone();
-                tauri::async_runtime::block_on(runs.stop_all(std::time::Duration::from_secs(3)));
+                tauri::async_runtime::block_on(runs.pause_all(std::time::Duration::from_secs(3)));
             }
         });
 }
