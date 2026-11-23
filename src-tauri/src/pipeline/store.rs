@@ -147,6 +147,7 @@ impl RunDb {
     pub fn resolved_hosts(&self, run: i64) -> AppResult<Vec<(String, bool)>> {
         let mut st = self.conn.prepare(
             "SELECT s.host, s.wildcard FROM subdomain s WHERE s.scope_state = 'in' AND s.resolved = 1
+             AND (s.probe_decision IS NULL OR s.probe_decision = 'probe')
              AND EXISTS (SELECT 1 FROM dns_record d WHERE d.subdomain_id = s.id AND d.last_seen_run = ?1)",
         )?;
         let rows = st.query_map([run], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?.collect::<Result<_, _>>()?;
@@ -442,6 +443,7 @@ impl RunDb {
             wildcard: self.wildcard_count(run)?,
             classes: self.classes(run)?,
             queue_position: None,
+            held: self.held_count(run)?,
             failed_chunks: failed,
             pending_chunks: pending,
         }))

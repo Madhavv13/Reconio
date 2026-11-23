@@ -136,3 +136,21 @@ export type { ChunkRow } from "./bindings/ChunkRow";
 export const runDetails = (runId: number) => call<RunDetailsView>("run_details", { runId });
 export const runDrops = (runId: number, filter: DropFilter, offset: number, limit: number) =>
   call<DropPage>("run_drops", { runId, filter, offset, limit });
+
+// ---------- third-party hosts (SCOPE-11) ----------
+import type { ThirdPartyView } from "./bindings/ThirdPartyView";
+import type { TpPolicy } from "./bindings/TpPolicy";
+import type { HostChoice } from "./bindings/HostChoice";
+import type { ProviderChoice } from "./bindings/ProviderChoice";
+export type { ThirdPartyView, TpPolicy, HostChoice, ProviderChoice };
+export type { TpGroup } from "./bindings/TpGroup";
+export type { TpHost } from "./bindings/TpHost";
+export type { Remembered } from "./bindings/Remembered";
+export type { Policy } from "./bindings/Policy";
+export type { ProviderClass } from "./bindings/ProviderClass";
+export const thirdPartyList = () => call<ThirdPartyView>("third_party_list");
+export const thirdPartyDecide = (hosts: HostChoice[], providers: ProviderChoice[], remember: boolean) =>
+  call<string[]>("third_party_decide", { hosts, providers, remember });
+export const thirdPartyForget = (id: number) => call<void>("third_party_forget", { id });
+export const thirdPartyPolicyGet = () => call<TpPolicy>("third_party_policy_get");
+export const thirdPartyPolicySet = (policy: TpPolicy) => call<TpPolicy>("third_party_policy_set", { policy });

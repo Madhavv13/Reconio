@@ -7,7 +7,7 @@
 // ?run=done      (default) the last run completed; ?run=none no runs yet; ?run=running run 4 is going
 // ?run=interrupted|paused|queued  run 4 in that state
 import { emit } from "@tauri-apps/api/event";
-import type { ActiveEngagement, ChunkRow, Decision, DropRow, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
+import type { ActiveEngagement, ChunkRow, ThirdPartyView, TpHost, TpPolicy, Decision, DropRow, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
 import type { Hint } from "../../src/ipc/bindings/Hint";
 import type { Kind } from "../../src/ipc/bindings/Kind";
 
@@ -106,6 +106,7 @@ function runView(id: number, state: RunView["state"]): RunView {
     engagement_id: "e-acme", run_id: id, state, profile: "default", roots: ["acme.example"],
     started_at: t0, ended_at: state === "interrupted" ? now - 480 : running ? null : t0 + 72 * 60, error: null, wildcard: 34,
     queue_position: state === "queued" ? 1 : null,
+    held: state === "completed" || state === "stopped" ? 0 : 7,
     failed_chunks: state === "running" ? [{ stage: "probe", seq: 3, of: 10, hosts: 100, attempts: 3, error: "exit status 2" }] : [],
     pending_chunks: waiting ? [{ stage: "probe", chunks: 3, hosts: 267 }] : [],
     classes: { s2xx: 331, s3xx: 98, s4xx: 117, s5xx: 19, err: 23 },
@@ -181,6 +182,37 @@ function details(id: number) {
     },
   };
 }
+
+// Third-party hosts of run 4, as in third-party.html.
+const tpHost = (host: string, chain: string[], ip: string, decision = "held", how: string | null = null): TpHost =>
+  ({ host, chain, ips: [ip], decision, how, decided_by: how ? "pentester" : null, decided_at: how ? now - 3600 : null, probed: decision === "probe" });
+let tpPolicy: TpPolicy = { policy: "ask", cdn_as_third_party: false };
+const tp: ThirdPartyView = {
+  run_id: 4,
+  policy: tpPolicy,
+  held: 7,
+  groups: [
+    { provider: "Shopify", class: "hosted", out_rule: null, hosts: [
+      tpHost("shop.acme.example", ["acme-shop.myshopify.com", "shops.myshopify.com"], "23.227.38.65"),
+      tpHost("store-eu.acme.example", ["acme-eu.myshopify.com", "shops.myshopify.com"], "23.227.38.74")] },
+    { provider: "Zendesk", class: "hosted", out_rule: null, hosts: [
+      tpHost("help.acme.example", ["acme.zendesk.com"], "216.198.54.1"),
+      tpHost("support.acme.example", ["acme.zendesk.com"], "216.198.54.1"),
+      tpHost("kb.acme.example", ["acme-kb.zendesk.com"], "216.198.53.1")] },
+    { provider: "Unknown third party", class: "unknown", out_rule: null, hosts: [
+      tpHost("careers.acme.example", ["acme.jobs-hosting.example"], "198.51.100.140"),
+      tpHost("promo.acme.example", ["lb-7731.pagehost.example", "edge-3.pagehost.example"], "198.51.100.88")] },
+    { provider: "Heroku", class: "hosted", out_rule: null, hosts: [
+      tpHost("legacy-app.acme.example", ["acme-legacy.herokuapp.com"], "54.83.1.10", "skip", "remembered_provider")] },
+    { provider: "GitHub Pages", class: "hosted", out_rule: null, hosts: [
+      tpHost("docs.acme.example", ["acme.github.io"], "185.199.108.153", "probe", "remembered_host")] },
+  ],
+  remembered: [
+    { id: 1, match_kind: "provider", value: "Heroku", decision: "skip", decided_by: "pentester", decided_at: now - 7 * 86400 },
+    { id: 2, match_kind: "host", value: "docs.acme.example", decision: "probe", decided_by: "pentester", decided_at: now - 7 * 86400 },
+    { id: 3, match_kind: "provider", value: "Cloudflare Pages", decision: "probe", decided_by: "pentester", decided_at: now - 14 * 86400 },
+  ],
+};
 
 const logLines = (): LogLine[] => LOG.map(([tool, level, msg], i) => ({ t: (now - 600 + i * 20) * 1000, tool, level, msg }));
 const PROFILES: ProfileView[] = [
@@ -328,6 +360,26 @@ export function handler(cmd: string, a: any = {}): unknown {
     case "run_log_tail": return logLines();
     case "run_open_log": return null;
     case "run_details": return details(a.runId);
+    case "third_party_list": return runParam === "none" ? { ...tp, run_id: null, held: 0, groups: [] } : { ...tp, policy: tpPolicy };
+    case "third_party_policy_get": return tpPolicy;
+    case "third_party_policy_set": tpPolicy = a.policy; return tpPolicy;
+    case "third_party_forget": tp.remembered = tp.remembered.filter((r) => r.id !== a.id); return null;
+    case "third_party_decide": {
+      const probe: string[] = [];
+      for (const g of tp.groups) {
+        const pd = a.providers.find((p: { provider: string }) => p.provider === g.provider)?.decision;
+        for (const h of g.hosts) {
+          const d = a.hosts.find((x: { host: string }) => x.host === h.host)?.decision ?? (h.decision === "held" ? pd : undefined);
+          if (!d) continue;
+          h.decision = d;
+          h.how = "host";
+          if (d === "probe") probe.push(h.host);
+        }
+      }
+      tp.held = tp.groups.reduce((n, g) => n + g.hosts.filter((h) => h.decision === "held").length, 0);
+      if (run) run = { ...run, held: tp.held };
+      return probe;
+    }
     case "run_drops": {
       if (runParam === "none" && !run) return { rows: [], total: 0, by_stage: [] };
       const rows = DROPS.filter((d) => a.filter === "all" || d.stage === a.filter).sort((x, y) => y.id - x.id);

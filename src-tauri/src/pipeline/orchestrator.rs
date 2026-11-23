@@ -16,6 +16,7 @@ use super::log::{Level, RunLog};
 use super::provider_config::{self, TempConfig};
 use super::resume::{self, Loaded, Plan};
 use super::store::{HttpRow, RunDb};
+use super::thirdparty::{self, TpConfig};
 use super::wildcard::{self, Wildcards};
 use super::{Events, Profile, RunState, RunView, Stage, StageState};
 use crate::db;
@@ -88,6 +89,8 @@ pub struct Ctx {
     probe_tx: Mutex<Option<WeakUnboundedSender<String>>>,
     /// Chunks retried while the run goes on (RUN-09).
     extra: Mutex<Vec<JoinHandle<()>>>,
+    /// Third-party policy and remembered decisions, read when the run starts (SCOPE-11).
+    tp: Mutex<Option<TpConfig>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -186,6 +189,7 @@ impl Ctx {
             wildcard: 0,
             classes: Default::default(),
             queue_position: None,
+            held: 0,
             failed_chunks: Vec::new(),
             pending_chunks: Vec::new(),
         };
@@ -218,7 +222,26 @@ impl Ctx {
             resolve_tx: Mutex::new(None),
             probe_tx: Mutex::new(None),
             extra: Mutex::new(Vec::new()),
+            tp: Mutex::new(None),
         }
+    }
+
+    pub fn set_third_party(&self, cfg: TpConfig) {
+        *lock(&self.tp) = Some(cfg);
+    }
+
+    /// SCOPE-11: hosts the user chose to probe while the run goes on. They join the probe queue
+    /// if it is open; otherwise the final pass probes them.
+    pub fn release(&self, hosts: Vec<String>) {
+        let tx = if self.profile.probe.enabled { upgrade(&self.probe_tx) } else { None };
+        for h in hosts {
+            if let Some(tx) = &tx {
+                if lock(&self.probed).insert(h.clone()) {
+                    let _ = tx.send(h);
+                }
+            }
+        }
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// Continues a run: what it found, dropped and counted so far (RUN-06, RUN-07).
@@ -346,15 +369,16 @@ impl Ctx {
 
     /// The current view, with counts from the database, saved and sent to the UI.
     pub fn publish(&self) {
-        let (classes, lists) = {
+        let (classes, lists, held) = {
             let g = lock(&self.db);
-            (g.classes(self.run_id).unwrap_or_default(), g.chunk_lists(self.run_id).unwrap_or_default())
+            (g.classes(self.run_id).unwrap_or_default(), g.chunk_lists(self.run_id).unwrap_or_default(), g.held_count(self.run_id).unwrap_or(0))
         };
         let wildcard = lock(&self.wild_hosts).len() as u32;
         let v = {
             let mut v = lock(&self.view);
             v.classes = classes;
             v.wildcard = wildcard;
+            v.held = held;
             (v.failed_chunks, v.pending_chunks) = lists;
             v.clone()
         };
@@ -731,6 +755,9 @@ async fn detect_wildcards(ctx: &Arc<Ctx>) {
 struct ResolveChunk {
     answered: HashSet<String>,
     resolved: u32,
+    /// Third-party hosts held for review, and those decided without asking, by provider.
+    held: BTreeMap<String, u32>,
+    skipped: u32,
 }
 
 /// Check 3 for dnsx answers (§11.3, §12.3): hostname plus every IP, pending hosts decided.
@@ -771,6 +798,30 @@ fn accept_answers(ctx: &Ctx, answers: Vec<dnsx::Answer>, to_probe: &Option<Unbou
             }
             if lock(&ctx.resolved).insert(a.host.clone()) {
                 lock(st).resolved += 1;
+            }
+            // SCOPE-11: a host whose CNAME chain leads to a third party is held, probed or skipped.
+            let tp = lock(&ctx.tp).clone();
+            if let Some(cfg) = tp {
+                let flag = thirdparty::classify(&a.cname, &ctx.matcher, cfg.policy.cdn_as_third_party);
+                match &flag {
+                    Some(f) => {
+                        let (d, how) = cfg.decide(&a.host, &f.provider);
+                        RunDb::set_third_party(c, &a.host, Some(f), d, how)?;
+                        match d {
+                            Some(thirdparty::TpDecision::Probe) => {}
+                            Some(thirdparty::TpDecision::Skip) => {
+                                lock(st).skipped += 1;
+                                continue;
+                            }
+                            None => {
+                                *lock(st).held.entry(f.provider.clone()).or_default() += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    None if !a.cname.is_empty() => RunDb::set_third_party(c, &a.host, None, None, "")?,
+                    None => {}
+                }
             }
             if let Some(tx) = to_probe {
                 if lock(&ctx.probed).insert(a.host.clone()) {
@@ -840,6 +891,21 @@ async fn resolve_chunk(ctx: Arc<Ctx>, seq: Option<u32>, inputs: Vec<String>, to_
     }
     if let Some(msg) = lock(&tally).summary(3, "host") {
         ctx.say("reconio", Level::Warn, msg);
+    }
+    let (held, skipped) = {
+        let g = lock(&st);
+        (g.held.clone(), g.skipped)
+    };
+    let n: u32 = held.values().sum();
+    if n > 0 {
+        let who = held.iter().map(|(p, c)| format!("{p} {c}")).collect::<Vec<_>>().join(", ");
+        ctx.say("reconio", Level::Warn, format!(
+            "{} host{} point to a third party and {} held for review before probing: {who}",
+            fmt_n(n as u64), if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" }
+        ));
+    }
+    if skipped > 0 {
+        ctx.say("reconio", Level::Info, format!("{} third-party host{} skipped by a remembered decision or the engagement policy", fmt_n(skipped as u64), if skipped == 1 { "" } else { "s" }));
     }
 }
 

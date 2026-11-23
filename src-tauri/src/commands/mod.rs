@@ -3,6 +3,7 @@
 
 pub mod engagement;
 pub mod run;
+pub mod thirdparty;
 pub mod scope;
 pub mod settings;
 pub mod tools;

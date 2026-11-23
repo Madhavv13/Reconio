@@ -200,7 +200,10 @@ impl RunManager {
                 }
                 let profile: Profile = serde_json::from_str(&db.profile_json(run)?)
                     .unwrap_or_else(|_| Profile::build(ProfileName::Default, &settings));
-                let (plan, loaded) = resume::build(&db, run, &roots, profile.probe.enabled, true)?;
+                // The user's Resume of a paused or interrupted run retries failed chunks too; a
+                // finished run is reopened only for chunks or hosts marked for work (Retry, Probe).
+                let include_failed = matches!(state, RunState::Paused | RunState::Interrupted);
+                let (plan, loaded) = resume::build(&db, run, &roots, profile.probe.enabled, include_failed)?;
                 (run, profile, plan, loaded)
             }
         };
@@ -232,6 +235,9 @@ impl RunManager {
         let ctx = Arc::new(Ctx::new(engagement_id.clone(), folder, run_id, profile, tools, Matcher::new(&rules), roots, keys, db, events, cancel_rx));
         if let Some((l, started)) = loaded {
             ctx.load(l, started);
+        }
+        if let Ok(cfg) = RunDb::open(&ctx.folder).and_then(|d| d.tp_config()) {
+            ctx.set_third_party(cfg);
         }
         // RUN-08: beyond the limit the run waits in the queue, with its position on screen.
         let queued = self.running_count() >= self.limit.load(Ordering::Relaxed);
@@ -378,6 +384,43 @@ impl RunManager {
             }
             _ => Ok(db.run_view(&engagement_id, run, roots::root_domains(&db.rules()?))?),
         }
+    }
+
+    /// SCOPE-11: applies Probe and Skip choices. Hosts chosen for Probe are probed as part of
+    /// the same run: at once if it is going, by reopening it if it has finished, and on Resume
+    /// if it is paused or interrupted.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn decide(
+        self: &Arc<Self>,
+        engagement_id: String,
+        folder: PathBuf,
+        settings: Settings,
+        tools: Option<ToolSet>,
+        hosts: Vec<super::thirdparty::HostChoice>,
+        providers: Vec<super::thirdparty::ProviderChoice>,
+        remember: bool,
+        events: Arc<dyn Events>,
+    ) -> AppResult<Vec<String>> {
+        let db = RunDb::open(&folder)?;
+        let run = match self.view(&engagement_id) {
+            Some(v) => v.run_id,
+            None => db.last_run_id()?.ok_or_else(|| AppError::new(ErrorCode::NotFound, "No run to decide for."))?,
+        };
+        let probe = db.decide(run, &hosts, &providers, remember)?;
+        if let Some((ctx, _)) = self.handle_ctx(&engagement_id) {
+            if remember {
+                if let Ok(cfg) = db.tp_config() {
+                    ctx.set_third_party(cfg);
+                }
+            }
+            ctx.say("reconio", super::Level::Info, format!("Third-party decisions applied: {} host{} to probe", probe.len(), if probe.len() == 1 { "" } else { "s" }));
+            ctx.release(probe.clone());
+            ctx.publish();
+        } else if !probe.is_empty() && db.run_state(run)? == Some(RunState::Completed) {
+            drop(db);
+            self.resume(engagement_id, folder, settings, tools, run, events).await?;
+        }
+        Ok(probe)
     }
 
     /// RUN-09: leaves a failed chunk out.

@@ -286,6 +286,46 @@ const scenarios = [
     },
   },
   {
+    name: "third-party",
+    state: "seeded",
+    query: "&run=running",
+    async run(page, vp) {
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await page.getByRole("button", { name: "7 held, review" }).click();
+      await page.getByRole("heading", { level: 1, name: "Third-party hosts" }).waitFor();
+      await page.getByText("7 hosts point to a third party").waitFor();
+      await scan(page, vp, "third-party");
+      // J6: Skip for Shopify, Probe for one unknown host, remembered.
+      await page.getByRole("button", { name: "Skip all 2" }).first().click();
+      await page.getByRole("group", { name: "Decision for careers.acme.example" }).getByRole("button", { name: "Probe" }).click();
+      await page.getByRole("checkbox", { name: "Remember for this engagement" }).check();
+      await page.getByRole("button", { name: "Apply 3 decisions" }).click();
+      await page.getByText("4 hosts point to a third party").waitFor();
+      await expect(`${vp.label} apply decisions`, focusLost(page).then((x) => !x), "focus fell to the page body after Apply");
+      await page.getByRole("group", { name: "Show" }).getByRole("button", { name: "All" }).click();
+      await page.getByRole("heading", { name: "Decided in this run" }).waitFor();
+      await scan(page, vp, "third-party-all");
+      await page.getByRole("button", { name: "Forget Heroku" }).click();
+      await page.getByRole("button", { name: "Forget Heroku" }).waitFor({ state: "detached" });
+      await expect(`${vp.label} forget`, focusLost(page).then((x) => !x), "focus fell to the page body after Forget");
+    },
+  },
+  {
+    name: "third-party-empty",
+    state: "seeded",
+    query: "&run=none",
+    async run(page, vp) {
+      await page.getByRole("button", { name: "Engagement settings" }).click();
+      await page.getByRole("heading", { name: "Third-party hosts" }).waitFor();
+      await page.getByRole("group", { name: "Hosts that point to a third party" }).getByRole("button", { name: "Skip" }).click();
+      await page.getByText(/Hosts that point to a third party: Skip/).waitFor({ state: "attached" });
+      await page.getByRole("button", { name: "Manage" }).click();
+      await page.getByRole("heading", { level: 1, name: "Third-party hosts" }).waitFor();
+      await page.getByText("No hosts are held").waitFor();
+      await scan(page, vp, "third-party-empty");
+    },
+  },
+  {
     name: "switcher",
     state: "seeded",
     async run(page, vp) {

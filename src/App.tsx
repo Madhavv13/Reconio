@@ -10,6 +10,7 @@ import { PipelineScreen } from "./screens/pipeline/PipelineScreen";
 import { InterruptedDialog } from "./screens/pipeline/RunBanners";
 import { RunDetailsScreen } from "./screens/run-details/RunDetails";
 import { DroppedScreen } from "./screens/dropped/Dropped";
+import { ThirdPartyScreen } from "./screens/third-party/ThirdParty";
 import { isActiveRun, onboardingDone } from "./ipc";
 import { Onboarding } from "./screens/onboarding/Onboarding";
 import { NewEngagement } from "./screens/engagement-new/NewEngagement";
@@ -18,9 +19,9 @@ import { EngagementSettings } from "./screens/engagement-settings/EngagementSett
 import { Settings } from "./screens/settings/Settings";
 import { fmt } from "./ui/format";
 
-type ScreenId = "pipeline" | "run-details" | "dropped" | "scope" | "engagement" | "settings" | "new";
+type ScreenId = "pipeline" | "run-details" | "third-party" | "dropped" | "scope" | "engagement" | "settings" | "new";
 /** Screens that belong to a sidebar item without being one. */
-const NAV_OF: Partial<Record<ScreenId, ScreenId>> = { "run-details": "pipeline" };
+const NAV_OF: Partial<Record<ScreenId, ScreenId>> = { "run-details": "pipeline", "third-party": "pipeline" };
 
 const RUN_WORD: Record<string, string> = { running: "Running", stopping: "Stopping", queued: "Queued", paused: "Paused", pausing: "Pausing", interrupted: "Interrupted" };
 
@@ -32,6 +33,12 @@ function Shell() {
   const [screen, setScreen] = useState<ScreenId>("pipeline");
   // The run that Run details and Dropped by scope show; null means the latest.
   const [pickedRun, setPickedRun] = useState<number | null>(null);
+  // Third-party hosts opened from Engagement settings → Manage: scroll to the remembered list.
+  const [tpRemembered, setTpRemembered] = useState(false);
+  const openThirdParty = (remembered: boolean) => {
+    setTpRemembered(remembered);
+    setScreen("third-party");
+  };
   const engagementId = active?.engagement.id;
   useEffect(() => setPickedRun(null), [engagementId]);
 
@@ -90,17 +97,19 @@ function Shell() {
         onEditScope={() => setScreen("scope")}
         onCustomize={() => setScreen("settings")}
         onDetails={(id) => { setPickedRun(id); setScreen("run-details"); }}
+        onThirdParty={() => openThirdParty(false)}
       />
     ),
+    "third-party": () => <ThirdPartyScreen focusRemembered={tpRemembered} onPolicy={() => setScreen("engagement")} />,
     "run-details": () => {
       const id = pickedRun ?? run?.run_id;
-      return id == null ? <PipelineScreen onEditScope={() => setScreen("scope")} onCustomize={() => setScreen("settings")} onDetails={() => {}} /> : (
+      return id == null ? <PipelineScreen onEditScope={() => setScreen("scope")} onCustomize={() => setScreen("settings")} onDetails={() => {}} onThirdParty={() => openThirdParty(false)} /> : (
         <RunDetailsScreen key={id} runId={id} onRun={setPickedRun} onBack={() => setScreen("pipeline")} />
       );
     },
     dropped: () => <DroppedScreen runId={pickedRun} onRun={setPickedRun} onEditScope={() => setScreen("scope")} />,
     scope: () => <ScopeScreen />,
-    engagement: () => <EngagementSettings />,
+    engagement: () => <EngagementSettings onManageThirdParty={() => openThirdParty(true)} />,
     settings: () => <Settings />,
   };
 
@@ -118,7 +127,7 @@ function Shell() {
       <main className="app-main">
         <div className={running && current !== "new" ? "content" : "content no-pipe"}>
           <ErrorBoundary key={current}>{screens[current]()}</ErrorBoundary>
-          {running && current !== "new" && <PipelineBar onDropped={() => { setPickedRun(null); setScreen("dropped"); }} />}
+          {running && current !== "new" && <PipelineBar onDropped={() => { setPickedRun(null); setScreen("dropped"); }} onThirdParty={() => openThirdParty(false)} />}
         </div>
         {/* J3: after a crash, the interrupted run asks to be resumed or discarded. */}
         {run?.state === "interrupted" && active && <InterruptedDialog key={run.run_id} v={run} engagement={active.engagement.name} />}

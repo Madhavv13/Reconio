@@ -52,7 +52,7 @@ fn clean_opt(s: Option<String>) -> Option<String> {
     s.map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
 }
 
-fn os_user() -> String {
+pub fn os_user() -> String {
     let u = whoami::username();
     if u.trim().is_empty() { "unknown user".into() } else { u }
 }

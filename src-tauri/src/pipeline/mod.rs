@@ -11,6 +11,7 @@ pub mod profile;
 pub mod provider_config;
 pub mod resume;
 pub mod store;
+pub mod thirdparty;
 pub mod wildcard;
 
 use crate::tools::Tool;
@@ -222,6 +223,8 @@ pub struct RunView {
     pub classes: StatusClasses,
     /// Position in the queue of runs waiting for a free slot (RUN-08). None when not queued.
     pub queue_position: Option<u32>,
+    /// Third-party hosts waiting for Probe or Skip (SCOPE-11).
+    pub held: u32,
     /// Chunks that failed after every retry, with Retry and Skip actions (RUN-09).
     pub failed_chunks: Vec<ChunkRef>,
     /// Unfinished chunks per stage: what Resume runs (RUN-06, RUN-07).

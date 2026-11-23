@@ -7,11 +7,12 @@ import type { AppError } from "../../ipc";
 import { Dialog } from "../../ui/Dialog";
 import { fmtBytes, fmtTime } from "../../ui/format";
 import { announce, keepFocus } from "../../ui/a11y";
+import { ThirdPartySettings } from "./ThirdPartySettings";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
 // Engagement settings: details, authorization record (ENG-03), storage, delete (ENG-06).
-export function EngagementSettings() {
+export function EngagementSettings({ onManageThirdParty }: { onManageThirdParty: () => void }) {
   const { active, update, remove } = useEngagement();
   const e = active?.engagement;
   const [name, setName] = useState("");
@@ -125,6 +126,7 @@ export function EngagementSettings() {
           </section>
         </div>
 
+        <ThirdPartySettings onManage={onManageThirdParty} />
         <section className="panel">
           <div className="panel-head"><h2 className="panel-title">Engagement actions</h2></div>
           <div className="set-row">

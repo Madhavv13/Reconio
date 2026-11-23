@@ -19,6 +19,10 @@ wildcard: number, classes: StatusClasses,
  */
 queue_position: number | null, 
 /**
+ * Third-party hosts waiting for Probe or Skip (SCOPE-11).
+ */
+held: number, 
+/**
  * Chunks that failed after every retry, with Retry and Skip actions (RUN-09).
  */
 failed_chunks: Array<ChunkRef>, 

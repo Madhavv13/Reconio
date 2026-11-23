@@ -148,9 +148,10 @@ async fn full_run_applies_every_scope_check() {
     assert_eq!(last.state, RunState::Completed);
     assert_eq!(last.stage(Stage::Enumerate).out_count, 8, "root + 7 names that passed check 2");
     assert_eq!(last.stage(Stage::Resolve).out_count, 7, "nx does not resolve");
-    assert_eq!(last.stage(Stage::Probe).out_count, 7);
+    assert_eq!(last.stage(Stage::Probe).out_count, 6, "shop.acme.example points to Shopify and is held");
+    assert_eq!(last.held, 1);
     assert_eq!(last.stage(Stage::Bruteforce).state, reconio_lib::pipeline::StageState::Skipped);
-    assert_eq!(last.classes.s2xx + last.classes.s3xx, 7);
+    assert_eq!(last.classes.s2xx + last.classes.s3xx, 6);
     // Arguments are recorded without temporary paths or keys (RUN-11).
     let args: String = c.query_row("SELECT args FROM run_stage WHERE stage = 'enumerate'", [], |r| r.get(0)).unwrap();
     assert!(args.contains("<temp provider config>") && args.contains("-duc"), "{args}");
@@ -284,7 +285,7 @@ async fn pause_and_resume_lose_and_duplicate_nothing() {
     wait_done(&m, &eng.id, Duration::from_secs(60)).await;
     assert_eq!(state_of(&c), "completed");
     assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE state <> 'done'"), 0);
-    let resolved = count(&c, "SELECT COUNT(*) FROM subdomain WHERE resolved = 1 AND wildcard = 0");
+    let resolved = count(&c, "SELECT COUNT(*) FROM subdomain WHERE resolved = 1 AND wildcard = 0 AND probe_decision IS NULL");
     assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service"), resolved, "every resolved host probed exactly once");
     assert_eq!(count(&c, "SELECT COUNT(*) FROM run"), 1, "Resume continues the same run");
     let last = ev.states.lock().unwrap().last().unwrap().clone();
@@ -318,7 +319,7 @@ async fn a_crashed_run_is_interrupted_and_resumes() {
     fresh.resume(eng.id.clone(), eng.folder.clone(), one_at_a_time(), Some(tools()), run, ev.clone()).await.unwrap();
     wait_done(&fresh, &eng.id, Duration::from_secs(60)).await;
     assert_eq!(state_of(&c), "completed");
-    let resolved = count(&c, "SELECT COUNT(*) FROM subdomain WHERE resolved = 1 AND wildcard = 0");
+    let resolved = count(&c, "SELECT COUNT(*) FROM subdomain WHERE resolved = 1 AND wildcard = 0 AND probe_decision IS NULL");
     assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service"), resolved);
 }
 
@@ -370,4 +371,65 @@ async fn runs_beyond_the_limit_wait_in_a_queue() {
     wait_done(&m, &b.id, Duration::from_secs(30)).await;
     assert_eq!(state_of(&db(&a)), "stopped");
     assert_eq!(state_of(&db(&b)), "completed");
+}
+
+/// SCOPE-11 / J6: a host whose CNAME points to a hosted service is held and never sent to httpx
+/// before the user chooses Probe. Probe on a finished run probes only that host, in the same run;
+/// remembered, the decision applies in the next run without asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn third_party_hosts_are_held_until_the_user_chooses() {
+    use reconio_lib::pipeline::thirdparty::{ProviderChoice, TpDecision as Decision};
+    let eng = engagement("*.acme.example", "");
+    let (m, ev, _) = run(&eng, ProfileName::Default).await;
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    let c = db(&eng);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM subdomain WHERE host = 'shop.acme.example' AND third_party = 'Shopify' AND probe_decision = 'held'"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE stage = 'probe' AND inputs LIKE '%shop.acme.example%'"), 0, "never sent to httpx");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url LIKE '%shop.acme.example%'"), 0);
+    let last = ev.states.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.held, 1);
+    assert!(ev.lines.lock().unwrap().iter().any(|l| l.msg.contains("held for review") && l.msg.contains("Shopify")));
+
+    // The review list groups it under Shopify with its full chain.
+    let rdb = reconio_lib::pipeline::store::RunDb::open(&eng.folder).unwrap();
+    let v = rdb.third_party_view(Some(last.run_id)).unwrap();
+    assert_eq!(v.groups.len(), 1);
+    assert_eq!(v.groups[0].provider, "Shopify");
+    assert_eq!(v.groups[0].hosts[0].chain, vec!["acme-shop.myshopify.com", "shops.myshopify.com"]);
+    drop(rdb);
+
+    // Probe for the provider, remembered: the finished run reopens and probes only that host.
+    let live_before = count(&c, "SELECT COUNT(*) FROM http_service");
+    let probe = m
+        .decide(eng.id.clone(), eng.folder.clone(), settings(), Some(tools()), vec![], vec![ProviderChoice { provider: "Shopify".into(), decision: Decision::Probe }], true, ev.clone())
+        .await
+        .unwrap();
+    assert_eq!(probe, vec!["shop.acme.example"]);
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    assert_eq!(state_of(&c), "completed");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run"), 1, "probed as part of the same run");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service"), live_before + 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM third_party_decision WHERE match_kind = 'provider' AND value = 'Shopify' AND decision = 'probe' AND decided_by <> ''"), 1);
+
+    // Next run: the remembered decision applies without asking.
+    let ev2 = Arc::new(Collect::default());
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
+    m.start(req, ev2.clone()).await.unwrap();
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM subdomain WHERE host = 'shop.acme.example' AND probe_decision = 'probe' AND decided_how = 'remembered_provider'"), 1);
+    assert_eq!(ev2.states.lock().unwrap().last().unwrap().held, 0);
+}
+
+/// The engagement policy Skip decides without asking; such hosts stay in scope and are not probed.
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_skip_never_probes_third_party_hosts() {
+    use reconio_lib::pipeline::thirdparty::{Policy, TpPolicy};
+    let eng = engagement("*.acme.example", "");
+    reconio_lib::pipeline::store::RunDb::open(&eng.folder).unwrap().set_tp_policy(TpPolicy { policy: Policy::Skip, cdn_as_third_party: false }).unwrap();
+    let (m, ev, _) = run(&eng, ProfileName::Default).await;
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    let c = db(&eng);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM subdomain WHERE host = 'shop.acme.example' AND probe_decision = 'skip' AND scope_state = 'in'"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url LIKE '%shop.acme.example%'"), 0);
+    assert_eq!(ev.states.lock().unwrap().last().unwrap().held, 0);
 }

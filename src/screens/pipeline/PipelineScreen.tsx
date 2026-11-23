@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
-import { Activity, AlertCircle, ArrowRight, Check, History, Play } from "lucide-react";
+import { Activity, AlertCircle, AlertTriangle, ArrowRight, Check, History, Play } from "lucide-react";
 import { Screen } from "../../shell/Screen";
 import { useRun } from "../../state/run";
 import { asAppError, isActiveRun, runProfiles, scopeList, type ProfileName, type ProfileView, type RunView, type ScopeView } from "../../ipc";
@@ -11,6 +11,8 @@ import { Funnel, PROFILE_LABEL, STAGE_NAME, StageCard, fmtClock, fmtDur, funnelO
 import { FailedChunkBanner, StateBanner, stoppedStage } from "./RunBanners";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
+
+type Nav = { onEditScope: () => void; onCustomize: () => void; onDetails: (id: number) => void; onThirdParty: () => void };
 
 const STATE_WORD: Record<string, string> = {
   completed: "Completed",
@@ -30,6 +32,7 @@ function summaryNote(v: RunView, running: boolean): string {
   if (v.wildcard) parts.push(`${fmt(v.wildcard)} wildcard answer${v.wildcard === 1 ? " is" : "s are"} hidden and not probed.`);
   const dropped = v.stages.reduce((n, s) => n + s.drop_count, 0);
   parts.push(`${fmt(dropped)} item${dropped === 1 ? " was" : "s were"} dropped by scope.`);
+  if (v.held) parts.push(`${fmt(v.held)} host${v.held === 1 ? " points" : "s point"} to a third party and ${v.held === 1 ? "is" : "are"} held for review.`);
   if (v.profile === "passive") parts.push("Passive only sends no HTTP request, so Live stays empty.");
   else if (running) {
     const p = stageOf(v, "probe");
@@ -89,7 +92,7 @@ function RootRow({ root, view }: { root: string; view: ScopeView }) {
 }
 
 // No run going: pick a profile and start (pipeline.html), the last run and the history.
-function IdleView({ onEditScope, onCustomize, onDetails }: { onEditScope: () => void; onCustomize: () => void; onDetails: (id: number) => void }) {
+function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
   const { view: last, history, start } = useRun();
   const [profiles, setProfiles] = useState<ProfileView[] | null>(null);
   const [profile, setProfile] = useState<ProfileName>("default");
@@ -133,6 +136,16 @@ function IdleView({ onEditScope, onCustomize, onDetails }: { onEditScope: () => 
     <Screen title="Pipeline" meta="Ready. No run is active in this engagement.">
       <div className="page">
         {last && last.failed_chunks.length > 0 && <FailedChunkBanner v={last} />}
+        {last && last.held > 0 && (
+          <div className="callout callout-warn banner" role="status">
+            <span><AlertTriangle {...ic} /></span>
+            <div className="grow">
+              <div className="callout-title">{last.held === 1 ? "1 host points" : `${fmt(last.held)} hosts point`} to a third party</div>
+              <div className="muted">Run {last.run_id} held {last.held === 1 ? "it" : "them"} before the probe stage. Choose Probe to probe only {last.held === 1 ? "that host" : "those hosts"} as part of the same run, or Skip.</div>
+            </div>
+            <div className="callout-actions"><button type="button" className="btn btn-sm" onClick={onThirdParty}>Review</button></div>
+          </div>
+        )}
         <div className="cols-side">
           <section className="panel" aria-labelledby="new-run">
             <div className="panel-head"><h2 className="panel-title" id="new-run">New run</h2></div>
@@ -282,9 +295,7 @@ function IdleView({ onEditScope, onCustomize, onDetails }: { onEditScope: () => 
   );
 }
 
-type Nav = { onEditScope: () => void; onCustomize: () => void; onDetails: (id: number) => void };
-
-export function PipelineScreen({ onEditScope, onCustomize, onDetails }: Nav) {
+export function PipelineScreen(nav: Nav) {
   const { view } = useRun();
-  return isActiveRun(view) ? <RunningView v={view!} onDetails={onDetails} /> : <IdleView onEditScope={onEditScope} onCustomize={onCustomize} onDetails={onDetails} />;
+  return isActiveRun(view) ? <RunningView v={view!} onDetails={nav.onDetails} /> : <IdleView {...nav} />;
 }
