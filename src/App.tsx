@@ -1,10 +1,13 @@
 import { useEffect, useState, type ReactElement } from "react";
-import { Briefcase, Settings as SettingsIcon, Shield } from "lucide-react";
+import { Activity, Briefcase, Settings as SettingsIcon, Shield } from "lucide-react";
 import { Sidebar, type NavItem } from "./shell/Sidebar";
 import { Screen } from "./shell/Screen";
 import { ErrorBoundary } from "./shell/ErrorBoundary";
 import { EngagementProvider, useEngagement } from "./state/engagement";
-import { onboardingDone } from "./ipc";
+import { RunProvider, useRun } from "./state/run";
+import { PipelineBar } from "./shell/PipelineBar";
+import { PipelineScreen } from "./screens/pipeline/PipelineScreen";
+import { isActiveRun, onboardingDone } from "./ipc";
 import { Onboarding } from "./screens/onboarding/Onboarding";
 import { NewEngagement } from "./screens/engagement-new/NewEngagement";
 import { ScopeScreen } from "./screens/scope/ScopeScreen";
@@ -12,12 +15,16 @@ import { EngagementSettings } from "./screens/engagement-settings/EngagementSett
 import { Settings } from "./screens/settings/Settings";
 import { fmt } from "./ui/format";
 
-type ScreenId = "scope" | "engagement" | "settings" | "new";
+type ScreenId = "pipeline" | "scope" | "engagement" | "settings" | "new";
+
+const RUN_WORD: Record<string, string> = { running: "Running", stopping: "Stopping", queued: "Queued", paused: "Paused", pausing: "Pausing" };
 
 function Shell() {
   const { loaded, list, active, open } = useEngagement();
+  const { view: run } = useRun();
   const [onboarded, setOnboarded] = useState<boolean | null>(null);
-  const [screen, setScreen] = useState<ScreenId>("scope");
+  // J1 step 5 and J2: the Pipeline screen, with Run full pipeline as its one primary action.
+  const [screen, setScreen] = useState<ScreenId>("pipeline");
 
   useEffect(() => {
     onboardingDone().then(setOnboarded);
@@ -35,7 +42,7 @@ function Shell() {
     return (
       <Onboarding
         onDone={() => {
-          setScreen("scope");
+          setScreen("pipeline");
           setOnboarded(true);
         }}
       />
@@ -45,10 +52,13 @@ function Shell() {
   const noEngagement = !active && (list?.length ?? 0) === 0;
   const current: ScreenId = noEngagement && screen !== "settings" ? "new" : screen;
 
-  // Sidebar as in the mockups. Pipeline, results views and Export join it in Modules 2 to 4.
+  const running = isActiveRun(run);
+  // Sidebar as in the mockups. Results views and Export join it in Modules 3 and 4.
   const nav: NavItem[] = noEngagement
     ? []
     : [
+        { group: "Run" },
+        { id: "pipeline", label: "Pipeline", icon: Activity, count: running && run ? RUN_WORD[run.state] : undefined },
         { group: "Engagement" },
         { id: "scope", label: "Scope", icon: Shield, count: active ? fmt(active.rule_count) : undefined, countLabel: active?.rule_count === 1 ? "rule" : "rules" },
         { id: "engagement", label: "Engagement settings", icon: Briefcase },
@@ -58,9 +68,10 @@ function Shell() {
   const screens: Record<ScreenId, () => ReactElement> = {
     new: () => (
       <Screen title="New engagement">
-        <NewEngagement onCreated={() => setScreen("scope")} onCancel={noEngagement ? undefined : () => setScreen("scope")} />
+        <NewEngagement onCreated={() => setScreen("pipeline")} onCancel={noEngagement ? undefined : () => setScreen("pipeline")} />
       </Screen>
     ),
+    pipeline: () => <PipelineScreen onEditScope={() => setScreen("scope")} onCustomize={() => setScreen("settings")} />,
     scope: () => <ScopeScreen />,
     engagement: () => <EngagementSettings />,
     settings: () => <Settings />,
@@ -78,8 +89,9 @@ function Shell() {
         />
       </div>
       <main className="app-main">
-        <div className="content no-pipe">
+        <div className={running && current !== "new" ? "content" : "content no-pipe"}>
           <ErrorBoundary key={current}>{screens[current]()}</ErrorBoundary>
+          {running && current !== "new" && <PipelineBar />}
         </div>
       </main>
     </div>
@@ -90,7 +102,9 @@ function Shell() {
 export default function App() {
   return (
     <EngagementProvider>
-      <Shell />
+      <RunProvider>
+        <Shell />
+      </RunProvider>
     </EngagementProvider>
   );
 }

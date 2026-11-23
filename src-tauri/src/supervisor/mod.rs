@@ -11,9 +11,9 @@ use serde::Serialize;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use ts_rs::TS;
 
 #[cfg(windows)]
@@ -75,9 +75,14 @@ pub fn final_args(args: &[String]) -> Result<Vec<String>, SupervisorError> {
 }
 
 pub fn build_command(path: &Path, args: &[String]) -> Result<Command, SupervisorError> {
+    command(path, args, false)
+}
+
+/// Like `build_command`, with stdin piped when `piped_stdin` is set (tool input lists, §11.2).
+pub fn command(path: &Path, args: &[String], piped_stdin: bool) -> Result<Command, SupervisorError> {
     let mut cmd = Command::new(path);
     cmd.args(final_args(args)?)
-        .stdin(Stdio::null())
+        .stdin(if piped_stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -192,6 +197,70 @@ pub async fn stream(
     }
     let _ = batcher.await;
     Ok(status.code())
+}
+
+/// How a job ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobEnd {
+    pub code: Option<i32>,
+    /// The job was ended by `cancel` (Stop or Pause), not by the tool.
+    pub cancelled: bool,
+}
+
+/// Resolves when `rx` turns true; never, if its sender is gone.
+pub async fn cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            // The sender is gone, so nothing can cancel this job any more.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Runs a tool with `stdin` as its input, streaming output lines to `emit` in batches.
+/// When `cancel` turns true the tool is killed at once (RUN-05: children exit within 3 s);
+/// every line it printed before that still reaches `emit`.
+pub async fn run_job(
+    path: &Path,
+    args: &[String],
+    stdin: Option<String>,
+    mut cancel: watch::Receiver<bool>,
+    emit: impl FnMut(Vec<ToolLine>) + Send + 'static,
+) -> Result<JobEnd, SupervisorError> {
+    if *cancel.borrow() {
+        return Ok(JobEnd { code: None, cancelled: true });
+    }
+    let mut child = spawn(command(path, args, stdin.is_some())?)?;
+    let writer = match (stdin, child.stdin.take()) {
+        (Some(input), Some(mut w)) => Some(tokio::spawn(async move {
+            let _ = w.write_all(input.as_bytes()).await;
+            let _ = w.shutdown().await;
+        })),
+        _ => None,
+    };
+    let (tx, rx) = mpsc::channel(4096);
+    let out = child.stdout.take().map(|r| tokio::spawn(pump(r, Stream::Stdout, tx.clone())));
+    let err = child.stderr.take().map(|r| tokio::spawn(pump(r, Stream::Stderr, tx.clone())));
+    drop(tx);
+    let batcher = tokio::spawn(batch_lines(rx, BATCH_INTERVAL, BATCH_MAX, emit));
+    let (status, was_cancelled) = tokio::select! {
+        s = child.wait() => (s?, false),
+        _ = cancelled(&mut cancel) => {
+            let _ = child.start_kill();
+            (child.wait().await?, true)
+        }
+    };
+    if let Some(w) = writer {
+        w.abort();
+    }
+    for h in [out, err].into_iter().flatten() {
+        let _ = h.await;
+    }
+    let _ = batcher.await;
+    Ok(JobEnd { code: status.code(), cancelled: was_cancelled })
 }
 
 #[cfg(test)]

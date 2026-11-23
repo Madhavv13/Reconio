@@ -88,3 +88,32 @@ export const keysList = () => call<KeyStatus[]>("keys_list");
 export const keysSet = (source: string, value: string) => call<KeyStatus>("keys_set", { source, value });
 export const keysDelete = (source: string) => call<void>("keys_delete", { source });
 export const dataInfo = () => call<DataInfo>("data_info");
+
+// ---------- runs (RUN) ----------
+import type { RunView } from "./bindings/RunView";
+import type { RunSummary } from "./bindings/RunSummary";
+import type { ProfileView } from "./bindings/ProfileView";
+import type { ProfileName } from "./bindings/ProfileName";
+import type { LogLine } from "./bindings/LogLine";
+import type { RunLogEvent } from "./bindings/RunLogEvent";
+export type { RunView, RunSummary, ProfileView, ProfileName, LogLine, RunLogEvent };
+export type { RunState } from "./bindings/RunState";
+export type { Stage } from "./bindings/Stage";
+export type { StageState } from "./bindings/StageState";
+export type { StageView } from "./bindings/StageView";
+export type { StatusClasses } from "./bindings/StatusClasses";
+export type { Level } from "./bindings/Level";
+
+export const runProfiles = () => call<ProfileView[]>("run_profiles");
+export const runStart = (profile: ProfileName) => call<RunView>("run_start", { profile });
+export const runStop = () => call<RunView>("run_stop");
+export const runCurrent = () => call<RunView | null>("run_current");
+export const runHistory = () => call<RunSummary[]>("run_history");
+export const runLogTail = (runId: number) => call<LogLine[]>("run_log_tail", { runId });
+export const runOpenLog = (runId: number) => call<void>("run_open_log", { runId });
+export const onRunState = (cb: (v: RunView) => void): Promise<UnlistenFn> => listen<RunView>("run:state", (e) => cb(e.payload));
+export const onRunLog = (cb: (e: RunLogEvent) => void): Promise<UnlistenFn> => listen<RunLogEvent>("run:log", (e) => cb(e.payload));
+
+/** A run in this state is still going (the pipeline bar shows it). */
+export const isActiveRun = (v: RunView | null | undefined) =>
+  !!v && ["queued", "running", "pausing", "paused", "stopping"].includes(v.state);

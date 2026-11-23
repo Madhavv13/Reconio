@@ -3,12 +3,13 @@ pub mod db;
 pub mod engagements;
 pub mod error;
 pub mod keys;
+pub mod pipeline;
 pub mod scope;
 pub mod settings;
 pub mod supervisor;
 pub mod tools;
 
-use commands::{engagement, scope as scope_cmd, settings as settings_cmd, tools as tool_cmd, AppState};
+use commands::{engagement, run as run_cmd, scope as scope_cmd, settings as settings_cmd, tools as tool_cmd, AppState};
 use std::sync::Mutex;
 use tauri::Manager;
 
@@ -27,7 +28,7 @@ pub fn run() {
                     active = Some(edb);
                 }
             }
-            app.manage(AppState { store: Mutex::new(store), active: Mutex::new(active) });
+            app.manage(AppState { store: Mutex::new(store), active: Mutex::new(active), runs: pipeline::RunManager::new() });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -52,8 +53,23 @@ pub fn run() {
             settings_cmd::keys_list,
             settings_cmd::keys_set,
             settings_cmd::keys_delete,
-            settings_cmd::data_info
+            settings_cmd::data_info,
+            run_cmd::run_profiles,
+            run_cmd::run_start,
+            run_cmd::run_stop,
+            run_cmd::run_current,
+            run_cmd::run_history,
+            run_cmd::run_log_tail,
+            run_cmd::run_open_log
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Reconio");
+        .build(tauri::generate_context!())
+        .expect("error while building Reconio")
+        .run(|app, event| {
+            // Quitting stops active runs so they end as Stopped with every result kept. If Reconio
+            // dies instead, the Job Object ends the tools and the run is resumed as interrupted.
+            if let tauri::RunEvent::Exit = event {
+                let runs = app.state::<AppState>().runs.clone();
+                tauri::async_runtime::block_on(runs.stop_all(std::time::Duration::from_secs(3)));
+            }
+        });
 }

@@ -17,6 +17,8 @@ pub enum ErrorCode {
     /// ENG-03: adding in-scope rules needs the authorization confirmed again.
     AttestationRequired,
     ConfirmMismatch,
+    /// A run cannot start: scope check 1, the tool check, or a run already active (SCOPE-08).
+    RunBlocked,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

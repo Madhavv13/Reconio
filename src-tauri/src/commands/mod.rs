@@ -2,6 +2,7 @@
 //! it names an action and the core builds the arguments itself (§9.2).
 
 pub mod engagement;
+pub mod run;
 pub mod scope;
 pub mod settings;
 pub mod tools;
@@ -16,6 +17,8 @@ pub struct AppState {
     pub store: Mutex<Store>,
     /// The open engagement's database: one writer per database (§9.2).
     pub active: Mutex<Option<EngagementDb>>,
+    /// Active runs in every engagement. Each run has its own database connection.
+    pub runs: std::sync::Arc<crate::pipeline::RunManager>,
 }
 
 impl AppState {
@@ -24,6 +27,13 @@ impl AppState {
     }
     pub fn active(&self) -> MutexGuard<'_, Option<EngagementDb>> {
         self.active.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// The open engagement's id and folder.
+    pub fn active_folder(&self) -> AppResult<(String, std::path::PathBuf)> {
+        let store = self.store();
+        let active = self.active();
+        let e = active.as_ref().ok_or_else(no_engagement)?;
+        Ok((e.id.clone(), store.folder(&e.id)))
     }
 }
 

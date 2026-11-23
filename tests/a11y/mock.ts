@@ -4,7 +4,9 @@
 //
 // ?state=fresh   first launch: onboarding, no engagements
 // ?state=seeded  onboarding done, two engagements, acme.example open with scope rules
-import type { ActiveEngagement, Decision, Engagement, KeyStatus, Preview, PreviewRule, Rule, Settings, ToolStatus } from "../../src/ipc";
+// ?run=done      (default) the last run completed; ?run=none no runs yet; ?run=running run 4 is going
+import { emit } from "@tauri-apps/api/event";
+import type { ActiveEngagement, Decision, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
 import type { Hint } from "../../src/ipc/bindings/Hint";
 import type { Kind } from "../../src/ipc/bindings/Kind";
 
@@ -87,6 +89,59 @@ function initial(): State {
 }
 
 const st = initial();
+
+// ---------- runs ----------
+const runParam = new URLSearchParams(location.search).get("run") ?? "done";
+const stage = (stage: StageView["stage"], o: Partial<StageView>): StageView => ({
+  stage, tool: stage === "enumerate" ? "subfinder" : stage === "probe" ? "httpx" : "dnsx", state: "pending",
+  in_count: 0, out_count: 0, drop_count: 0, error_count: 0, chunks_done: 0, chunks_failed: 0, chunks_total: 0,
+  total_known: false, started_at: null, ended_at: null, ...o,
+});
+function runView(id: number, state: RunView["state"]): RunView {
+  const running = state === "running" || state === "stopping";
+  const t0 = now - (running ? 41 * 60 : 7 * 86400);
+  return {
+    engagement_id: "e-acme", run_id: id, state, profile: "default", roots: ["acme.example"],
+    started_at: t0, ended_at: running ? null : t0 + 72 * 60, error: null, wildcard: 34,
+    classes: { s2xx: 331, s3xx: 98, s4xx: 117, s5xx: 19, err: 23 },
+    stages: [
+      stage("enumerate", { state: "done", in_count: 1, out_count: 1284, drop_count: 25, chunks_done: 1, chunks_total: 1, total_known: true, started_at: t0, ended_at: t0 + 161 }),
+      stage("bruteforce", { state: "skipped" }),
+      stage("resolve", { state: "done", in_count: 1284, out_count: 891, drop_count: 11, chunks_done: 2, chunks_total: 2, total_known: true, started_at: t0 + 3, ended_at: t0 + 372 }),
+      running
+        ? stage("probe", { state: "running", in_count: 700, out_count: 588, drop_count: 6, error_count: 1, chunks_done: 7, chunks_failed: 1, chunks_total: 10, total_known: true, started_at: t0 + 10 })
+        : stage("probe", { state: "done", in_count: 891, out_count: 588, drop_count: 6, chunks_done: 9, chunks_total: 9, total_known: true, started_at: t0 + 10, ended_at: t0 + 72 * 60 }),
+    ],
+  };
+}
+let run: RunView | null = runParam === "none" ? null : runParam === "running" ? runView(4, "running") : runView(3, "completed");
+const history = (): RunSummary[] =>
+  runParam === "none" && (!run || run.state === "running")
+    ? []
+    : [
+        { run_id: 3, profile: "default", state: "completed", started_at: now - 7 * 86400, ended_at: now - 7 * 86400 + 4320, found: 1201, resolved: 846, live: 588, dropped: 39, probed: true },
+        { run_id: 2, profile: "thorough", state: "completed", started_at: now - 14 * 86400, ended_at: now - 14 * 86400 + 11040, found: 1162, resolved: 811, live: 560, dropped: 37, probed: true },
+        { run_id: 1, profile: "passive", state: "stopped", started_at: now - 21 * 86400, ended_at: now - 21 * 86400 + 840, found: 1033, resolved: 702, live: 0, dropped: 12, probed: false },
+      ];
+const LOG: [string, LogLine["level"], string][] = [
+  ["reconio", "info", "Run 4 started with the Default profile. Root domains: acme.example"],
+  ["subfinder", "info", "Enumerating acme.example with default sources"],
+  ["subfinder", "ok", "Found 1,284 subdomains for acme.example in 2m 41s"],
+  ["reconio", "warn", "Check 2 dropped 25 hosts: *.legacy.acme.example, status.acme.example"],
+  ["dnsx", "info", "Resolve chunk started, 1,000 hosts, 50 threads, 300/s"],
+  ["dnsx", "ok", "Resolve chunk done, 712 of 1,000 resolved"],
+  ["reconio", "warn", "Check 3 dropped 11 hosts: 203.0.113.200/29"],
+  ["httpx", "info", "Probe chunk started, 100 hosts, ports 80,443"],
+  ["httpx", "ok", "https://api.acme.example 200 [Acme API] nginx"],
+  ["httpx", "warn", "https://grafana-staging.acme.example no response (timeout)"],
+  ["httpx", "error", "Probe chunk 3 failed: exit status 2, retry 1 of 2 in 2 s"],
+];
+const logLines = (): LogLine[] => LOG.map(([tool, level, msg], i) => ({ t: (now - 600 + i * 20) * 1000, tool, level, msg }));
+const PROFILES: ProfileView[] = [
+  { name: "default", label: "Default", hint: "subfinder with default sources, dnsx, then httpx on ports 80 and 443.", kv: [["Sources", "Default (no -all)"], ["Bruteforce", "Off, not available yet"], ["Ports", "80,443"], ["dnsx", "50 threads, 300/s"], ["httpx", "25 threads, 100/s, 10 s timeout"], ["Redirects", "Recorded, never followed"]] },
+  { name: "passive", label: "Passive only", hint: "subfinder and dnsx only. No HTTP request is sent to the target.", kv: [["Sources", "Default (no -all)"], ["Bruteforce", "Off, not available yet"], ["Ports", "None, probe is off"], ["dnsx", "50 threads, 300/s"], ["httpx", "Off"], ["Redirects", "Not applicable"]] },
+  { name: "thorough", label: "Thorough", hint: "All passive sources and a wider port list. Slower and louder.", kv: [["Sources", "All (-all)"], ["Bruteforce", "Off, not available yet"], ["Ports", "80,443,8080,8443,8000,8888,3000,5000,9443"], ["dnsx", "50 threads, 300/s"], ["httpx", "25 threads, 100/s, 10 s timeout"], ["Redirects", "Recorded, never followed"]] },
+];
 
 const mask = (k: string) => `${k.slice(0, 4)}${"•".repeat(12)}${k.slice(-4)}`;
 const roots = (rules: Rule[]) =>
@@ -221,6 +276,24 @@ export function handler(cmd: string, a: any = {}): unknown {
       return { folder: "C:\\Users\\pentester\\AppData\\Roaming\\Reconio", engagements: st.engagements.map((e) => ({ id: e.id, name: e.name, size_bytes: 196608 })) };
     case "plugin:app|version": return "0.1.0";
     case "plugin:opener|reveal_item_in_dir": return null;
+    case "run_profiles": return PROFILES;
+    case "run_current": return st.active === "e-acme" ? run : null;
+    case "run_history": return st.active === "e-acme" ? history() : [];
+    case "run_log_tail": return logLines();
+    case "run_open_log": return null;
+    case "run_start": {
+      run = { ...runView(4, "running"), profile: a.profile };
+      // The real core streams log batches and state updates; send one of each.
+      setTimeout(() => {
+        emit("run:log", { engagement_id: "e-acme", run_id: 4, lines: logLines() });
+        emit("run:state", run);
+      }, 50);
+      return run;
+    }
+    case "run_stop":
+      if (!run) fail("No run is active in this engagement.");
+      run = { ...run!, state: "stopping" };
+      return run;
     default:
       throw { code: "io", message: `The accessibility mock does not know the command ${cmd}.` };
   }

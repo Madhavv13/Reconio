@@ -57,6 +57,12 @@ a{color:inherit;text-decoration:none}
 .welcome{display:grid;justify-items:center;gap:var(--space-4);text-align:center;padding-top:12vh}
 .welcome .state-text{max-width:52ch}
 
+/* the funnel legend lines up with the bars (mockup: padding-left 120px) */
+.fn-legend{padding-left:120px}
+/* the log panel head wraps its filters when the window is narrow */
+.log-head{flex-wrap:wrap;row-gap:var(--space-2)}
+.log-head .search{max-width:100%}
+
 /* log panel height on the pipeline screen */
 .log-box{height:300px}
 .log-wrap{position:relative}
@@ -66,7 +72,7 @@ a{color:inherit;text-decoration:none}
 .preview{max-height:420px;overflow:auto;white-space:pre;margin:0}
 
 
-@media (max-width:1100px){.cols,.cols-side{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:1100px){.cols,.cols-side{grid-template-columns:minmax(0,1fr)}.stage-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 #root{height:100%}
 
 /* nav and menu rows rendered as <button>: drop the browser's button look; the kit's
@@ -103,6 +109,11 @@ button.nav-item,button.menu-item{border:0;background:transparent;width:100%;font
   .set-row{flex-wrap:wrap}
   .onb-top,.steps{flex-wrap:wrap}
   .scope-row{height:auto;min-height:var(--size-row);flex-wrap:wrap;padding-top:6px;padding-bottom:6px}
+  .fn-legend{padding-left:0}
+  /* the pipeline bar spans the content and wraps instead of running off both sides */
+  .pipebar.float-bottom{left:var(--space-3);right:var(--space-3);transform:none;height:auto;flex-wrap:wrap;row-gap:6px;padding:6px 8px}
+  .pipebar .pipe-meter{flex:1 1 160px;width:auto}
+  .content{--bottom:calc(140px + var(--space-3) * 2)}
 }
 /* Below 760 px the sidebar moves above the content and the bar stops floating over it. */
 @media (max-width:760px){
@@ -117,4 +128,7 @@ button.nav-item,button.menu-item{border:0;background:transparent;width:100%;font
   .bar.float-top{position:relative;inset:auto;order:-1;flex:none;margin:var(--space-3);height:auto;min-height:var(--size-toolbar);flex-wrap:wrap;padding:6px 8px 6px 14px}
   .scroll{position:relative;inset:auto;flex:1;min-height:0}
   .top-space{display:none}
+  /* like the top bar, the pipeline bar stops floating: it sits below the content */
+  .pipebar.float-bottom{position:relative;inset:auto;order:1;flex:none;margin:0 var(--space-3) var(--space-3)}
+  .content{--bottom:var(--space-3)}
 }

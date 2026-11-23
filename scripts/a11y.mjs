@@ -34,9 +34,9 @@ async function clipped(page) {
     const bad = [];
     const doc = document.documentElement;
     if (doc.scrollWidth > window.innerWidth + 1) bad.push(`page scrolls sideways (${doc.scrollWidth} > ${window.innerWidth})`);
-    const sel = ".scrim, .scroll, .panel, .dialog, .bar, .sidebar, .set-row, .scope-row, .onb-card, .callout, .well";
+    const sel = ".scrim, .scroll, .panel, .dialog, .bar, .sidebar, .set-row, .scope-row, .onb-card, .callout, .well, .pipebar";
     // Anything that sits partly off screen sideways (for example a dialog wider than the window).
-    for (const el of document.querySelectorAll(".dialog, .panel, .bar, .sidebar, .menu")) {
+    for (const el of document.querySelectorAll(".dialog, .panel, .bar, .sidebar, .menu, .pipebar")) {
       const r = el.getBoundingClientRect();
       if (r.width && (r.left < -1 || r.right > window.innerWidth + 1)) {
         bad.push(`.${el.className.toString().split(" ")[0]} runs off screen (${Math.round(r.left)} to ${Math.round(r.right)} of ${window.innerWidth})`);
@@ -98,6 +98,11 @@ const scenarios = [
       await scan(page, vp, "onb-4-engagement");
       await page.getByRole("checkbox", { name: /I am authorized/ }).check();
       await page.getByRole("button", { name: "Create engagement" }).click();
+      // J1 step 5: the user lands on the Pipeline screen.
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await page.getByText("No runs yet").waitFor();
+      await scan(page, vp, "pipeline-first");
+      await page.getByRole("button", { name: /^Scope/ }).click();
       await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
       await scan(page, vp, "scope-first");
     },
@@ -106,6 +111,8 @@ const scenarios = [
     name: "scope",
     state: "seeded",
     async run(page, vp) {
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await page.getByRole("button", { name: /^Scope/ }).click();
       await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
       await scan(page, vp, "scope");
       await page.getByLabel("Host, URL or IP to test").fill("www.acme.example");
@@ -134,6 +141,59 @@ const scenarios = [
       await page.getByText("status.acme.example removed.").waitFor();
       await page.waitForTimeout(100);
       await expect(`${vp.label} delete rule`, focusLost(page).then((x) => !x), "focus fell to the page body after removing a rule");
+    },
+  },
+  {
+    name: "pipeline",
+    state: "seeded",
+    async run(page, vp) {
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await page.getByText("Run 3, completed").waitFor();
+      await scan(page, vp, "pipeline");
+      await page.getByRole("group", { name: "Profile" }).getByRole("button", { name: "Passive only" }).click();
+      await page.getByText("No HTTP request is sent to the target").first().waitFor();
+      await scan(page, vp, "pipeline-passive");
+    },
+  },
+  {
+    name: "pipeline-run",
+    state: "seeded",
+    query: "&run=none",
+    async run(page, vp) {
+      await page.getByText("No runs yet").waitFor();
+      await scan(page, vp, "pipeline-empty");
+      // Ctrl+Enter starts the run, as the mockup shows.
+      await page.keyboard.press("Control+Enter");
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await page.getByText("Found 1,284 subdomains").waitFor();
+      await expect(`${vp.label} start run`, focusLost(page).then((x) => !x), "focus fell to the page body after the run started");
+      await scan(page, vp, "pipeline-running");
+      const stop = page.getByRole("button", { name: "Stop run 4" });
+      await stop.focus();
+      await page.keyboard.press("Enter");
+      await page.getByRole("alertdialog", { name: "Stop run 4" }).waitFor();
+      await scan(page, vp, "dialog-stop");
+      await page.keyboard.press("Escape");
+      await expect(`${vp.label} stop dialog`, activeIs(page, () => document.activeElement?.getAttribute("aria-label") === "Stop run 4"), "Esc did not return focus to the Stop button");
+      await stop.click();
+      await page.getByRole("alertdialog").getByRole("button", { name: "Stop run" }).click();
+      await page.locator(".pipe-count").getByText("Stopping").waitFor();
+      await expect(`${vp.label} stop run`, focusLost(page).then((x) => !x), "focus fell to the page body after Stop");
+    },
+  },
+  {
+    name: "pipeline-running",
+    state: "seeded",
+    query: "&run=running",
+    async run(page, vp) {
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await page.getByText("Probe chunk 3 failed").waitFor();
+      await scan(page, vp, "pipeline-running-reopened");
+      // The pipeline bar stays on every screen while the run is going.
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await page.getByRole("region", { name: "Pipeline" }).waitFor();
+      await scan(page, vp, "scope-with-pipebar");
     },
   },
   {
@@ -228,7 +288,7 @@ for (const vp of VIEWPORTS) {
     const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
     const page = await context.newPage();
     page.on("pageerror", (e) => fail(`${vp.label} ${s.name}`, `page error: ${e.message}`));
-    await page.goto(`${base}tests/a11y/harness.html?state=${s.state}`);
+    await page.goto(`${base}tests/a11y/harness.html?state=${s.state}${s.query ?? ""}`);
     try {
       await s.run(page, vp);
     } catch (e) {

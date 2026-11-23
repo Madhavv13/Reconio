@@ -1,0 +1,267 @@
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { Activity, AlertCircle, Check, Play } from "lucide-react";
+import { Screen } from "../../shell/Screen";
+import { useRun } from "../../state/run";
+import { asAppError, isActiveRun, runProfiles, scopeList, type ProfileName, type ProfileView, type RunView, type ScopeView } from "../../ipc";
+import { Segmented } from "../../ui/Segmented";
+import { TableWrap } from "../../ui/TableWrap";
+import { fmt, fmtTime } from "../../ui/format";
+import { LogPanel } from "./LogPanel";
+import { Funnel, PROFILE_LABEL, StageCard, fmtClock, fmtDur, funnelOf, stageOf, useNow } from "./parts";
+
+const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
+
+const STATE_WORD: Record<string, string> = {
+  completed: "Completed",
+  stopped: "Stopped",
+  failed: "Failed",
+  interrupted: "Interrupted",
+  running: "Running",
+  stopping: "Stopping",
+  queued: "Queued",
+  paused: "Paused",
+  pausing: "Pausing",
+};
+
+function summaryNote(v: RunView, running: boolean): string {
+  const parts: string[] = [];
+  if (!running) parts.push(`Run ${v.run_id} used the ${PROFILE_LABEL[v.profile]} profile.`);
+  if (v.wildcard) parts.push(`${fmt(v.wildcard)} wildcard answer${v.wildcard === 1 ? " is" : "s are"} hidden and not probed.`);
+  const dropped = v.stages.reduce((n, s) => n + s.drop_count, 0);
+  parts.push(`${fmt(dropped)} item${dropped === 1 ? " was" : "s were"} dropped by scope.`);
+  if (v.profile === "passive") parts.push("Passive only sends no HTTP request, so Live stays empty.");
+  else if (running) {
+    const p = stageOf(v, "probe");
+    if (p.state === "running" && p.total_known && p.chunks_total) parts.push(`Probe is ${Math.round((p.chunks_done / p.chunks_total) * 100)}% done, so Live keeps growing.`);
+    else if (p.state !== "done") parts.push("Live grows as the probe stage gets responses.");
+  }
+  return parts.join(" ");
+}
+
+// While a run is going: results so far, the four stage cards and the live log (pipeline-running).
+function RunningView({ v }: { v: RunView }) {
+  const { log, logCount } = useRun();
+  const now = useNow(1000);
+  const f = funnelOf(v);
+  const started = v.started_at ?? now;
+  const meta = `${PROFILE_LABEL[v.profile]} profile, started ${fmtClock(started)}, ${fmtDur(now - started)} elapsed${v.state === "stopping" ? ", stopping" : ""}`;
+  return (
+    <Screen title="Pipeline" count={`Run ${v.run_id}`} meta={meta}>
+      <div className="page">
+        <section className="panel" aria-labelledby="so-far">
+          <div className="panel-head"><h2 className="panel-title" id="so-far">Results so far</h2></div>
+          <Funnel {...f} note={summaryNote(v, true)} />
+        </section>
+        <div className="stage-grid" style={{ "--n": 4 } as CSSProperties}>
+          {v.stages.map((s) => <StageCard key={s.stage} s={s} v={v} now={now} />)}
+        </div>
+        <LogPanel lines={log} total={logCount} runId={v.run_id} />
+      </div>
+    </Screen>
+  );
+}
+
+function RootRow({ root, view }: { root: string; view: ScopeView }) {
+  const rule = view.rules.find((r) => r.effect === "in" && (r.normalized === root || r.normalized === `*.${root}`));
+  return (
+    <div className="scope-row" style={{ borderBottom: 0 }}>
+      <span className="data grow">{root}</span>
+      <span className="row meta" style={{ gap: 6, color: "var(--text-2)" }}>
+        <span style={{ color: "var(--success)" }}><Check {...ic} /></span>
+        In scope{rule ? <>, rule <span className="mono">{rule.normalized}</span></> : null}
+      </span>
+    </div>
+  );
+}
+
+// No run going: pick a profile and start (pipeline.html), the last run and the history.
+function IdleView({ onEditScope, onCustomize }: { onEditScope: () => void; onCustomize: () => void }) {
+  const { view: last, history, start } = useRun();
+  const [profiles, setProfiles] = useState<ProfileView[] | null>(null);
+  const [profile, setProfile] = useState<ProfileName>("default");
+  const [scope, setScope] = useState<ScopeView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+
+  useEffect(() => {
+    runProfiles().then(setProfiles).catch(() => {});
+    scopeList().then(setScope).catch((e) => setError(asAppError(e).message));
+  }, []);
+
+  const blocked = !!scope?.block;
+  const go = useCallback(async () => {
+    if (starting || blocked || !scope) return;
+    setStarting(true);
+    setError(null);
+    try {
+      await start(profile);
+    } catch (e) {
+      setError(asAppError(e).message);
+      setStarting(false);
+    }
+  }, [starting, blocked, scope, start, profile]);
+
+  // Ctrl+Enter runs the pipeline from this screen, as the mockup shows.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !document.querySelector(".scrim")) {
+        e.preventDefault();
+        go();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [go]);
+
+  const p = profiles?.find((x) => x.name === profile);
+  const disabled = starting || blocked || !scope;
+  return (
+    <Screen title="Pipeline" meta="Ready. No run is active in this engagement.">
+      <div className="page">
+        <div className="cols-side">
+          <section className="panel" aria-labelledby="new-run">
+            <div className="panel-head"><h2 className="panel-title" id="new-run">New run</h2></div>
+            <div className="panel-body stack" style={{ gap: "var(--space-5)" }}>
+              <div className="field">
+                <span className="field-label" id="profile-label">Profile</span>
+                <div>
+                  <Segmented
+                    label="Profile"
+                    value={profile}
+                    onChange={setProfile}
+                    options={[
+                      { value: "default", label: "Default" },
+                      { value: "passive", label: "Passive only" },
+                      { value: "thorough", label: "Thorough" },
+                    ]}
+                  />
+                </div>
+                <span className="field-hint">{p?.hint ?? ""}</span>
+              </div>
+              <div className="field">
+                <span className="field-label">Root domains</span>
+                <div className="well" style={{ padding: 0 }}>
+                  {scope?.roots.length ? (
+                    scope.roots.map((r) => <RootRow key={r} root={r} view={scope} />)
+                  ) : (
+                    <div className="scope-row" style={{ borderBottom: 0 }}><span className="meta muted">{scope ? "No root domain in scope." : "Loading root domains"}</span></div>
+                  )}
+                </div>
+                <span className="field-hint">Every root domain must pass scope check 1. Change roots in Scope.</span>
+              </div>
+              {scope?.block && (
+                <div className="callout callout-err" role="alert">
+                  <span><AlertCircle {...ic} /></span>
+                  <div className="grow">
+                    <div className="callout-title">The run cannot start</div>
+                    <div className="muted">{scope.block.message}</div>
+                  </div>
+                  <div className="callout-actions"><button type="button" className="btn btn-sm" onClick={onEditScope}>Edit scope</button></div>
+                </div>
+              )}
+              {error && !scope?.block && (
+                <div className="callout callout-err" role="alert">
+                  <span><AlertCircle {...ic} /></span>
+                  <div className="grow">
+                    <div className="callout-title">The run cannot start</div>
+                    <div className="muted">{error}</div>
+                  </div>
+                </div>
+              )}
+              <div className="row wrap">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-lg"
+                  aria-disabled={disabled}
+                  onClick={go}
+                  aria-keyshortcuts="Control+Enter"
+                >
+                  <Play {...ic} />
+                  {starting ? "Starting" : "Run full pipeline"}
+                </button>
+                <button type="button" className="btn btn-lg btn-plain" onClick={onCustomize}>Customize profile</button>
+                <span className="spacer" />
+                <span className="meta muted" aria-hidden="true"><span className="kbd">Ctrl</span> <span className="kbd">Enter</span></span>
+              </div>
+            </div>
+          </section>
+          <section className="panel" aria-labelledby="profile-settings">
+            <div className="panel-head"><h2 className="panel-title" id="profile-settings">Profile settings</h2></div>
+            <div className="panel-body">
+              <dl className="kv">
+                {p?.kv.map(([k, val]) => (
+                  <div key={k} style={{ display: "contents" }}>
+                    <dt>{k}</dt>
+                    <dd>{val}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          </section>
+        </div>
+
+        <section className="panel" aria-labelledby="last-run">
+          <div className="panel-head">
+            <h2 className="panel-title" id="last-run">Last run</h2>
+            {last && (
+              <span className="meta muted">
+                Run {last.run_id}, {STATE_WORD[last.state]?.toLowerCase() ?? last.state}
+                {last.ended_at ? ` ${fmtTime(last.ended_at)}` : ""}
+                {last.started_at && last.ended_at ? `, ${fmtDur(last.ended_at - last.started_at)}` : ""}
+              </span>
+            )}
+          </div>
+          {last ? (
+            <Funnel {...funnelOf(last)} note={summaryNote(last, false)} />
+          ) : (
+            <div className="state">
+              <Activity {...ic} />
+              <div className="state-title">No runs yet</div>
+              <div className="state-text">Pick a profile and press Run full pipeline. The stages, counts and log show here while the run continues.</div>
+            </div>
+          )}
+        </section>
+
+        <section className="panel" aria-labelledby="history">
+          <div className="panel-head"><h2 className="panel-title" id="history">Run history</h2></div>
+          {history && history.length > 0 ? (
+            <TableWrap label="Run history">
+              <table className="dt">
+                <thead>
+                  <tr>
+                    <th>Run</th><th>Profile</th><th>Started</th><th>Duration</th><th>Result</th>
+                    <th className="num">Found</th><th className="num">Resolved</th><th className="num">Live</th><th className="num">Dropped</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.map((r) => (
+                    <tr key={r.run_id}>
+                      <td>Run {r.run_id}</td>
+                      <td>{PROFILE_LABEL[r.profile]}</td>
+                      <td className="data">{r.started_at ? fmtTime(r.started_at) : "–"}</td>
+                      <td className="data">{r.started_at && r.ended_at ? fmtDur(r.ended_at - r.started_at) : "–"}</td>
+                      <td>{STATE_WORD[r.state] ?? r.state}</td>
+                      <td className="num">{fmt(r.found)}</td>
+                      <td className="num">{fmt(r.resolved)}</td>
+                      <td className="num">{r.probed ? fmt(r.live) : "–"}</td>
+                      <td className="num">{fmt(r.dropped)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </TableWrap>
+          ) : (
+            <div className="state" style={{ padding: "var(--space-6)" }}>
+              <div className="state-text">Finished, stopped and interrupted runs are listed here.</div>
+            </div>
+          )}
+        </section>
+      </div>
+    </Screen>
+  );
+}
+
+export function PipelineScreen({ onEditScope, onCustomize }: { onEditScope: () => void; onCustomize: () => void }) {
+  const { view } = useRun();
+  return isActiveRun(view) ? <RunningView v={view!} /> : <IdleView onEditScope={onEditScope} onCustomize={onCustomize} />;
+}

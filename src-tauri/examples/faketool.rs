@@ -1,0 +1,74 @@
+//! A stand-in for subfinder, dnsx and httpx in the pipeline integration tests (PRD §17).
+//! It picks its role from the arguments Reconio builds and answers from fixed rules, so a full
+//! run needs no network:
+//!
+//! - subfinder (`-cs`): for each root on stdin, prints www, api, mail, vpn, shop, redir,
+//!   a.legacy, status and nx under it. A root containing `slow` sleeps 60 s first; `fail` exits 2.
+//! - dnsx (`-cname`): `nx.*` and wildcard probe names (`rw-*`) do not resolve, except under a root
+//!   containing `wild`, where they and `www.*` answer 192.0.2.250. `vpn.*` → 203.0.113.5, `mail.*` → 198.51.100.7, `shop.*` has a CNAME chain
+//!   to myshopify.com, anything else gets an address in 192.0.2.0/24.
+//! - httpx (`-probe`): every host answers 200 on https, `redir.*` answers 301 to
+//!   https://login.partner.example/, and `api.*` also times out on http.
+
+use std::io::{BufRead, Write};
+
+fn ip_for(host: &str) -> String {
+    if host.starts_with("vpn.") {
+        return "203.0.113.5".into();
+    }
+    if host.starts_with("mail.") {
+        return "198.51.100.7".into();
+    }
+    // Under a root with wildcard DNS, `www` only gets the wildcard answer.
+    if host.contains("wild") && (host.starts_with("rw-") || host.starts_with("www.")) {
+        return "192.0.2.250".into();
+    }
+    let n: u32 = host.bytes().map(u32::from).sum();
+    format!("192.0.2.{}", n % 200 + 1)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let input: Vec<String> = std::io::stdin().lock().lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()).collect();
+    let out = std::io::stdout();
+    let mut out = out.lock();
+
+    if has("-cs") {
+        for root in &input {
+            if root.contains("slow") {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+            if root.contains("fail") {
+                eprintln!("[ERR] fake failure");
+                std::process::exit(2);
+            }
+            for w in ["www", "api", "mail", "vpn", "shop", "redir", "a.legacy", "status", "nx"] {
+                let _ = writeln!(out, r#"{{"host":"{w}.{root}","input":"{root}","sources":["fake","crtsh"]}}"#);
+            }
+        }
+    } else if has("-cname") {
+        for h in &input {
+            if h.starts_with("nx.") || (h.starts_with("rw-") && !h.contains("wild")) {
+                continue;
+            }
+            let cname = if h.starts_with("shop.") { r#","cname":["acme-shop.myshopify.com","shops.myshopify.com"]"# } else { "" };
+            let _ = writeln!(out, r#"{{"host":"{h}","a":["{}"]{cname},"status_code":"NOERROR"}}"#, ip_for(h));
+        }
+    } else if has("-probe") {
+        for h in &input {
+            let ip = ip_for(h);
+            if h.starts_with("redir.") {
+                let _ = writeln!(out, r#"{{"port":"443","url":"https://{h}:443","input":"{h}","location":"https://login.partner.example/","scheme":"https","host":"{h}","host_ip":"{ip}","status_code":301,"time":"12ms","failed":false}}"#);
+                continue;
+            }
+            let _ = writeln!(out, r#"{{"port":"443","url":"https://{h}:443","input":"{h}","title":"Fake {h}","scheme":"https","webserver":"nginx","host":"{h}","host_ip":"{ip}","tech":["Nginx"],"status_code":200,"content_length":10,"time":"20.5ms","failed":false}}"#);
+            if h.starts_with("api.") {
+                let _ = writeln!(out, r#"{{"url":"http://{h}:80","input":"{h}","status_code":0,"failed":true,"error":"context deadline exceeded (Client.Timeout)"}}"#);
+            }
+        }
+    } else {
+        eprintln!("faketool: unknown role");
+        std::process::exit(64);
+    }
+}

@@ -86,6 +86,12 @@ pub fn engagement_update(
 /// ENG-06. Closes the engagement first if it is open, so its files can be removed.
 #[tauri::command]
 pub fn engagement_delete(app: AppHandle, state: State<'_, AppState>, id: String, typed_name: String) -> Result<()> {
+    if state.runs.is_active(&id) {
+        return Err(crate::error::AppError::new(
+            crate::error::ErrorCode::RunBlocked,
+            "A run is active in this engagement. Stop it before you delete the engagement.",
+        ));
+    }
     let store = state.store();
     let mut active = state.active();
     let was_active = active.as_ref().is_some_and(|a| a.id == id);

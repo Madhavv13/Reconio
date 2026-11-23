@@ -226,6 +226,26 @@ impl Store {
     }
 }
 
+/// Every scope rule of an engagement database, out-of-scope rules first.
+pub fn load_rules(conn: &Connection) -> AppResult<Vec<Rule>> {
+    let mut st = conn.prepare("SELECT id, kind, effect, pattern, normalized, note FROM scope_rule ORDER BY effect, id")?;
+    let rows = st
+        .query_map([], |r| {
+            let kind: String = r.get(1)?;
+            let effect: String = r.get(2)?;
+            Ok(Rule {
+                id: Some(r.get(0)?),
+                kind: Kind::parse(&kind).unwrap_or(Kind::Domain),
+                effect: Effect::parse(&effect).unwrap_or(Effect::Out),
+                pattern: r.get(3)?,
+                normalized: r.get(4)?,
+                note: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Total size of the files in a folder, recursively.
 pub fn folder_size(path: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else { return 0 };
@@ -283,22 +303,7 @@ impl EngagementDb {
     }
 
     pub fn scope_list(&self) -> AppResult<Vec<Rule>> {
-        let mut st = self.conn.prepare("SELECT id, kind, effect, pattern, normalized, note FROM scope_rule ORDER BY effect, id")?;
-        let rows = st
-            .query_map([], |r| {
-                let kind: String = r.get(1)?;
-                let effect: String = r.get(2)?;
-                Ok(Rule {
-                    id: Some(r.get(0)?),
-                    kind: Kind::parse(&kind).unwrap_or(Kind::Domain),
-                    effect: Effect::parse(&effect).unwrap_or(Effect::Out),
-                    pattern: r.get(3)?,
-                    normalized: r.get(4)?,
-                    note: r.get(5)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        load_rules(&self.conn)
     }
 
     /// Adds rules, skipping any the engagement already has. Returns how many were added.

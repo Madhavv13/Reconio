@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { restoreFocus } from "./a11y";
 
 /** Everything Tab can reach inside the dialog. Disabled and hidden controls are skipped. */
@@ -24,9 +24,11 @@ export function Dialog({ title, onClose, children, actions, width, alert }: Prop
   // which would move focus back to the first field on every keystroke or click.
   const close = useRef(onClose);
   close.current = onClose;
+  // The control that opened the dialog, read during the first render: by the time an effect
+  // runs, React has already moved focus to an autoFocus button inside the dialog.
+  const [opener] = useState(() => document.activeElement as HTMLElement | null);
 
   useEffect(() => {
-    const opener = document.activeElement as HTMLElement | null;
     // Focus the field the user came to fill in: [autofocus], then a text box, then the first button.
     const q = (sel: string) => ref.current?.querySelector<HTMLElement>(sel);
     const first =

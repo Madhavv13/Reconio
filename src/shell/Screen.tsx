@@ -2,6 +2,8 @@ import { useEffect, useRef, type ReactNode } from "react";
 
 type Props = {
   title: string;
+  /** A count chip beside the title, such as "Run 4". */
+  count?: ReactNode;
   /** Text after the title in the floating bar. */
   meta?: ReactNode;
   /** Buttons at the right end of the floating bar. */
@@ -12,7 +14,7 @@ type Props = {
 // One screen inside the content panel: content scrolls under a floating glass bar (NAV-01).
 // The title is the screen's h1 (1.3.1, 2.4.6). When a screen opens and nothing has focus,
 // focus goes to the title so keyboard and screen-reader users start at the top (2.4.3).
-export function Screen({ title, meta, actions, children }: Props) {
+export function Screen({ title, count, meta, actions, children }: Props) {
   const h1 = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     const a = document.activeElement;
@@ -29,6 +31,7 @@ export function Screen({ title, meta, actions, children }: Props) {
       <header className="bar float-top">
         <div className="bar-title">
           <h1 className="section" ref={h1} tabIndex={-1} data-screen-title>{title}</h1>
+          {count != null && <span className="count">{count}</span>}
         </div>
         {meta && <span className="label muted">{meta}</span>}
         <span className="spacer" />

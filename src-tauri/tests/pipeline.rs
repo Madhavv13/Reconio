@@ -1,0 +1,234 @@
+//! Pipeline integration tests (PRD §17) against `examples/faketool.rs`: a full run, the scope
+//! checks between stages (SCOPE-04, SCOPE-05, SCOPE-10), and Stop (RUN-05).
+
+use reconio_lib::engagements::{NewEngagement, Store};
+use reconio_lib::pipeline::log::LogLine;
+use reconio_lib::pipeline::manager::StartRequest;
+use reconio_lib::pipeline::orchestrator::ToolSet;
+use reconio_lib::pipeline::{Events, ProfileName, RunManager, RunState, RunView, Stage};
+use reconio_lib::settings::Settings;
+use reconio_lib::tools::Tool;
+use rusqlite::Connection;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Collect {
+    states: Mutex<Vec<RunView>>,
+    lines: Mutex<Vec<LogLine>>,
+}
+
+impl Events for Collect {
+    fn state(&self, v: &RunView) {
+        self.states.lock().unwrap().push(v.clone());
+    }
+    fn log(&self, _: &str, _: i64, lines: &[LogLine]) {
+        self.lines.lock().unwrap().extend_from_slice(lines);
+    }
+}
+
+/// `cargo test` builds the examples next to the test binaries: target/<profile>/examples.
+fn fake_tool() -> PathBuf {
+    let deps = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let p = deps.parent().unwrap().join("examples").join(format!("faketool{}", std::env::consts::EXE_SUFFIX));
+    assert!(p.is_file(), "build the fake tool first: cargo build --example faketool ({})", p.display());
+    p
+}
+
+fn tools() -> ToolSet {
+    let p = fake_tool();
+    ToolSet {
+        paths: [Tool::Subfinder, Tool::Dnsx, Tool::Httpx].into_iter().map(|t| (t, p.clone())).collect(),
+        versions: HashMap::from([(Tool::Subfinder, "2.17.0".into()), (Tool::Dnsx, "1.3.1".into()), (Tool::Httpx, "1.12.0".into())]),
+    }
+}
+
+struct Eng {
+    _dir: tempfile::TempDir,
+    id: String,
+    folder: PathBuf,
+}
+
+fn engagement(in_text: &str, out_text: &str) -> Eng {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let e = store
+        .create(NewEngagement { name: "t".into(), client: None, notes: None, in_text: in_text.into(), out_text: out_text.into(), authorized: true })
+        .unwrap();
+    let folder = store.folder(&e.id);
+    Eng { _dir: dir, id: e.id, folder }
+}
+
+fn settings() -> Settings {
+    let mut s = Settings::default();
+    s.performance.chunks_per_stage = 2;
+    s
+}
+
+async fn run(eng: &Eng, profile: ProfileName) -> (Arc<RunManager>, Arc<Collect>, RunView) {
+    let m = RunManager::new();
+    let ev = Arc::new(Collect::default());
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile, tools: Some(tools()) };
+    let v = m.start(req, ev.clone()).await.unwrap();
+    (m, ev, v)
+}
+
+async fn wait_done(m: &RunManager, id: &str, limit: Duration) {
+    let t = Instant::now();
+    while m.is_active(id) {
+        assert!(t.elapsed() < limit, "run did not end within {limit:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn db(eng: &Eng) -> Connection {
+    Connection::open(eng.folder.join("engagement.db")).unwrap()
+}
+
+fn count(c: &Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn hosts(c: &Connection) -> Vec<String> {
+    let mut st = c.prepare("SELECT host FROM subdomain ORDER BY host").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_run_applies_every_scope_check() {
+    let eng = engagement("acme.example\n*.acme.example", "*.legacy.acme.example\nstatus.acme.example");
+    let (m, ev, _) = run(&eng, ProfileName::Default).await;
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    let c = db(&eng);
+
+    let state: String = c.query_row("SELECT state FROM run", [], |r| r.get(0)).unwrap();
+    assert_eq!(state, "completed");
+    // Check 2: out-of-scope names are dropped with their rule and never stored or resolved.
+    let h = hosts(&c);
+    assert!(!h.iter().any(|x| x.contains("legacy") || x.starts_with("status.")), "{h:?}");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM scope_drop WHERE stage = 'enumerate' AND reason = 'out_rule' AND rule_id IS NOT NULL"), 2);
+    // nx did not resolve: kept as a subdomain, not resolved.
+    assert_eq!(count(&c, "SELECT resolved FROM subdomain WHERE host = 'nx.acme.example'"), 0);
+    // The root itself is resolved and probed.
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url = 'https://acme.example'"), 1);
+    // Full CNAME chain stored.
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM dns_record d JOIN subdomain s ON s.id = d.subdomain_id WHERE s.host = 'shop.acme.example' AND d.type = 'CNAME'"), 2);
+    // Check 4: the redirect to an out-of-scope host is recorded as a drop, never followed.
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM scope_drop WHERE stage = 'probe' AND value LIKE 'login.partner.example%'"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url LIKE '%partner%'"), 0);
+    // A host with a response on one port keeps no error row for the other.
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service WHERE error IS NOT NULL"), 0);
+    // Every chunk finished and every stage reports counts.
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE state <> 'done'"), 0);
+    let last = ev.states.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.state, RunState::Completed);
+    assert_eq!(last.stage(Stage::Enumerate).out_count, 8, "root + 7 names that passed check 2");
+    assert_eq!(last.stage(Stage::Resolve).out_count, 7, "nx does not resolve");
+    assert_eq!(last.stage(Stage::Probe).out_count, 7);
+    assert_eq!(last.stage(Stage::Bruteforce).state, reconio_lib::pipeline::StageState::Skipped);
+    assert_eq!(last.classes.s2xx + last.classes.s3xx, 7);
+    // Arguments are recorded without temporary paths or keys (RUN-11).
+    let args: String = c.query_row("SELECT args FROM run_stage WHERE stage = 'enumerate'", [], |r| r.get(0)).unwrap();
+    assert!(args.contains("<temp provider config>") && args.contains("-duc"), "{args}");
+    // The log reached the UI and the file.
+    assert!(ev.lines.lock().unwrap().iter().any(|l| l.msg.contains("completed")));
+    assert!(eng.folder.join("logs").read_dir().unwrap().count() >= 1);
+    assert!(!eng.folder.join("tmp").exists(), "temporary provider configs are removed");
+}
+
+/// SCOPE-10: scope `acme.example` + `203.0.113.0/24`, no wildcard.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_hosts_are_decided_by_their_ips() {
+    let eng = engagement("acme.example\n203.0.113.0/24", "");
+    let (m, _, _) = run(&eng, ProfileName::Passive).await;
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    let c = db(&eng);
+    let h = hosts(&c);
+    assert!(h.contains(&"vpn.acme.example".to_string()), "{h:?}");
+    assert!(!h.contains(&"mail.acme.example".to_string()), "{h:?}");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM scope_drop WHERE stage = 'resolve' AND value = 'mail.acme.example' AND reason = 'no_in_scope_match'"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM subdomain WHERE scope_state = 'pending'"), 0, "every pending host is decided at check 3");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service"), 0, "Passive only sends no HTTP request");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wildcard_answers_are_kept_and_not_probed() {
+    let eng = engagement("*.wild.example", "");
+    let (m, _, _) = run(&eng, ProfileName::Default).await;
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    let c = db(&eng);
+    // Wildcard probe names answer 192.0.2.250, and so does www: a wildcard answer.
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM subdomain WHERE wildcard = 1 AND host = 'www.wild.example'"), 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url LIKE '%www.wild.example%'"), 0, "wildcard answers are not probed");
+    assert!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url = 'https://api.wild.example'") == 1, "hosts with their own address are probed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_ends_the_run_quickly_and_keeps_results() {
+    let eng = engagement("slow.example\nacme.example", "");
+    let (m, ev, _) = run(&eng, ProfileName::Default).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let t = Instant::now();
+    let v = m.stop(&eng.id).unwrap();
+    assert_eq!(v.state, RunState::Stopping);
+    wait_done(&m, &eng.id, Duration::from_secs(3)).await;
+    assert!(t.elapsed() < Duration::from_secs(3), "RUN-05: children exit within 3 s");
+    let c = db(&eng);
+    let state: String = c.query_row("SELECT state FROM run", [], |r| r.get(0)).unwrap();
+    assert_eq!(state, "stopped");
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE stage = 'enumerate' AND seq > 0 AND state = 'pending'"), 1, "the killed chunk is pending again");
+    assert!(count(&c, "SELECT COUNT(*) FROM subdomain") > 0, "results found before Stop are kept");
+    assert_eq!(ev.states.lock().unwrap().last().unwrap().state, RunState::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_chunk_is_retried_then_listed_and_the_run_goes_on() {
+    let eng = engagement("fail.example\n*.acme.example", "");
+    let (m, ev, _) = run(&eng, ProfileName::Passive).await;
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    let c = db(&eng);
+    assert_eq!(count(&c, "SELECT attempts FROM run_chunk WHERE stage = 'enumerate' AND inputs = 'fail.example'"), 3);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE state = 'failed'"), 1);
+    assert!(count(&c, "SELECT COUNT(*) FROM subdomain WHERE host LIKE '%.acme.example'") > 0, "the other root still ran");
+    let last = ev.states.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.state, RunState::Completed);
+    assert_eq!(last.stage(Stage::Enumerate).error_count, 1);
+    assert!(ev.lines.lock().unwrap().iter().any(|l| l.msg.contains("retry 1 of 2")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cannot_start_without_a_root_domain() {
+    let eng = engagement("203.0.113.0/24", "");
+    let m = RunManager::new();
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
+    let e = m.start(req, Arc::new(Collect::default())).await.unwrap_err();
+    assert!(e.message.contains("No root domain"), "{}", e.message);
+}
+
+/// Runs the real pinned tools with the exact arguments Reconio builds. Opt-in, because it uses
+/// the network: passive sources for example.com (the IANA documentation domain), one DNS lookup
+/// and one probe of example.com on ports 80 and 443. Scope is `example.com` as a domain rule,
+/// so every enumerated name is dropped at check 2 and only the root is resolved and probed.
+/// Run with: cargo test --test pipeline real_tools -- --ignored
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_tools_smoke() {
+    let eng = engagement("example.com", "");
+    let m = RunManager::new();
+    let ev = Arc::new(Collect::default());
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: None };
+    m.start(req, ev.clone()).await.unwrap();
+    wait_done(&m, &eng.id, Duration::from_secs(15 * 60)).await;
+    let c = db(&eng);
+    let last = ev.states.lock().unwrap().last().unwrap().clone();
+    for l in ev.lines.lock().unwrap().iter().filter(|l| l.tool != "httpx" || l.level != reconio_lib::pipeline::Level::Ok) {
+        println!("{} {:?} {}", l.tool, l.level, l.msg);
+    }
+    assert_eq!(last.state, RunState::Completed);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE state <> 'done'"), 0, "every real chunk succeeded");
+    assert_eq!(count(&c, "SELECT resolved FROM subdomain WHERE host = 'example.com'"), 1);
+    assert!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url IN ('http://example.com', 'https://example.com')") >= 1);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE parse_errors > 0 OR unknown_fields IS NOT NULL"), 0, "no output drift");
+}

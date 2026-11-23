@@ -1,0 +1,1018 @@
+//! The orchestrator (§11). Stages run at the same time, joined by channels, so resolve starts on
+//! the first chunk of subdomains before enumeration ends (RUN-03):
+//!
+//! ```text
+//! roots ─ enumerate (subfinder, one chunk per root) ─ check 2 ─▶ chunk queue ─ resolve (dnsx)
+//!       ─ check 3 + wildcard ─▶ chunk queue ─ probe (httpx) ─ check 4 ─▶ results
+//! ```
+//!
+//! Every chunk is written to `run_chunk` before it starts and marked when it ends (§11.4).
+//! A failed chunk is retried twice with backoff, then listed as failed; the stage goes on (RUN-09).
+//! Results are committed as they stream in, batch by batch (NFR-R1).
+
+use super::adapters::{dnsx, httpx, subfinder, ParseStats};
+use super::log::{Level, RunLog};
+use super::provider_config::{self, TempConfig};
+use super::store::{HttpRow, RunDb};
+use super::wildcard::{self, Wildcards};
+use super::{Events, Profile, RunState, RunView, Stage, StageState};
+use crate::db;
+use crate::scope::{Decision, Matcher, Reason, Verdict};
+use crate::supervisor::{self, JobEnd, Stream, ToolLine};
+use crate::tools::Tool;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
+
+pub const ATTEMPTS: u32 = 3;
+
+/// The tool binaries a run uses, with their verified versions.
+#[derive(Debug, Clone)]
+pub struct ToolSet {
+    pub paths: HashMap<Tool, PathBuf>,
+    pub versions: HashMap<Tool, String>,
+}
+
+impl ToolSet {
+    pub fn path(&self, t: Tool) -> PathBuf {
+        self.paths.get(&t).cloned().unwrap_or_else(|| crate::tools::resolve_path(t))
+    }
+    pub fn version(&self, t: Tool) -> String {
+        self.versions.get(&t).cloned().unwrap_or_default()
+    }
+}
+
+/// Everything one run shares between its stage tasks.
+pub struct Ctx {
+    pub engagement_id: String,
+    pub folder: PathBuf,
+    pub run_id: i64,
+    pub profile: Profile,
+    pub tools: ToolSet,
+    pub matcher: Matcher,
+    pub roots: Vec<String>,
+    pub log: RunLog,
+    keys: Vec<(String, String)>,
+    db: Mutex<RunDb>,
+    view: Mutex<RunView>,
+    events: Arc<dyn Events>,
+    cancel: watch::Receiver<bool>,
+    /// Hosts sent to resolve in this run (check 2 passed): the Found count.
+    seen: Mutex<HashSet<String>>,
+    /// Hosts waiting for their IPs to decide them (SCOPE-10).
+    pending: Mutex<HashSet<String>>,
+    resolved: Mutex<HashSet<String>>,
+    wild_hosts: Mutex<HashSet<String>>,
+    probed: Mutex<HashSet<String>>,
+    live: Mutex<HashSet<String>>,
+    dropped: Mutex<HashSet<(Stage, String)>>,
+    wild: Mutex<Wildcards>,
+    seq: [AtomicU32; 4],
+    dirty: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+pub fn reason_str(r: Reason) -> &'static str {
+    match r {
+        Reason::OutRule => "out_rule",
+        Reason::IpOutRule => "ip_out_rule",
+        _ => "no_in_scope_match",
+    }
+}
+
+/// Drop counts per deciding rule, for one summary log line per chunk.
+#[derive(Default)]
+struct DropTally(BTreeMap<String, u32>);
+
+impl DropTally {
+    fn add(&mut self, d: &Decision) {
+        let label = d.rule.as_ref().map(|r| r.pattern.clone()).unwrap_or_else(|| "no in-scope rule".into());
+        *self.0.entry(label).or_default() += 1;
+    }
+    fn summary(&self, check: u8, what: &str) -> Option<String> {
+        let n: u32 = self.0.values().sum();
+        (n > 0).then(|| {
+            let rules = self.0.keys().take(4).cloned().collect::<Vec<_>>().join(", ");
+            format!("Check {check} dropped {} {what}{}: {rules}", fmt_n(n as u64), if n == 1 { "" } else { "s" })
+        })
+    }
+}
+
+pub fn fmt_n(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn fmt_dur(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+impl Ctx {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engagement_id: String,
+        folder: PathBuf,
+        run_id: i64,
+        profile: Profile,
+        tools: ToolSet,
+        matcher: Matcher,
+        roots: Vec<String>,
+        keys: Vec<(String, String)>,
+        db: RunDb,
+        events: Arc<dyn Events>,
+        cancel: watch::Receiver<bool>,
+    ) -> Ctx {
+        let log = RunLog::open(&folder, run_id);
+        let mut stages: Vec<_> = Stage::ALL.iter().map(|s| super::StageView::new(*s)).collect();
+        stages[Stage::Bruteforce as usize].state = StageState::Skipped;
+        if !profile.probe.enabled {
+            stages[Stage::Probe as usize].state = StageState::Skipped;
+        }
+        let view = RunView {
+            engagement_id: engagement_id.clone(),
+            run_id,
+            state: RunState::Running,
+            profile: profile.name,
+            roots: roots.clone(),
+            started_at: Some(db::now()),
+            ended_at: None,
+            error: None,
+            stages,
+            wildcard: 0,
+            classes: Default::default(),
+        };
+        Ctx {
+            engagement_id,
+            folder,
+            run_id,
+            profile,
+            tools,
+            matcher,
+            roots,
+            log,
+            keys,
+            db: Mutex::new(db),
+            view: Mutex::new(view),
+            events,
+            cancel,
+            seen: Default::default(),
+            pending: Default::default(),
+            resolved: Default::default(),
+            wild_hosts: Default::default(),
+            probed: Default::default(),
+            live: Default::default(),
+            dropped: Default::default(),
+            wild: Default::default(),
+            seq: Default::default(),
+            dirty: AtomicBool::new(true),
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
+    pub fn view(&self) -> RunView {
+        lock(&self.view).clone()
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut RunView)) {
+        f(&mut lock(&self.view));
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    fn stage(&self, s: Stage, f: impl FnOnce(&mut super::StageView)) {
+        self.update(|v| f(v.stage_mut(s)));
+    }
+
+    fn say(&self, tool: &str, level: Level, msg: impl Into<String>) {
+        self.log.push(tool, level, msg);
+    }
+
+    /// A stderr line from a tool, at the level its own prefix gives (§9.3: warn by default).
+    fn tool_stderr(&self, tool: Tool, text: &str) {
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        let (level, msg) = match t.get(..5) {
+            Some("[INF]") => (Level::Info, t[5..].trim()),
+            Some("[ERR]") | Some("[FTL]") => (Level::Error, t[5..].trim()),
+            Some("[WRN]") => (Level::Warn, t[5..].trim()),
+            _ => (Level::Warn, t),
+        };
+        self.say(tool.name(), level, msg);
+    }
+
+    /// The root domain a host belongs to: the longest root it is under.
+    pub fn root_of(&self, host: &str) -> String {
+        self.roots
+            .iter()
+            .filter(|r| host == r.as_str() || host.ends_with(&format!(".{r}")))
+            .max_by_key(|r| r.len())
+            .cloned()
+            .unwrap_or_else(|| host.to_string())
+    }
+
+    /// Records a scope drop once per stage and value. Returns false if it was already recorded.
+    fn drop_item(&self, c: &rusqlite::Connection, stage: Stage, value: &str, d: &Decision) -> bool {
+        if !lock(&self.dropped).insert((stage, value.to_string())) {
+            return false;
+        }
+        if let Err(e) = RunDb::record_drop(c, self.run_id, stage, value, reason_str(d.reason), d.rule.as_ref().and_then(|r| r.id)) {
+            self.say("reconio", Level::Error, format!("Could not record a scope drop: {e}"));
+        }
+        self.stage(stage, |s| s.drop_count += 1);
+        true
+    }
+
+    fn write<T>(&self, what: &str, f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> Option<T> {
+        let g = lock(&self.db);
+        let tx = match g.conn.unchecked_transaction() {
+            Ok(t) => t,
+            Err(e) => {
+                self.say("reconio", Level::Error, format!("Could not save {what}: {e}"));
+                return None;
+            }
+        };
+        match f(&tx).and_then(|v| tx.commit().map(|_| v)) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.say("reconio", Level::Error, format!("Could not save {what}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// The current view, with counts from the database, saved and sent to the UI.
+    fn publish(&self) {
+        let classes = lock(&self.db).classes(self.run_id).unwrap_or_default();
+        let wildcard = lock(&self.wild_hosts).len() as u32;
+        let v = {
+            let mut v = lock(&self.view);
+            v.classes = classes;
+            v.wildcard = wildcard;
+            v.clone()
+        };
+        {
+            let g = lock(&self.db);
+            for s in &v.stages {
+                let _ = g.save_stage(self.run_id, s);
+            }
+        }
+        self.events.state(&v);
+    }
+
+    fn flush_log(&self) {
+        let lines = self.log.take();
+        if !lines.is_empty() {
+            self.events.log(&self.engagement_id, self.run_id, &lines);
+        }
+    }
+}
+
+// ---------- chunks ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkEnd {
+    Done,
+    Failed,
+    Cancelled,
+}
+
+type Handler = Box<dyn FnMut(Vec<ToolLine>) + Send>;
+
+/// Waits for the next chunk: `size` inputs, or what has arrived `wait` after the first one, or
+/// what is left when the queue closes (§11.4). None when the queue is closed and empty, or on Stop.
+async fn next_chunk(rx: &mut UnboundedReceiver<String>, size: usize, wait: Duration, cancel: &mut watch::Receiver<bool>) -> Option<Vec<String>> {
+    let first = tokio::select! {
+        x = rx.recv() => x?,
+        _ = supervisor::cancelled(cancel) => return None,
+    };
+    let mut v = vec![first];
+    let deadline = tokio::time::Instant::now() + wait;
+    while v.len() < size {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(x)) => v.push(x),
+            _ => break,
+        }
+    }
+    Some(v)
+}
+
+/// Runs one chunk with retries. `make` builds the arguments, any temporary files and a fresh
+/// output handler for each attempt.
+async fn exec_chunk(
+    ctx: &Arc<Ctx>,
+    stage: Stage,
+    inputs: &[String],
+    stats: &Arc<Mutex<ParseStats>>,
+    mut make: impl FnMut() -> std::io::Result<(Vec<String>, Option<TempConfig>, Handler)>,
+) -> ChunkEnd {
+    let seq = ctx.seq[stage as usize].fetch_add(1, Ordering::Relaxed) + 1;
+    let tool = stage.tool();
+    let id = lock(&ctx.db).insert_chunk(ctx.run_id, stage, seq, inputs).unwrap_or(0);
+    let label = format!("{} chunk {seq}", match stage {
+        Stage::Enumerate => "Enumerate",
+        Stage::Bruteforce => "Bruteforce",
+        Stage::Resolve => "Resolve",
+        Stage::Probe => "Probe",
+    });
+    ctx.stage(stage, |s| {
+        s.chunks_total += 1;
+        if s.state == StageState::Pending || s.state == StageState::Done {
+            s.state = StageState::Running;
+            s.started_at.get_or_insert(db::now());
+        }
+    });
+    let mut last_error = String::new();
+    for attempt in 1..=ATTEMPTS {
+        let _ = lock(&ctx.db).chunk_state(id, "running", attempt, None);
+        let end = match make() {
+            Ok((args, temp, handler)) => {
+                let r = supervisor::run_job(&ctx.tools.path(tool), &args, Some(inputs.join("\n") + "\n"), ctx.cancel.clone(), handler).await;
+                drop(temp);
+                r
+            }
+            Err(e) => Err(supervisor::SupervisorError::Spawn(e)),
+        };
+        match end {
+            Ok(JobEnd { cancelled: true, .. }) => {
+                // Stop or Pause: the chunk goes back to pending; its output so far is kept (§11.4).
+                let _ = lock(&ctx.db).chunk_state(id, "pending", attempt, None);
+                return ChunkEnd::Cancelled;
+            }
+            Ok(JobEnd { code: Some(0), .. }) => {
+                let st = lock(stats).clone();
+                let g = lock(&ctx.db);
+                let _ = g.chunk_state(id, "done", attempt, None);
+                let _ = g.chunk_stats(id, st.failures, &st.unknown.iter().cloned().collect::<Vec<_>>());
+                drop(g);
+                if st.failures > 0 || !st.unknown.is_empty() {
+                    ctx.say("reconio", Level::Warn, format!(
+                        "{label}: {} line{} could not be parsed{}",
+                        st.failures,
+                        if st.failures == 1 { "" } else { "s" },
+                        if st.unknown.is_empty() { String::new() } else { format!(", new fields: {}", st.unknown.iter().cloned().collect::<Vec<_>>().join(", ")) }
+                    ));
+                }
+                ctx.stage(stage, |s| s.chunks_done += 1);
+                return ChunkEnd::Done;
+            }
+            Ok(JobEnd { code, .. }) => last_error = format!("exit status {}", code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())),
+            Err(e) => last_error = e.to_string(),
+        }
+        if attempt < ATTEMPTS {
+            let wait = 2u64.pow(attempt);
+            ctx.say(tool.name(), Level::Error, format!("{label} failed: {last_error}, retry {attempt} of {} in {wait} s", ATTEMPTS - 1));
+            let mut c = ctx.cancel.clone();
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                _ = supervisor::cancelled(&mut c) => {
+                    let _ = lock(&ctx.db).chunk_state(id, "pending", attempt, None);
+                    return ChunkEnd::Cancelled;
+                }
+            }
+        }
+    }
+    let _ = lock(&ctx.db).chunk_state(id, "failed", ATTEMPTS, Some(&last_error));
+    ctx.say(tool.name(), Level::Error, format!("{label} failed after {ATTEMPTS} tries: {last_error}. The run continues with the other chunks."));
+    ctx.stage(stage, |s| {
+        s.chunks_done += 1;
+        s.chunks_failed += 1;
+        s.error_count += 1;
+    });
+    ChunkEnd::Failed
+}
+
+fn finish_stage(ctx: &Ctx, stage: Stage) {
+    if ctx.cancelled() {
+        return;
+    }
+    ctx.stage(stage, |s| {
+        s.total_known = true;
+        if s.state != StageState::Skipped {
+            s.state = if s.chunks_total > 0 && s.chunks_failed == s.chunks_total { StageState::Failed } else { StageState::Done };
+            s.ended_at = Some(db::now());
+        }
+    });
+}
+
+// ---------- enumerate ----------
+
+/// Check 2 for hosts from enumeration (§11.3). Passing hosts are stored and queued for resolve.
+fn accept_found(ctx: &Ctx, root: &str, found: Vec<subfinder::Found>, to_resolve: &UnboundedSender<String>, tally: &Mutex<DropTally>) {
+    if found.is_empty() {
+        return;
+    }
+    ctx.write("subdomains", |c| {
+        for f in found {
+            if f.host != root && !f.host.ends_with(&format!(".{root}")) {
+                continue;
+            }
+            let d = ctx.matcher.decide_host(&f.host);
+            match d.verdict {
+                Verdict::Out => {
+                    if ctx.drop_item(c, Stage::Enumerate, &f.host, &d) {
+                        lock(tally).add(&d);
+                    }
+                }
+                Verdict::In | Verdict::Pending => {
+                    let pending = d.verdict == Verdict::Pending;
+                    RunDb::upsert_subdomain(c, ctx.run_id, &f.host, root, &f.sources, pending)?;
+                    if pending {
+                        lock(&ctx.pending).insert(f.host.clone());
+                    }
+                    if lock(&ctx.seen).insert(f.host.clone()) {
+                        let _ = to_resolve.send(f.host);
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    let n = lock(&ctx.seen).len() as u32;
+    ctx.stage(Stage::Enumerate, |s| s.out_count = n);
+}
+
+async fn enumerate_root(ctx: Arc<Ctx>, root: String, to_resolve: UnboundedSender<String>) {
+    let started = db::now();
+    let stats = Arc::new(Mutex::new(ParseStats::default()));
+    let tally = Arc::new(Mutex::new(DropTally::default()));
+    let before = lock(&ctx.seen).len();
+    let sources = if ctx.profile.enumerate.all { "all sources".to_string() } else { "default sources".to_string() };
+    ctx.say("subfinder", Level::Info, format!("Enumerating {root} with {sources}"));
+    let end = exec_chunk(&ctx, Stage::Enumerate, std::slice::from_ref(&root), &stats, || {
+        let temp = provider_config::write(&ctx.folder, &ctx.keys)?;
+        let args = subfinder::args(&ctx.profile, &temp.config, &temp.provider_config);
+        let (c, r, tx, st, ta) = (ctx.clone(), root.clone(), to_resolve.clone(), stats.clone(), tally.clone());
+        let handler: Handler = Box::new(move |batch: Vec<ToolLine>| {
+            let mut found = Vec::new();
+            for l in batch {
+                match l.stream {
+                    Stream::Stdout => {
+                        if let Some(f) = subfinder::parse(&l.text, &mut lock(&st)) {
+                            found.push(f);
+                        }
+                    }
+                    Stream::Stderr => c.tool_stderr(Tool::Subfinder, &l.text),
+                }
+            }
+            accept_found(&c, &r, found, &tx, &ta);
+        });
+        Ok((args, Some(temp), handler))
+    })
+    .await;
+    if let Some(msg) = lock(&tally).summary(2, "host") {
+        ctx.say("reconio", Level::Warn, msg);
+    }
+    if end == ChunkEnd::Done {
+        let found = { let st = lock(&stats); st.lines - st.failures };
+        let passed = lock(&ctx.seen).len() - before;
+        ctx.say("subfinder", Level::Ok, format!(
+            "Found {} subdomains for {root} in {}, {} passed check 2",
+            fmt_n(found), fmt_dur(db::now() - started), fmt_n(passed as u64)
+        ));
+    }
+}
+
+async fn enumerate(ctx: Arc<Ctx>, to_resolve: UnboundedSender<String>) {
+    ctx.stage(Stage::Enumerate, |s| {
+        s.in_count = ctx.roots.len() as u32;
+        s.state = StageState::Running;
+        s.started_at = Some(db::now());
+    });
+    // The root domains themselves are in scope (check 1 passed) and are resolved and probed too.
+    let roots = ctx.roots.clone();
+    ctx.write("root domains", |c| {
+        for r in &roots {
+            RunDb::upsert_subdomain(c, ctx.run_id, r, r, &["scope".to_string()], false)?;
+        }
+        Ok(())
+    });
+    for r in &roots {
+        if lock(&ctx.seen).insert(r.clone()) {
+            let _ = to_resolve.send(r.clone());
+        }
+    }
+    let sem = Arc::new(Semaphore::new(ctx.profile.chunk.parallel.max(1) as usize));
+    let mut set = JoinSet::new();
+    for root in roots {
+        if ctx.cancelled() {
+            break;
+        }
+        let Ok(permit) = sem.clone().acquire_owned().await else { break };
+        let (c, tx) = (ctx.clone(), to_resolve.clone());
+        set.spawn(async move {
+            enumerate_root(c, root, tx).await;
+            drop(permit);
+        });
+    }
+    while set.join_next().await.is_some() {}
+    let n = lock(&ctx.seen).len() as u32;
+    ctx.stage(Stage::Enumerate, |s| s.out_count = n);
+    finish_stage(&ctx, Stage::Enumerate);
+}
+
+// ---------- resolve ----------
+
+/// Resolves random labels under every root to learn its wildcard answers (§11.2).
+async fn detect_wildcards(ctx: &Arc<Ctx>) {
+    let names: Vec<String> = ctx.roots.iter().flat_map(|r| wildcard::probe_names(r)).collect();
+    let found = Arc::new(Mutex::new(Vec::<dnsx::Answer>::new()));
+    let sink = found.clone();
+    let args = dnsx::args(&ctx.profile);
+    let r = supervisor::run_job(&ctx.tools.path(Tool::Dnsx), &args, Some(names.join("\n") + "\n"), ctx.cancel.clone(), move |batch| {
+        let mut st = ParseStats::default();
+        let mut g = lock(&sink);
+        for l in batch.iter().filter(|l| l.stream == Stream::Stdout) {
+            if let Some(a) = dnsx::parse(&l.text, &mut st) {
+                g.push(a);
+            }
+        }
+    })
+    .await;
+    if let Err(e) = r {
+        ctx.say("dnsx", Level::Warn, format!("Wildcard check failed ({e}). Wildcard answers are not marked in this run."));
+        return;
+    }
+    let mut w = lock(&ctx.wild);
+    for a in lock(&found).iter() {
+        if let Some(root) = wildcard::root_of_probe(&a.host) {
+            w.add(root, &a.ips());
+        }
+    }
+    for (root, ips) in w.roots() {
+        ctx.say("dnsx", Level::Info, format!("Wildcard DNS detected for *.{root} ({} addresses). Hosts that answer only with them are marked wildcard and not probed.", ips.len()));
+    }
+}
+
+#[derive(Default)]
+struct ResolveChunk {
+    answered: HashSet<String>,
+    resolved: u32,
+}
+
+/// Check 3 for one dnsx answer (§11.3, §12.3): hostname plus every IP, pending hosts decided.
+fn accept_answers(ctx: &Ctx, answers: Vec<dnsx::Answer>, to_probe: &Option<UnboundedSender<String>>, st: &Mutex<ResolveChunk>, tally: &Mutex<DropTally>) {
+    if answers.is_empty() {
+        return;
+    }
+    ctx.write("DNS records", |c| {
+        for a in answers {
+            lock(st).answered.insert(a.host.clone());
+            let ips = a.ips();
+            if ips.is_empty() {
+                continue;
+            }
+            let d = ctx.matcher.decide(Some(&a.host), &ips);
+            if d.verdict != Verdict::In {
+                let value = match (d.reason, d.rule.as_ref()) {
+                    (Reason::IpOutRule, Some(rule)) => {
+                        let ip = ips.iter().find(|ip| rule_contains(rule, ip)).unwrap_or(&ips[0]);
+                        format!("{} → {ip}", a.host)
+                    }
+                    _ => a.host.clone(),
+                };
+                if ctx.drop_item(c, Stage::Resolve, &value, &d) {
+                    lock(tally).add(&d);
+                }
+                RunDb::delete_host(c, &a.host)?;
+                lock(&ctx.pending).remove(&a.host);
+                continue;
+            }
+            let root = ctx.root_of(&a.host);
+            let wild = lock(&ctx.wild).is_wildcard(&root, &ips);
+            RunDb::set_resolved(c, ctx.run_id, &a.host, &root, &a.a, &a.aaaa, &a.cname, wild)?;
+            lock(&ctx.pending).remove(&a.host);
+            if wild {
+                lock(&ctx.wild_hosts).insert(a.host.clone());
+                continue;
+            }
+            if lock(&ctx.resolved).insert(a.host.clone()) {
+                lock(st).resolved += 1;
+            }
+            if let Some(tx) = to_probe {
+                if lock(&ctx.probed).insert(a.host.clone()) {
+                    let _ = tx.send(a.host);
+                }
+            }
+        }
+        Ok(())
+    });
+    let n = lock(&ctx.resolved).len() as u32;
+    ctx.stage(Stage::Resolve, |s| s.out_count = n);
+}
+
+async fn resolve_chunk(ctx: Arc<Ctx>, inputs: Vec<String>, to_probe: Option<UnboundedSender<String>>) {
+    let stats = Arc::new(Mutex::new(ParseStats::default()));
+    let st = Arc::new(Mutex::new(ResolveChunk::default()));
+    let tally = Arc::new(Mutex::new(DropTally::default()));
+    ctx.stage(Stage::Resolve, |s| s.in_count += inputs.len() as u32);
+    ctx.say("dnsx", Level::Info, format!(
+        "Resolve chunk started, {} hosts, {} threads, {}/s",
+        fmt_n(inputs.len() as u64), ctx.profile.resolve.threads, ctx.profile.resolve.rate
+    ));
+    let end = exec_chunk(&ctx, Stage::Resolve, &inputs, &stats, || {
+        let args = dnsx::args(&ctx.profile);
+        let (c, tp, s, ss, ta) = (ctx.clone(), to_probe.clone(), st.clone(), stats.clone(), tally.clone());
+        let handler: Handler = Box::new(move |batch: Vec<ToolLine>| {
+            let mut answers = Vec::new();
+            for l in batch {
+                match l.stream {
+                    Stream::Stdout => {
+                        if let Some(a) = dnsx::parse(&l.text, &mut lock(&ss)) {
+                            answers.push(a);
+                        }
+                    }
+                    Stream::Stderr => c.tool_stderr(Tool::Dnsx, &l.text),
+                }
+            }
+            accept_answers(&c, answers, &tp, &s, &ta);
+        });
+        Ok((args, None, handler))
+    })
+    .await;
+    if end == ChunkEnd::Done {
+        // Hosts dnsx did not answer for: pending ones are out of scope (SCOPE-10), the rest unresolved.
+        let answered = std::mem::take(&mut lock(&st).answered);
+        let missing: Vec<String> = inputs.iter().filter(|h| !answered.contains(*h)).cloned().collect();
+        let no_match = Decision { verdict: Verdict::Out, reason: Reason::NoInScopeMatch, rule: None };
+        ctx.write("unresolved hosts", |c| {
+            for h in &missing {
+                if lock(&ctx.pending).remove(h) {
+                    if ctx.drop_item(c, Stage::Resolve, h, &no_match) {
+                        lock(&tally).add(&no_match);
+                    }
+                    RunDb::delete_host(c, h)?;
+                } else {
+                    RunDb::set_unresolved(c, h)?;
+                }
+            }
+            Ok(())
+        });
+        let n = lock(&st).resolved;
+        ctx.say("dnsx", Level::Ok, format!("Resolve chunk done, {} of {} resolved", fmt_n(n as u64), fmt_n(inputs.len() as u64)));
+    }
+    if let Some(msg) = lock(&tally).summary(3, "host") {
+        ctx.say("reconio", Level::Warn, msg);
+    }
+}
+
+async fn resolve(ctx: Arc<Ctx>, mut rx: UnboundedReceiver<String>, to_probe: Option<UnboundedSender<String>>, wildcards: bool) {
+    let mut cancel = ctx.cancel.clone();
+    let sem = Arc::new(Semaphore::new(ctx.profile.chunk.parallel.max(1) as usize));
+    let mut set = JoinSet::new();
+    let wait = Duration::from_secs(ctx.profile.chunk.wait_s);
+    let mut first = true;
+    while let Some(chunk) = next_chunk(&mut rx, ctx.profile.chunk.resolve_size, wait, &mut cancel).await {
+        if first && wildcards {
+            detect_wildcards(&ctx).await;
+        }
+        first = false;
+        let permit = tokio::select! {
+            p = sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
+            _ = supervisor::cancelled(&mut cancel) => break,
+        };
+        let (c, tp) = (ctx.clone(), to_probe.clone());
+        set.spawn(async move {
+            resolve_chunk(c, chunk, tp).await;
+            drop(permit);
+        });
+    }
+    ctx.stage(Stage::Resolve, |s| s.total_known = true);
+    while set.join_next().await.is_some() {}
+    finish_stage(&ctx, Stage::Resolve);
+}
+
+// ---------- probe ----------
+
+#[derive(Default)]
+struct ProbeChunk {
+    answered: HashSet<String>,
+    failures: HashMap<String, httpx::Response>,
+    responses: u32,
+    redirects: Vec<String>,
+}
+
+/// Check 4 (§11.3): the address httpx connected to, and every redirect target.
+fn accept_responses(ctx: &Ctx, rs: Vec<httpx::Response>, st: &Mutex<ProbeChunk>, tally: &Mutex<DropTally>) {
+    if rs.is_empty() {
+        return;
+    }
+    let mut lines = Vec::new();
+    ctx.write("live hosts", |c| {
+        for r in rs {
+            if r.error.is_some() {
+                lock(st).failures.entry(r.input.clone()).or_insert(r);
+                continue;
+            }
+            // httpx resolves names itself; the address it reached must still be in scope.
+            if let Some(ip) = r.ip {
+                let d = ctx.matcher.decide(Some(&r.input), &[ip]);
+                if d.verdict != Verdict::In {
+                    if ctx.drop_item(c, Stage::Probe, &format!("{} → {ip}", r.url), &d) {
+                        lock(tally).add(&d);
+                    }
+                    continue;
+                }
+            }
+            let row = HttpRow {
+                host: &r.input,
+                url: &r.url,
+                scheme: &r.scheme,
+                port: r.port,
+                status: r.status,
+                title: r.title.as_deref(),
+                web_server: r.web_server.as_deref(),
+                content_type: r.content_type.as_deref(),
+                content_length: r.content_length,
+                response_ms: r.response_ms,
+                tech: &r.tech,
+                ip: r.ip,
+                cdn: r.cdn.as_deref(),
+                location: r.location.as_deref(),
+                error: None,
+            };
+            if RunDb::upsert_http(c, ctx.run_id, &row)? {
+                lock(st).answered.insert(r.input.clone());
+                if lock(&ctx.live).insert(r.url.clone()) {
+                    lock(st).responses += 1;
+                }
+                let title = r.title.as_deref().map(|t| format!(" [{t}]")).unwrap_or_default();
+                let server = r.web_server.as_deref().map(|s| format!(" {s}")).unwrap_or_default();
+                lines.push(format!("{} {}{title}{server}", r.url, r.status.unwrap_or(0)));
+            }
+            if let Some(target) = r.location.as_deref().and_then(httpx::location_host) {
+                if target != r.input {
+                    let d = ctx.matcher.decide_host(&target);
+                    if d.verdict == Verdict::Out {
+                        if ctx.drop_item(c, Stage::Probe, &format!("{target} (redirect from {})", r.url), &d) {
+                            lock(tally).add(&d);
+                        }
+                    } else if !lock(&ctx.seen).contains(&target) {
+                        lock(st).redirects.push(target);
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    for l in lines {
+        ctx.say("httpx", Level::Ok, l);
+    }
+    let n = lock(&ctx.live).len() as u32;
+    ctx.stage(Stage::Probe, |s| s.out_count = n);
+}
+
+async fn probe_chunk(ctx: Arc<Ctx>, inputs: Vec<String>) -> Vec<String> {
+    let stats = Arc::new(Mutex::new(ParseStats::default()));
+    let st = Arc::new(Mutex::new(ProbeChunk::default()));
+    let tally = Arc::new(Mutex::new(DropTally::default()));
+    ctx.stage(Stage::Probe, |s| s.in_count += inputs.len() as u32);
+    ctx.say("httpx", Level::Info, format!("Probe chunk started, {} hosts, ports {}", fmt_n(inputs.len() as u64), ctx.profile.ports()));
+    let end = exec_chunk(&ctx, Stage::Probe, &inputs, &stats, || {
+        let args = httpx::args(&ctx.profile);
+        let (c, s, ss, ta) = (ctx.clone(), st.clone(), stats.clone(), tally.clone());
+        let handler: Handler = Box::new(move |batch: Vec<ToolLine>| {
+            let mut rs = Vec::new();
+            for l in batch {
+                match l.stream {
+                    Stream::Stdout => {
+                        if let Some(r) = httpx::parse(&l.text, &mut lock(&ss)) {
+                            rs.push(r);
+                        }
+                    }
+                    Stream::Stderr => c.tool_stderr(Tool::Httpx, &l.text),
+                }
+            }
+            accept_responses(&c, rs, &s, &ta);
+        });
+        Ok((args, None, handler))
+    })
+    .await;
+    if end == ChunkEnd::Done {
+        // A host with no response on any port: keep one row when something was there but did not
+        // answer (timeout, reset, TLS). Refused ports and names httpx cannot resolve are not hosts.
+        let (answered, failures) = {
+            let mut g = lock(&st);
+            (std::mem::take(&mut g.answered), std::mem::take(&mut g.failures))
+        };
+        let mut warn = Vec::new();
+        ctx.write("probe errors", |c| {
+            for (host, r) in failures {
+                let class = r.error.clone().unwrap_or_default();
+                if answered.contains(&host) || !matches!(class.as_str(), "timeout" | "reset" | "tls" | "error") {
+                    continue;
+                }
+                let row = HttpRow {
+                    host: &host, url: &r.url, scheme: &r.scheme, port: r.port, status: None, title: None, web_server: None,
+                    content_type: None, content_length: None, response_ms: None, tech: &[], ip: None, cdn: None, location: None,
+                    error: Some(&class),
+                };
+                if RunDb::upsert_http(c, ctx.run_id, &row)? && lock(&ctx.live).insert(r.url.clone()) {
+                    warn.push(format!("{} no response ({class})", r.url));
+                }
+            }
+            Ok(())
+        });
+        for w in warn {
+            ctx.say("httpx", Level::Warn, w);
+        }
+        let n = lock(&st).responses;
+        ctx.say("httpx", Level::Ok, format!("Probe chunk done, {} responses", fmt_n(n as u64)));
+    }
+    if let Some(msg) = lock(&tally).summary(4, "item") {
+        ctx.say("reconio", Level::Warn, msg);
+    }
+    let n = lock(&ctx.live).len() as u32;
+    ctx.stage(Stage::Probe, |s| s.out_count = n);
+    std::mem::take(&mut lock(&st).redirects)
+}
+
+/// Returns in-scope redirect targets not yet seen in this run.
+async fn probe(ctx: Arc<Ctx>, mut rx: UnboundedReceiver<String>) -> Vec<String> {
+    let mut cancel = ctx.cancel.clone();
+    let sem = Arc::new(Semaphore::new(ctx.profile.chunk.parallel.max(1) as usize));
+    let mut set = JoinSet::new();
+    let wait = Duration::from_secs(ctx.profile.chunk.wait_s);
+    while let Some(chunk) = next_chunk(&mut rx, ctx.profile.chunk.probe_size, wait, &mut cancel).await {
+        let permit = tokio::select! {
+            p = sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
+            _ = supervisor::cancelled(&mut cancel) => break,
+        };
+        let c = ctx.clone();
+        set.spawn(async move {
+            let r = probe_chunk(c, chunk).await;
+            drop(permit);
+            r
+        });
+    }
+    ctx.stage(Stage::Probe, |s| s.total_known = true);
+    let mut redirects = Vec::new();
+    while let Some(r) = set.join_next().await {
+        redirects.extend(r.unwrap_or_default());
+    }
+    finish_stage(&ctx, Stage::Probe);
+    redirects.sort();
+    redirects.dedup();
+    redirects
+}
+
+// ---------- the run ----------
+
+async fn pipeline(ctx: &Arc<Ctx>) {
+    let probe_on = ctx.profile.probe.enabled;
+    let (rtx, rrx) = unbounded_channel();
+    let (ptx, prx) = unbounded_channel();
+    let e = tokio::spawn(enumerate(ctx.clone(), rtx));
+    let r = tokio::spawn(resolve(ctx.clone(), rrx, probe_on.then_some(ptx), true));
+    let p = probe_on.then(|| tokio::spawn(probe(ctx.clone(), prx)));
+    let _ = e.await;
+    let _ = r.await;
+    let redirects = match p {
+        Some(p) => p.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    // Redirect targets in scope and new to this run go through resolve and probe once more,
+    // with every check (§11.2). Their own redirects are recorded, not followed again.
+    let fresh: Vec<String> = redirects.into_iter().filter(|h| !lock(&ctx.seen).contains(h)).collect();
+    if fresh.is_empty() || ctx.cancelled() {
+        return;
+    }
+    ctx.say("reconio", Level::Info, format!("{} redirect target{} in scope: resolving and probing them", fmt_n(fresh.len() as u64), if fresh.len() == 1 { " is" } else { "s are" }));
+    let (rtx, rrx) = unbounded_channel();
+    let (ptx, prx) = unbounded_channel();
+    ctx.write("redirect targets", |c| {
+        for h in &fresh {
+            let pending = ctx.matcher.decide_host(h).verdict == Verdict::Pending;
+            RunDb::upsert_subdomain(c, ctx.run_id, h, &ctx.root_of(h), &["redirect".to_string()], pending)?;
+            if pending {
+                lock(&ctx.pending).insert(h.clone());
+            }
+        }
+        Ok(())
+    });
+    for h in fresh {
+        lock(&ctx.seen).insert(h.clone());
+        let _ = rtx.send(h);
+    }
+    drop(rtx);
+    let n = lock(&ctx.seen).len() as u32;
+    ctx.stage(Stage::Enumerate, |s| s.out_count = n);
+    let r = tokio::spawn(resolve(ctx.clone(), rrx, Some(ptx), false));
+    let p = tokio::spawn(probe(ctx.clone(), prx));
+    let _ = r.await;
+    let _ = p.await;
+}
+
+/// Runs the pipeline to the end, or until Stop. Returns the final state.
+pub async fn run(ctx: Arc<Ctx>) -> RunState {
+    provider_config::clean(&ctx.folder);
+    {
+        let g = lock(&ctx.db);
+        let v = ctx.view();
+        for s in &v.stages {
+            let args = match s.stage {
+                Stage::Enumerate => subfinder::display_args(&ctx.profile),
+                Stage::Resolve => dnsx::display_args(&ctx.profile),
+                Stage::Probe if ctx.profile.probe.enabled => httpx::display_args(&ctx.profile),
+                _ => Vec::new(),
+            };
+            let _ = g.init_stage(ctx.run_id, s, &ctx.tools.version(s.tool), &serde_json::to_string(&args).unwrap_or_default());
+        }
+    }
+    ctx.say(
+        "reconio",
+        Level::Info,
+        format!("Run {} started with the {} profile. Root domains: {}", ctx.run_id, ctx.profile.name.label(), ctx.roots.join(", ")),
+    );
+
+    // Log lines reach the UI every 50 ms (NFR-P4); the run state every 500 ms when it changed.
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let ticker = {
+        let c = ctx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(supervisor::BATCH_INTERVAL);
+            let mut n = 0u32;
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = supervisor::cancelled(&mut stop_rx) => break,
+                }
+                c.flush_log();
+                n += 1;
+                if n % 10 == 0 && c.dirty.swap(false, Ordering::Relaxed) {
+                    c.publish();
+                }
+            }
+        })
+    };
+    ctx.publish();
+
+    pipeline(&ctx).await;
+
+    let state = if ctx.cancelled() { RunState::Stopped } else { RunState::Completed };
+    let now = db::now();
+    ctx.update(|v| {
+        v.state = state;
+        v.ended_at = Some(now);
+        for s in v.stages.iter_mut() {
+            if matches!(s.state, StageState::Pending | StageState::Running) {
+                s.state = if state == RunState::Stopped { StageState::Skipped } else { StageState::Done };
+            }
+        }
+    });
+    let v = ctx.view();
+    let msg = match state {
+        RunState::Stopped => format!("Run {} stopped. {} results are kept.", ctx.run_id, fmt_n(v.kept() as u64)),
+        _ => format!(
+            "Run {} completed in {}: {} found, {} resolved, {} live, {} dropped by scope",
+            ctx.run_id,
+            fmt_dur(now - v.started_at.unwrap_or(now)),
+            fmt_n(v.stage(Stage::Enumerate).out_count as u64),
+            fmt_n(v.stage(Stage::Resolve).out_count as u64),
+            fmt_n(v.stage(Stage::Probe).out_count as u64),
+            fmt_n(v.dropped() as u64)
+        ),
+    };
+    ctx.say("reconio", if state == RunState::Completed { Level::Ok } else { Level::Warn }, msg);
+    let _ = lock(&ctx.db).set_run_state(ctx.run_id, state, None);
+    let _ = stop_tx.send(true);
+    let _ = ticker.await;
+    ctx.flush_log();
+    ctx.publish();
+    provider_config::clean(&ctx.folder);
+    state
+}
+
+/// True when an IP or CIDR rule covers `ip`.
+fn rule_contains(rule: &crate::scope::Rule, ip: &IpAddr) -> bool {
+    match rule.normalized.parse::<ipnet::IpNet>() {
+        Ok(n) => n.contains(ip),
+        Err(_) => rule.normalized.parse::<IpAddr>().is_ok_and(|r| r == *ip),
+    }
+}

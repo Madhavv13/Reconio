@@ -1,0 +1,372 @@
+//! A run's own connection to its engagement database (§10.2). The run writes results here while
+//! the UI's connection keeps serving scope and settings; WAL lets both work at once (§9.2).
+//! Every write deduplicates by natural key with `ON CONFLICT DO UPDATE`, so a retried or
+//! resumed chunk never doubles a row (RUN-06).
+
+use super::{ProfileName, RunState, RunSummary, RunView, Stage, StageState, StageView, StatusClasses};
+use crate::db::{self, ENGAGEMENT_MIGRATIONS};
+use crate::error::AppResult;
+use crate::scope::Rule;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::net::IpAddr;
+use std::path::Path;
+
+pub struct RunDb {
+    pub conn: Connection,
+}
+
+/// A probe response ready to store.
+pub struct HttpRow<'a> {
+    pub host: &'a str,
+    pub url: &'a str,
+    pub scheme: &'a str,
+    pub port: u16,
+    pub status: Option<u16>,
+    pub title: Option<&'a str>,
+    pub web_server: Option<&'a str>,
+    pub content_type: Option<&'a str>,
+    pub content_length: Option<i64>,
+    pub response_ms: Option<i64>,
+    pub tech: &'a [String],
+    pub ip: Option<IpAddr>,
+    pub cdn: Option<&'a str>,
+    pub location: Option<&'a str>,
+    pub error: Option<&'a str>,
+}
+
+fn u(n: i64) -> u32 {
+    n.max(0) as u32
+}
+
+impl RunDb {
+    pub fn open(engagement_folder: &Path) -> AppResult<RunDb> {
+        let mut conn = db::open(&engagement_folder.join("engagement.db"))?;
+        db::migrate(&mut conn, ENGAGEMENT_MIGRATIONS, Some(&engagement_folder.join("backups")))?;
+        Ok(RunDb { conn })
+    }
+
+    pub fn rules(&self) -> AppResult<Vec<Rule>> {
+        crate::engagements::load_rules(&self.conn)
+    }
+
+    // ---------- runs, stages, chunks ----------
+
+    pub fn create_run(&self, profile_json: &str, state: RunState) -> AppResult<i64> {
+        self.conn.execute(
+            "INSERT INTO run (profile, state, started_at) VALUES (?1, ?2, ?3)",
+            params![profile_json, state.as_str(), db::now()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn set_run_state(&self, run: i64, state: RunState, error: Option<&str>) -> AppResult<()> {
+        let ended = (!state.is_active()).then(db::now);
+        self.conn.execute(
+            "UPDATE run SET state = ?2, ended_at = COALESCE(?3, ended_at), error = COALESCE(?4, error) WHERE id = ?1",
+            params![run, state.as_str(), ended, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn init_stage(&self, run: i64, s: &StageView, version: &str, args_json: &str) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO run_stage (run_id, stage, state, tool, tool_version, args) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![run, s.stage.as_str(), s.state.as_str(), s.tool.name(), version, args_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_stage(&self, run: i64, s: &StageView) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stage SET state = ?3, in_count = ?4, out_count = ?5, drop_count = ?6, error_count = ?7
+             WHERE run_id = ?1 AND stage = ?2",
+            params![run, s.stage.as_str(), s.state.as_str(), s.in_count, s.out_count, s.drop_count, s.error_count],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_chunk(&self, run: i64, stage: Stage, seq: u32, inputs: &[String]) -> AppResult<i64> {
+        self.conn.execute(
+            "INSERT INTO run_chunk (run_id, stage, seq, inputs, state) VALUES (?1, ?2, ?3, ?4, 'pending')
+             ON CONFLICT (run_id, stage, seq) DO UPDATE SET inputs = excluded.inputs",
+            params![run, stage.as_str(), seq, inputs.join("\n")],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT id FROM run_chunk WHERE run_id = ?1 AND stage = ?2 AND seq = ?3",
+            params![run, stage.as_str(), seq],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn chunk_state(&self, id: i64, state: &str, attempts: u32, error: Option<&str>) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_chunk SET state = ?2, attempts = ?3, error = ?4 WHERE id = ?1",
+            params![id, state, attempts, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn chunk_stats(&self, id: i64, parse_errors: u64, unknown: &[String]) -> AppResult<()> {
+        let unknown = (!unknown.is_empty()).then(|| serde_json::to_string(unknown).unwrap_or_default());
+        self.conn.execute(
+            "UPDATE run_chunk SET parse_errors = ?2, unknown_fields = ?3 WHERE id = ?1",
+            params![id, parse_errors as i64, unknown],
+        )?;
+        Ok(())
+    }
+
+    // ---------- results ----------
+
+    /// Adds or refreshes a subdomain found in this run, merging its sources (check 2 passed).
+    pub fn upsert_subdomain(c: &Connection, run: i64, host: &str, root: &str, sources: &[String], pending: bool) -> rusqlite::Result<()> {
+        let now = db::now();
+        let src = serde_json::to_string(sources).unwrap_or_else(|_| "[]".into());
+        c.execute(
+            "INSERT INTO subdomain (host, root_domain, sources, scope_state, first_seen_run, last_seen_run, first_seen_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?6)
+             ON CONFLICT (host) DO UPDATE SET
+               sources = (SELECT json_group_array(value) FROM
+                          (SELECT value FROM json_each(COALESCE(subdomain.sources, '[]'))
+                           UNION SELECT value FROM json_each(excluded.sources))),
+               scope_state = CASE WHEN subdomain.scope_state = 'in' OR excluded.scope_state = 'in' THEN 'in' ELSE 'pending' END,
+               last_seen_run = excluded.last_seen_run, last_seen_at = excluded.last_seen_at",
+            params![host, root, src, if pending { "pending" } else { "in" }, run, now],
+        )?;
+        Ok(())
+    }
+
+    /// Check 3 passed: stores the DNS records and marks the host resolved and in scope.
+    pub fn set_resolved(c: &Connection, run: i64, host: &str, root: &str, a: &[IpAddr], aaaa: &[IpAddr], cname: &[String], wildcard: bool) -> rusqlite::Result<()> {
+        Self::upsert_subdomain(c, run, host, root, &[], false)?;
+        let id: i64 = c.query_row("SELECT id FROM subdomain WHERE host = ?1", [host], |r| r.get(0))?;
+        c.execute(
+            "UPDATE subdomain SET resolved = 1, wildcard = ?2, scope_state = 'in' WHERE id = ?1",
+            params![id, wildcard as i64],
+        )?;
+        let mut st = c.prepare_cached(
+            "INSERT INTO dns_record (subdomain_id, type, value, last_seen_run) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (subdomain_id, type, value) DO UPDATE SET last_seen_run = excluded.last_seen_run",
+        )?;
+        for ip in a {
+            st.execute(params![id, "A", ip.to_string(), run])?;
+        }
+        for ip in aaaa {
+            st.execute(params![id, "AAAA", ip.to_string(), run])?;
+        }
+        for t in cname {
+            st.execute(params![id, "CNAME", t, run])?;
+        }
+        Ok(())
+    }
+
+    /// The host was in scope by name but did not resolve in this run.
+    pub fn set_unresolved(c: &Connection, host: &str) -> rusqlite::Result<()> {
+        c.execute("UPDATE subdomain SET resolved = 0, wildcard = 0 WHERE host = ?1", [host])?;
+        Ok(())
+    }
+
+    /// Removes a host that is out of scope after resolve, with its records (§10.2 notes).
+    pub fn delete_host(c: &Connection, host: &str) -> rusqlite::Result<()> {
+        let id: Option<i64> = c.query_row("SELECT id FROM subdomain WHERE host = ?1", [host], |r| r.get(0)).optional()?;
+        if let Some(id) = id {
+            c.execute("DELETE FROM dns_record WHERE subdomain_id = ?1", [id])?;
+            c.execute("DELETE FROM http_service WHERE subdomain_id = ?1", [id])?;
+            c.execute("DELETE FROM subdomain WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    pub fn record_drop(c: &Connection, run: i64, stage: Stage, value: &str, reason: &str, rule_id: Option<i64>) -> rusqlite::Result<()> {
+        c.execute(
+            "INSERT INTO scope_drop (run_id, stage, value, reason, rule_id, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![run, stage.as_str(), value, reason, rule_id, db::now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_http(c: &Connection, run: i64, r: &HttpRow) -> rusqlite::Result<bool> {
+        let id: Option<i64> = c.query_row("SELECT id FROM subdomain WHERE host = ?1", [r.host], |x| x.get(0)).optional()?;
+        let Some(sub) = id else { return Ok(false) };
+        let tech = (!r.tech.is_empty()).then(|| serde_json::to_string(r.tech).unwrap_or_default());
+        c.execute(
+            "INSERT INTO http_service (subdomain_id, url, scheme, port, status_code, title, web_server, content_type,
+               content_length, response_ms, tech, ip, cdn, location, error, first_seen_run, last_seen_run, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16, ?17)
+             ON CONFLICT (url) DO UPDATE SET status_code = excluded.status_code, title = excluded.title,
+               web_server = excluded.web_server, content_type = excluded.content_type, content_length = excluded.content_length,
+               response_ms = excluded.response_ms, tech = excluded.tech, ip = excluded.ip, cdn = excluded.cdn,
+               location = excluded.location, error = excluded.error, last_seen_run = excluded.last_seen_run,
+               last_seen_at = excluded.last_seen_at",
+            params![
+                sub, r.url, r.scheme, r.port, r.status, r.title, r.web_server, r.content_type, r.content_length,
+                r.response_ms, tech, r.ip.map(|i| i.to_string()), r.cdn, r.location, r.error, run, db::now()
+            ],
+        )?;
+        Ok(true)
+    }
+
+    // ---------- views ----------
+
+    pub fn classes(&self, run: i64) -> AppResult<StatusClasses> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT CASE WHEN status_code IS NULL OR status_code = 0 THEN 0 ELSE status_code / 100 END AS k, COUNT(*)
+             FROM http_service WHERE last_seen_run = ?1 GROUP BY k",
+        )?;
+        let mut c = StatusClasses::default();
+        for row in st.query_map([run], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (k, n) = row?;
+            match k {
+                2 => c.s2xx += u(n),
+                3 => c.s3xx += u(n),
+                4 => c.s4xx += u(n),
+                5 => c.s5xx += u(n),
+                1 => c.s2xx += u(n),
+                _ => c.err += u(n),
+            }
+        }
+        Ok(c)
+    }
+
+    pub fn wildcard_count(&self, run: i64) -> AppResult<u32> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM subdomain WHERE last_seen_run = ?1 AND wildcard = 1",
+            [run],
+            |r| r.get(0),
+        )?;
+        Ok(u(n))
+    }
+
+    fn stages(&self, run: i64) -> AppResult<Vec<StageView>> {
+        let mut out: Vec<StageView> = Stage::ALL.iter().map(|s| StageView::new(*s)).collect();
+        let mut st = self.conn.prepare(
+            "SELECT stage, state, in_count, out_count, drop_count, error_count FROM run_stage WHERE run_id = ?1",
+        )?;
+        for row in st.query_map([run], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?))
+        })? {
+            let (stage, state, i, o, d, e) = row?;
+            if let Some(s) = Stage::parse(&stage) {
+                let v = &mut out[s as usize];
+                v.state = StageState::parse(&state);
+                (v.in_count, v.out_count, v.drop_count, v.error_count) = (u(i), u(o), u(d), u(e));
+            }
+        }
+        let mut st = self.conn.prepare(
+            "SELECT stage, COUNT(*), SUM(state IN ('done','failed','skipped')), SUM(state = 'failed') FROM run_chunk WHERE run_id = ?1 GROUP BY stage",
+        )?;
+        for row in st.query_map([run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))? {
+            let (stage, total, done, failed) = row?;
+            if let Some(s) = Stage::parse(&stage) {
+                let v = &mut out[s as usize];
+                (v.chunks_total, v.chunks_done, v.chunks_failed) = (u(total), u(done), u(failed));
+                v.total_known = true;
+            }
+        }
+        Ok(out)
+    }
+
+    fn profile_name(json: &str) -> ProfileName {
+        serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|v| serde_json::from_value(v.get("name")?.clone()).ok())
+            .unwrap_or(ProfileName::Default)
+    }
+
+    /// A stored run, as the Pipeline screen shows it when the run is not in memory.
+    pub fn run_view(&self, engagement_id: &str, run: i64, roots: Vec<String>) -> AppResult<Option<RunView>> {
+        let row: Option<(String, String, Option<i64>, Option<i64>, Option<String>)> = self
+            .conn
+            .query_row("SELECT profile, state, started_at, ended_at, error FROM run WHERE id = ?1", [run], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        let Some((profile, state, started_at, ended_at, error)) = row else { return Ok(None) };
+        Ok(Some(RunView {
+            engagement_id: engagement_id.to_string(),
+            run_id: run,
+            state: RunState::parse(&state),
+            profile: Self::profile_name(&profile),
+            roots,
+            started_at,
+            ended_at,
+            error,
+            stages: self.stages(run)?,
+            wildcard: self.wildcard_count(run)?,
+            classes: self.classes(run)?,
+        }))
+    }
+
+    pub fn last_run_id(&self) -> AppResult<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MAX(id) FROM run", [], |r| r.get(0))?)
+    }
+
+    pub fn history(&self) -> AppResult<Vec<RunSummary>> {
+        let mut st = self.conn.prepare(
+            "SELECT r.id, r.profile, r.state, r.started_at, r.ended_at,
+               COALESCE(SUM(CASE WHEN s.stage = 'enumerate' THEN s.out_count END), 0),
+               COALESCE(SUM(CASE WHEN s.stage = 'resolve' THEN s.out_count END), 0),
+               COALESCE(SUM(CASE WHEN s.stage = 'probe' THEN s.out_count END), 0),
+               COALESCE(SUM(s.drop_count), 0),
+               COALESCE(MAX(s.stage = 'probe' AND s.state <> 'skipped'), 0)
+             FROM run r LEFT JOIN run_stage s ON s.run_id = r.id
+             GROUP BY r.id ORDER BY r.id DESC",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(RunSummary {
+                    run_id: r.get(0)?,
+                    profile: Self::profile_name(&r.get::<_, String>(1)?),
+                    state: RunState::parse(&r.get::<_, String>(2)?),
+                    started_at: r.get(3)?,
+                    ended_at: r.get(4)?,
+                    found: u(r.get(5)?),
+                    resolved: u(r.get(6)?),
+                    live: u(r.get(7)?),
+                    dropped: u(r.get(8)?),
+                    probed: r.get::<_, i64>(9)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> (tempfile::TempDir, RunDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let d = RunDb::open(dir.path()).unwrap();
+        (dir, d)
+    }
+
+    #[test]
+    fn upserts_are_idempotent_and_merge_sources() {
+        let (_d, db) = db();
+        let run = db.create_run("{\"name\":\"default\"}", RunState::Running).unwrap();
+        let c = &db.conn;
+        RunDb::upsert_subdomain(c, run, "a.acme.example", "acme.example", &["crtsh".into()], false).unwrap();
+        RunDb::upsert_subdomain(c, run, "a.acme.example", "acme.example", &["github".into(), "crtsh".into()], false).unwrap();
+        let src: String = c.query_row("SELECT sources FROM subdomain", [], |r| r.get(0)).unwrap();
+        let mut v: Vec<String> = serde_json::from_str(&src).unwrap();
+        v.sort();
+        assert_eq!(v, vec!["crtsh", "github"]);
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        for _ in 0..2 {
+            RunDb::set_resolved(c, run, "a.acme.example", "acme.example", &[ip], &[], &["x.cdn.example".into()], false).unwrap();
+        }
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM dns_record", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "A and CNAME, each once");
+        let row = |url| HttpRow {
+            host: "a.acme.example", url, scheme: "https", port: 443, status: Some(200), title: Some("Hi"), web_server: None,
+            content_type: None, content_length: None, response_ms: Some(5), tech: &[], ip: Some(ip), cdn: None, location: None, error: None,
+        };
+        assert!(RunDb::upsert_http(c, run, &row("https://a.acme.example")).unwrap());
+        assert!(RunDb::upsert_http(c, run, &row("https://a.acme.example")).unwrap());
+        assert_eq!(db.classes(run).unwrap().s2xx, 1);
+        RunDb::delete_host(c, "a.acme.example").unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM subdomain", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+}
