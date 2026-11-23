@@ -130,13 +130,24 @@ pub async fn output(path: &Path, args: &[String]) -> Result<String, SupervisorEr
     Ok(s)
 }
 
+/// Reads lines until the stream ends. A line that is not valid UTF-8 is kept with the bad bytes
+/// replaced: stopping there would lose the rest of the output, and a tool that can no longer
+/// write to a full pipe would hang its chunk (NFR-R4).
 async fn pump(reader: impl AsyncRead + Unpin, stream: Stream, tx: mpsc::Sender<ToolLine>) {
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(raw)) = lines.next_line().await {
-        // Some tools ignore -nc on some paths (subfinder -version), so clean every line.
-        let text = crate::tools::strip_ansi(raw.trim_end_matches('\r'));
-        if tx.send(ToolLine { stream, text }).await.is_err() {
-            break;
+    let mut r = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let raw = String::from_utf8_lossy(&buf);
+                // Some tools ignore -nc on some paths (subfinder -version), so clean every line.
+                let text = crate::tools::strip_ansi(raw.trim_end_matches(['\n', '\r']));
+                if tx.send(ToolLine { stream, text }).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -300,6 +311,17 @@ mod tests {
         for var in PROXY_ENV {
             assert!(removed.iter().any(|k| same(k, var)), "{var} not removed");
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_does_not_stop_the_stream() {
+        let (tx, mut rx) = mpsc::channel(16);
+        pump(&b"first\r\nbad \xff\xfe line\nlast"[..], Stream::Stdout, tx).await;
+        let mut got = Vec::new();
+        while let Ok(l) = rx.try_recv() {
+            got.push(l.text);
+        }
+        assert_eq!(got, vec!["first", "bad \u{fffd}\u{fffd} line", "last"]);
     }
 
     #[tokio::test(start_paused = true)]

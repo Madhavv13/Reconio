@@ -545,13 +545,16 @@ async fn exec_chunk(
                 let _ = g.chunk_state(id, "done", attempt, None);
                 let _ = g.chunk_stats(id, st.failures, &st.unknown.iter().cloned().collect::<Vec<_>>());
                 drop(g);
-                if st.failures > 0 || !st.unknown.is_empty() {
-                    ctx.say("reconio", Level::Warn, format!(
-                        "{label}: {} line{} could not be parsed{}",
-                        st.failures,
-                        if st.failures == 1 { "" } else { "s" },
-                        if st.unknown.is_empty() { String::new() } else { format!(", new fields: {}", st.unknown.iter().cloned().collect::<Vec<_>>().join(", ")) }
-                    ));
+                // RUN-16 counters: say what is unusual, and only that.
+                let fields = st.unknown.iter().cloned().collect::<Vec<_>>().join(", ");
+                let msg = match (st.failures, st.unknown.is_empty()) {
+                    (0, true) => None,
+                    (0, false) => Some(format!("{label}: {} output has fields Reconio does not know yet: {fields}", tool.name())),
+                    (n, true) => Some(format!("{label}: {n} line{} could not be parsed", if n == 1 { "" } else { "s" })),
+                    (n, false) => Some(format!("{label}: {n} line{} could not be parsed; new fields: {fields}", if n == 1 { "" } else { "s" })),
+                };
+                if let Some(m) = msg {
+                    ctx.say("reconio", Level::Warn, m);
                 }
                 ctx.stage(stage, |s| s.chunks_done += 1);
                 return (ChunkEnd::Done, seq);

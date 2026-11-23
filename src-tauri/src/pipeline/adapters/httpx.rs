@@ -14,6 +14,8 @@ const KNOWN: &[&str] = &[
     "host", "host_ip", "path", "time", "a", "aaaa", "cname", "tech", "words", "lines", "status_code",
     "content_length", "failed", "error", "knowledgebase", "cdn", "cdn_name", "cdn_type", "resolvers", "final_url",
     "chain_status_codes", "body_preview", "hash", "jarm", "tls", "http2", "pipeline", "vhost", "favicon",
+    // Seen on real hosts with 1.12.0 (2026-11-23): CPE identification of the server software.
+    "cpe",
 ];
 
 pub fn supports(version: &str) -> bool {
