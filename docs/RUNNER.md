@@ -2,7 +2,7 @@
 
 How to run Reconio on your Windows PC. Do the steps in order. Each step says what to type and what you should see.
 
-> Applies to Module 1 (engagements and scope). Updated at the end of every module. See also the [README](../README.md).
+> Applies to Module 2 (the recon pipeline). Updated at the end of every module. See also the [README](../README.md).
 
 ---
 
@@ -175,7 +175,55 @@ Click **Settings** at the bottom of the sidebar. The sections on the left match 
 - **Resolvers**: one IP per line, then **Save**.
 - **Performance**, **Data** (your data folder and the size of each engagement), **Privacy** and **About** (app and tool versions).
 
-### Step 14. Close the app
+### Step 14. Run the pipeline
+
+> Only run Reconio against targets you are authorized to test. For a quick check, Reconio's own smoke test uses `example.com`, the domain reserved for examples.
+
+1. Make a new engagement called `example.com` with only `example.com` in **In scope** (no wildcard), tick the authorization box and create it.
+2. Click **Pipeline** in the sidebar. Keep the profile on **Default**. Under **Root domains** you see `example.com` with a green tick: **In scope**.
+3. Click **Run full pipeline** (or press **Ctrl Enter**).
+
+You should see:
+
+- The **Enumerate**, **Resolve** and **Probe** cards fill in, one after another. Each shows In, Out, Dropped and Errors. **Bruteforce** stays **Off**; it isn't built yet.
+- **Found**, **Resolved** and **Live** counts grow, with Live split by status (2xx, 3xx, 4xx, 5xx, errors).
+- The **log** at the bottom shows each step. Try the **Info**, **Warnings** and **Errors** filters and the search box.
+- A **pipeline bar** floats at the bottom of every screen while the run is going.
+- Any other `*.example.com` names that subfinder finds are out of your scope (only `example.com` is in), so they're dropped at **scope check 2**. The number shows next to **Dropped by scope** in the sidebar.
+
+### Step 15. See what was dropped and why
+
+Click **Dropped by scope**. Each row shows the value, the stage, the check (2, 3 or 4), the reason in words and the rule that decided it. Use the buttons along the top to show one check at a time.
+
+### Step 16. Pause, resume and stop
+
+Start another run (Step 14), then:
+
+1. Click the **pause** button on the pipeline bar. A yellow **Run N is paused** banner appears. Everything found so far is kept.
+2. Click **Resume run**. Only the unfinished chunks run again; it doesn't start over.
+3. Click the **stop** button on the pipeline bar and confirm. The run ends, and its results are kept.
+
+Closing Reconio during a run pauses it. If Reconio is killed instead (for example from Task Manager), the next launch says the run was **interrupted** and offers **Resume run** or **Discard the rest**.
+
+If a chunk keeps failing, a red banner names it after two automatic retries, with **Retry chunk** and **Skip**. The rest of the run carries on meanwhile.
+
+### Step 17. Run details
+
+On the Pipeline screen, click **Run details**. You see the tool versions, the **exact arguments** of each stage (with **Copy all**), the chunks of each stage with their tries and output counts, and the profile saved with the run. API keys never appear here: they reach subfinder in a temporary file.
+
+### Step 18. Third-party hosts
+
+When an in-scope host's CNAME points to a service like Shopify or Zendesk, or somewhere Reconio doesn't recognise, the host is **held** before the probe stage. The pipeline bar shows **N held, review**.
+
+1. Click it. The **Third-party hosts** screen groups the held hosts by provider, with each host's CNAME chain and IP.
+2. Choose **Probe** or **Skip** per host, or **Probe all** / **Skip all** per provider. Tick **Remember for this engagement** to reuse your choice in later runs.
+3. Click **Apply decisions**. Hosts you chose to probe are probed as part of the same run.
+
+In **Engagement settings → Third-party hosts** you can set what happens without asking (**Ask**, **Probe** or **Skip**) and whether CDN hosts count as third parties.
+
+With `example.com` you may not see any held hosts. That's expected.
+
+### Step 19. Close the app
 
 Close the Reconio window. Next time, it reopens on the last engagement you used.
 
@@ -183,7 +231,7 @@ Close the Reconio window. Next time, it reopens on the last engagement you used.
 
 ## Part C — Run the tests (optional)
 
-### Step 15. Run the tests
+### Step 20. Run the tests
 
 In the terminal, in the Reconio folder:
 
@@ -191,14 +239,24 @@ In the terminal, in the Reconio folder:
 npm run test:rust
 ```
 
-Wait for it to finish. Look for these two lines:
+Wait for it to finish (the pipeline tests take about 15 seconds). Look for these lines:
 
 ```
-test result: ok. 81 passed; 0 failed
+test result: ok. 137 passed; 0 failed
+test result: ok. 2 passed; 0 failed
+test result: ok. 12 passed; 0 failed; 1 ignored
 test result: ok. 6 passed; 0 failed
 ```
 
-The second line is the **scope regression suite**: 35 real-world scope decisions, 7 paste-parsing cases and 4 randomised checks. If it ever fails, the release is blocked.
+In order, these are: the unit tests, the **orphan test** (Reconio is killed the hard way and no tool may outlive it), the **pipeline runs** against a fake tool, and the **scope regression suite** (35 real-world scope decisions, 7 paste-parsing cases and 4 randomised checks). If the scope suite ever fails, the release is blocked.
+
+The `1 ignored` is a smoke test with the real tools against `example.com`. It needs the network, so it only runs when you ask:
+
+```
+cd src-tauri
+cargo test --test pipeline real_tools -- --ignored
+cd ..
+```
 
 If any test says `FAILED`, copy the output into a bug report.
 
@@ -224,7 +282,7 @@ In the running app, press **Ctrl +** a few times. Everything gets bigger and not
 
 ## Part D — Make an installer (optional)
 
-### Step 16. Build the installer
+### Step 21. Build the installer
 
 ```
 npm run tauri build
@@ -238,7 +296,7 @@ Finished 2 bundles at:
   ...\src-tauri\target\release\bundle\nsis\Reconio_0.1.0_x64-setup.exe
 ```
 
-### Step 17. Install and open Reconio
+### Step 22. Install and open Reconio
 
 1. In File Explorer, open `src-tauri\target\release\bundle\nsis\` inside the Reconio folder.
 2. Double-click `Reconio_0.1.0_x64-setup.exe` and follow the installer.
@@ -252,7 +310,8 @@ Finished 2 bundles at:
 All engagements are stored in `%APPDATA%\Reconio`. Paste that into the File Explorer address bar to open it.
 
 - `app.db` is the list of engagements.
-- `engagements\<id>\engagement.db` holds one engagement's scope (and, from Module 2, its results).
+- `engagements\<id>\engagement.db` holds one engagement's scope, runs, results and drops.
+- `engagements\<id>\logs\` holds each run's log as NDJSON, one JSON object per line.
 
 **To start again from an empty app**, close Reconio and delete the `%APPDATA%\Reconio` folder. This deletes every engagement.
 
@@ -270,4 +329,6 @@ All engagements are stored in `%APPDATA%\Reconio`. Paste that into the File Expl
 | `link.exe not found` | Install Visual Studio Build Tools with **Desktop development with C++** (Step 2) |
 | **Create engagement** stays grey | Fill in the name and tick **I am authorized to test this scope** |
 | "An engagement called ... already exists" | Names must be unique, and capital letters don't make a name different. Pick another name |
+| **Run full pipeline** stays grey | A root domain is missing or fails scope check 1. The message under **Root domains** says why; fix it in **Scope** |
+| A red banner says a chunk **failed** | The tool kept exiting with an error, usually a network problem. Click **Retry chunk**, or **Skip** to leave it out |
 | A red box says **This screen stopped working** | Click **Reload**. If it comes back, open an issue with a screenshot of the box |

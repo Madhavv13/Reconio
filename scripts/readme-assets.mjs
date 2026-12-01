@@ -17,8 +17,14 @@ const shots = join(root, "test-results", "a11y", "1440x900");
 
 // Screenshot names written by scripts/a11y.mjs, in README order.
 const SCREENS = [
+  "pipeline-running",
+  "pipeline",
+  "third-party",
+  "run-details",
+  "dropped",
   "scope-test",
   "onb-2-tools",
+  "pipeline-paused",
   "onb-4-engagement",
   "dialog-add-rule",
   "dialog-bulk-paste",

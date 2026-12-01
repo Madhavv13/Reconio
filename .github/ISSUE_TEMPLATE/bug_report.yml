@@ -35,6 +35,9 @@ body:
         - Settings
         - Tools / tool check
         - Pipeline
+        - Run details
+        - Dropped by scope
+        - Third-party hosts
         - Results
         - Export
         - Accessibility
