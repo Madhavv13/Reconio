@@ -4,6 +4,7 @@ pub mod engagements;
 pub mod error;
 pub mod keys;
 pub mod pipeline;
+pub mod results;
 pub mod scope;
 pub mod settings;
 pub mod supervisor;
@@ -71,7 +72,9 @@ pub fn run() {
             run_cmd::run_current,
             run_cmd::run_history,
             run_cmd::run_log_tail,
-            run_cmd::run_open_log
+            run_cmd::run_open_log,
+            commands::results::results_query,
+            commands::results::results_counts
         ])
         .build(tauri::generate_context!())
         .expect("error while building Reconio")

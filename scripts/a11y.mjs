@@ -263,6 +263,55 @@ const scenarios = [
     },
   },
   {
+    name: "results",
+    state: "seeded",
+    async run(page, vp) {
+      const where = `${vp.label} results`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Subdomains/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Subdomains" }).waitFor();
+      // Rows are virtualized: wait for the first data row, not a host further down.
+      await page.locator('tr[aria-rowindex="2"] td.host').getByText("admin-1.acme.example").waitFor();
+      await scan(page, vp, "subdomains");
+      // Sorting by keyboard: Enter on a header button sorts and keeps focus on it.
+      const first = page.getByRole("button", { name: "First seen", exact: true });
+      await first.focus();
+      await page.keyboard.press("Enter");
+      await expect(where, page.locator("th[aria-sort=ascending]").textContent().then((t) => t?.includes("First seen")), "First seen is not marked ascending");
+      await page.keyboard.press("Enter");
+      await expect(where, page.locator("th[aria-sort=descending]").textContent().then((t) => t?.includes("First seen")), "First seen is not marked descending");
+      await expect(where, activeIs(page, () => document.activeElement?.classList.contains("th-sort")), "focus left the sort button");
+
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Resolved/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Resolved" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      await scan(page, vp, "resolved");
+
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Live hosts/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      await scan(page, vp, "live");
+      await page.getByRole("button", { name: "Status", exact: true }).click();
+      await page.locator("th[aria-sort=ascending]").waitFor();
+      // RES-03: scrolling to the end loads the last page; the last row knows its place.
+      const total = Number(await page.locator("table.dt").getAttribute("aria-rowcount"));
+      await page.locator(".scroll.table-view").evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
+      await page.locator(`tr[aria-rowindex="${total}"] td.host`).waitFor();
+      await scan(page, vp, "live-end");
+    },
+  },
+  {
+    name: "results-empty",
+    state: "seeded",
+    query: "&run=none",
+    async run(page, vp) {
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Live hosts/ }).click();
+      await page.getByText("No live hosts yet").waitFor();
+      await scan(page, vp, "live-empty");
+      await page.getByRole("button", { name: "Go to pipeline" }).click();
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+    },
+  },
+  {
     name: "dropped",
     state: "seeded",
     async run(page, vp) {

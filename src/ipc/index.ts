@@ -154,3 +154,18 @@ export const thirdPartyDecide = (hosts: HostChoice[], providers: ProviderChoice[
 export const thirdPartyForget = (id: number) => call<void>("third_party_forget", { id });
 export const thirdPartyPolicyGet = () => call<TpPolicy>("third_party_policy_get");
 export const thirdPartyPolicySet = (policy: TpPolicy) => call<TpPolicy>("third_party_policy_set", { policy });
+
+// ---------- results (RES) ----------
+import type { ResultsQuery } from "./bindings/ResultsQuery";
+import type { ResultsPage } from "./bindings/ResultsPage";
+import type { ResultCounts } from "./bindings/ResultCounts";
+export type { ResultsQuery, ResultsPage, ResultCounts };
+export type { View } from "./bindings/View";
+export type { Sort } from "./bindings/Sort";
+export type { SortCol } from "./bindings/SortCol";
+export type { Rows } from "./bindings/Rows";
+export type { SubRow } from "./bindings/SubRow";
+export type { ResolvedRow } from "./bindings/ResolvedRow";
+export type { LiveRow } from "./bindings/LiveRow";
+export const resultsQuery = (query: ResultsQuery) => call<ResultsPage>("results_query", { query });
+export const resultsCounts = () => call<ResultCounts>("results_counts");

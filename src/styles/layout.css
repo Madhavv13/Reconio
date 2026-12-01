@@ -29,6 +29,11 @@ a{color:inherit;text-decoration:none}
 .table-view{--sticky-top:var(--top)}
 .table-view .dt td.host{max-width:360px}
 .inline-state td{padding:0!important;height:auto!important;white-space:normal;max-width:none}
+/* a sortable column header: the whole header text is the button (aria-sort sits on the th) */
+.th-sort{display:inline-flex;align-items:center;gap:4px;height:100%;padding:0;border:0;background:transparent;font:inherit;color:inherit;cursor:pointer}
+.th-sort:hover,th[aria-sort] .th-sort{color:var(--text-1)}
+.th-sort .ic{width:14px;height:14px}
+.dt th.num .th-sort{flex-direction:row-reverse}
 .new-rows{position:absolute;z-index:9;top:calc(var(--top) + 36px + var(--space-2));left:50%;transform:translateX(-50%)}
 .with-sheet .new-rows{left:calc((100% - var(--size-inspector) - var(--space-3)) / 2)}
 

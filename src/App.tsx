@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactElement } from "react";
-import { Activity, Ban, Briefcase, Settings as SettingsIcon, Shield } from "lucide-react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
+import { Activity, Ban, Briefcase, Globe, List, Network, Settings as SettingsIcon, Shield } from "lucide-react";
 import { Sidebar, type NavItem } from "./shell/Sidebar";
 import { Screen } from "./shell/Screen";
 import { ErrorBoundary } from "./shell/ErrorBoundary";
@@ -11,7 +11,8 @@ import { InterruptedDialog } from "./screens/pipeline/RunBanners";
 import { RunDetailsScreen } from "./screens/run-details/RunDetails";
 import { DroppedScreen } from "./screens/dropped/Dropped";
 import { ThirdPartyScreen } from "./screens/third-party/ThirdParty";
-import { isActiveRun, onboardingDone } from "./ipc";
+import { ResultsScreen } from "./screens/results/Results";
+import { isActiveRun, onboardingDone, resultsCounts, type ResultCounts, type RunView } from "./ipc";
 import { Onboarding } from "./screens/onboarding/Onboarding";
 import { NewEngagement } from "./screens/engagement-new/NewEngagement";
 import { ScopeScreen } from "./screens/scope/ScopeScreen";
@@ -19,15 +20,40 @@ import { EngagementSettings } from "./screens/engagement-settings/EngagementSett
 import { Settings } from "./screens/settings/Settings";
 import { fmt } from "./ui/format";
 
-type ScreenId = "pipeline" | "run-details" | "third-party" | "dropped" | "scope" | "engagement" | "settings" | "new";
+type ScreenId = "pipeline" | "run-details" | "third-party" | "subdomains" | "resolved" | "live" | "dropped" | "scope" | "engagement" | "settings" | "new";
 /** Screens that belong to a sidebar item without being one. */
 const NAV_OF: Partial<Record<ScreenId, ScreenId>> = { "run-details": "pipeline", "third-party": "pipeline" };
 
 const RUN_WORD: Record<string, string> = { running: "Running", stopping: "Stopping", queued: "Queued", paused: "Paused", pausing: "Pausing", interrupted: "Interrupted" };
 
+/** Row counts of the results views for the sidebar: on opening an engagement, then at most
+ *  every 3 s while run events arrive. */
+function useResultCounts(engagementId: string | undefined, run: RunView | null): ResultCounts | null {
+  const [counts, setCounts] = useState<ResultCounts | null>(null);
+  const last = useRef(0);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    setCounts(null);
+    if (!engagementId) return;
+    last.current = Date.now();
+    resultsCounts().then(setCounts, () => setCounts(null));
+  }, [engagementId]);
+  useEffect(() => {
+    if (!engagementId || !run) return;
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => {
+      last.current = Date.now();
+      resultsCounts().then(setCounts, () => {});
+    }, Math.max(0, 3000 - (Date.now() - last.current)));
+  }, [engagementId, run]);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  return counts;
+}
+
 function Shell() {
   const { loaded, list, active, open } = useEngagement();
   const { view: run } = useRun();
+  const counts = useResultCounts(active?.engagement.id, run);
   const [onboarded, setOnboarded] = useState<boolean | null>(null);
   // J1 step 5 and J2: the Pipeline screen, with Run full pipeline as its one primary action.
   const [screen, setScreen] = useState<ScreenId>("pipeline");
@@ -69,13 +95,16 @@ function Shell() {
   const current: ScreenId = noEngagement && screen !== "settings" ? "new" : screen;
 
   const running = isActiveRun(run);
-  // Sidebar as in the mockups. Results views and Export join it in Modules 3 and 4.
+  // Sidebar as in the mockups. Export joins it in Module 4.
   const nav: NavItem[] = noEngagement
     ? []
     : [
         { group: "Run" },
         { id: "pipeline", label: "Pipeline", icon: Activity, count: running && run ? RUN_WORD[run.state] : undefined },
         { group: "Results" },
+        { id: "subdomains", label: "Subdomains", icon: List, count: counts ? fmt(counts.subdomains) : undefined, countLabel: counts?.subdomains === 1 ? "host" : "hosts" },
+        { id: "resolved", label: "Resolved", icon: Network, count: counts ? fmt(counts.resolved) : undefined, countLabel: counts?.resolved === 1 ? "host" : "hosts" },
+        { id: "live", label: "Live hosts", icon: Globe, count: counts ? fmt(counts.live) : undefined, countLabel: counts?.live === 1 ? "response" : "responses" },
         {
           id: "dropped", label: "Dropped by scope", icon: Ban,
           count: run ? fmt(run.stages.reduce((n, x) => n + x.drop_count, 0)) : undefined, countLabel: "dropped",
@@ -107,6 +136,9 @@ function Shell() {
         <RunDetailsScreen key={id} runId={id} onRun={setPickedRun} onBack={() => setScreen("pipeline")} />
       );
     },
+    subdomains: () => <ResultsScreen view="subdomains" onPipeline={() => setScreen("pipeline")} />,
+    resolved: () => <ResultsScreen view="resolved" onPipeline={() => setScreen("pipeline")} />,
+    live: () => <ResultsScreen view="live" onPipeline={() => setScreen("pipeline")} />,
     dropped: () => <DroppedScreen runId={pickedRun} onRun={setPickedRun} onEditScope={() => setScreen("scope")} />,
     scope: () => <ScopeScreen />,
     engagement: () => <EngagementSettings onManageThirdParty={() => openThirdParty(true)} />,

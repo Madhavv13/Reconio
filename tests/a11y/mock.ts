@@ -7,6 +7,7 @@
 // ?run=done      (default) the last run completed; ?run=none no runs yet; ?run=running run 4 is going
 // ?run=interrupted|paused|queued  run 4 in that state
 import { emit } from "@tauri-apps/api/event";
+import type { LiveRow, ResolvedRow, ResultsQuery, SortCol, SubRow } from "../../src/ipc";
 import type { ActiveEngagement, ChunkRow, ThirdPartyView, TpHost, TpPolicy, Decision, DropRow, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
 import type { Hint } from "../../src/ipc/bindings/Hint";
 import type { Kind } from "../../src/ipc/bindings/Kind";
@@ -276,6 +277,85 @@ const ok = (tool: ToolStatus["tool"], v: string): ToolStatus => ({
   tool, path: `C:\\Program Files\\Reconio\\${tool}.exe`, expected_version: v, detected_version: v, state: "ok", problem: null,
 });
 
+// ---------- results (RES) ----------
+// About 1,300 seeded names for acme.example, deterministic, so sorting and paging can be checked.
+const LABELS = ["api", "admin", "app", "auth", "beta", "blog", "cdn", "ci", "dev", "docs", "git", "grafana", "help", "img", "jira", "kb", "login", "mail", "media", "portal", "shop", "sso", "stage", "static", "store", "vpn", "www", "careers", "promo", "files"];
+const SRC = ["crtsh", "github", "chaos", "virustotal", "securitytrails"];
+const TECH = [["Nginx"], ["Nginx", "React"], ["Cloudflare"], ["Apache", "PHP"], ["Envoy"], [], ["Next.js", "Vercel"], ["IIS", "ASP.NET"]];
+// 13 entries, so a null status lands on rows the generator keeps (it skips every third name).
+const STATUS = [200, 200, 200, 200, 200, 301, 302, 401, 403, 404, 500, 503, null];
+const TP: Record<string, string> = { shop: "Shopify", help: "Zendesk", careers: "unknown" };
+type Res = { subs: SubRow[]; resolved: ResolvedRow[]; live: LiveRow[] };
+const RES: Res = (() => {
+  const out: Res = { subs: [], resolved: [], live: [] };
+  for (let i = 0; i < 1284; i++) {
+    const label = LABELS[i % LABELS.length];
+    const host = `${label}${i < LABELS.length ? "" : `-${Math.floor(i / LABELS.length)}`}.acme.example`;
+    const resolved = i % 10 < 7;
+    const wildcard = resolved && i % 37 === 0;
+    const third = i < LABELS.length ? TP[label] ?? null : null;
+    const seen = now - 86400 * 3 + i * 41;
+    out.subs.push({
+      id: i + 1, host, sources: SRC.filter((_, k) => (i + k) % 3 === 0 || k === i % 5), resolved, wildcard,
+      pending: !resolved && i % 53 === 1, third_party: third, first_seen_at: seen, last_seen_at: seen + 3600,
+    });
+    if (!resolved || wildcard) continue;
+    const ip = `203.0.113.${(i * 7) % 250 + 1}`;
+    out.resolved.push({
+      id: i + 1, host, a: [ip], aaaa: i % 5 === 0 ? [`2001:db8::${i.toString(16)}`] : [],
+      cname: third === "Shopify" ? ["acme-shop.myshopify.com", "shops.myshopify.com"] : third === "Zendesk" ? ["acme.zendesk.com"] : i % 9 === 0 ? [`${label}.cdn.example`] : [],
+      third_party: third, first_seen_at: seen,
+    });
+    if (i % 3 === 2) continue;
+    const status = STATUS[i % STATUS.length];
+    out.live.push({
+      id: i + 1, subdomain_id: i + 1, host, url: `https://${host}`, status,
+      title: status == null ? null : status === 403 ? "403 Forbidden" : i % 4 === 0 ? null : `${label[0].toUpperCase()}${label.slice(1)} · Acme`,
+      tech: status == null ? [] : TECH[i % TECH.length], server: status == null ? null : i % 4 === 0 ? "cloudflare" : "nginx",
+      ip, length: status == null ? null : 900 + ((i * 131) % 40000), time_ms: status == null ? null : 40 + ((i * 17) % 900),
+      error: status == null ? "timeout" : null, cdn: i % 4 === 0 && status != null ? "cloudflare" : null, location: status === 301 || status === 302 ? `https://www.acme.example/${label}` : null,
+    });
+  }
+  return out;
+})();
+
+function sortKey(col: SortCol, r: any): string | number | null {
+  switch (col) {
+    case "host": return r.host;
+    case "url": return r.url;
+    case "sources": return r.sources.length;
+    case "resolved": return r.resolved ? 1 : 0;
+    case "first_seen": return r.first_seen_at;
+    case "last_seen": return r.last_seen_at;
+    case "a": return r.a[0] ?? null;
+    case "aaaa": return r.aaaa[0] ?? null;
+    case "cname": return r.cname[0] ?? null;
+    case "records": return r.a.length + r.aaaa.length + r.cname.length;
+    case "status": return r.status;
+    case "title": return r.title?.toLowerCase() ?? null;
+    case "tech": return r.tech.length ? r.tech.join(",").toLowerCase() : null;
+    case "server": return r.server;
+    case "ip": return r.ip;
+    case "length": return r.length;
+    case "time": return r.time_ms;
+  }
+}
+
+function resultsPage(q: ResultsQuery) {
+  const has = st.active === "e-acme" && runParam !== "none";
+  const all: any[] = !has ? [] : q.view === "subdomains" ? RES.subs : q.view === "resolved" ? RES.resolved : RES.live;
+  const tie = (r: any) => (q.view === "live" ? r.url : r.host);
+  const rows = [...all].sort((x, y) => {
+    if (q.sort) {
+      const a = sortKey(q.sort.col, x), b = sortKey(q.sort.col, y);
+      if (a == null || b == null) { if (a !== b) return a == null ? 1 : -1; }
+      else if (a !== b) return (a < b ? -1 : 1) * (q.sort.desc ? -1 : 1);
+    }
+    return (tie(x) < tie(y) ? -1 : 1) * (q.sort?.desc ? -1 : 1);
+  });
+  return { total: rows.length, rows: { view: q.view, rows: rows.slice(q.offset, q.offset + Math.max(1, Math.min(q.limit, 1000))) } };
+}
+
 function fail(message: string): never {
   throw { code: "invalid", message };
 }
@@ -379,6 +459,13 @@ export function handler(cmd: string, a: any = {}): unknown {
       tp.held = tp.groups.reduce((n, g) => n + g.hosts.filter((h) => h.decision === "held").length, 0);
       if (run) run = { ...run, held: tp.held };
       return probe;
+    }
+    case "results_query": return resultsPage(a.query);
+    case "results_counts": {
+      const has = st.active === "e-acme" && runParam !== "none";
+      return has
+        ? { subdomains: RES.subs.length, resolved: RES.resolved.length, wildcard: RES.subs.filter((s) => s.wildcard).length, live: RES.live.length }
+        : { subdomains: 0, resolved: 0, wildcard: 0, live: 0 };
     }
     case "run_drops": {
       if (runParam === "none" && !run) return { rows: [], total: 0, by_stage: [] };
