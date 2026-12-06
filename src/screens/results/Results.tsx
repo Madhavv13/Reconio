@@ -1,9 +1,13 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Globe, List, Network, Play } from "lucide-react";
 import { Screen } from "../../shell/Screen";
-import type { LiveRow, ResolvedRow, SubRow, View } from "../../ipc";
+import type { FilterError, LiveRow, ResolvedRow, SubRow, View } from "../../ipc";
+import { useEngagement } from "../../state/engagement";
+import { announce } from "../../ui/a11y";
 import { fmt, fmtTime } from "../../ui/format";
-import { ResultsTable, type Col } from "./ResultsTable";
+import { FilterBar, FilterErrorNote } from "./FilterBar";
+import { ResultsTable, type Col, type Totals } from "./ResultsTable";
+import { useFilter } from "./useFilter";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
@@ -65,35 +69,108 @@ const LIVE_COLS: Col<LiveRow>[] = [
   { id: "notes", header: "", cell: (r) => (r.cdn ? <span className="tag">CDN, {r.cdn}</span> : null) },
 ];
 
-type Def = { title: string; view: View; cols: Col<never>[]; empty: { icon: typeof Globe; title: string; text: string } };
+type Def = {
+  title: string;
+  view: View;
+  cols: Col<never>[];
+  /** Placeholders from the mockups (subdomains.html, resolved.html, live-hosts.html). */
+  placeholder: string;
+  empty: { icon: typeof Globe; title: string; text: string };
+};
 
 const DEFS: Record<View, Def> = {
   subdomains: {
     title: "Subdomains", view: "subdomains", cols: SUB_COLS as Col<never>[],
+    placeholder: "Filter, for example source:crtsh host:*.api.acme.example",
     empty: { icon: List, title: "No subdomains yet", text: "Run the pipeline to enumerate subdomains for the root domains in scope." },
   },
   resolved: {
     title: "Resolved", view: "resolved", cols: RES_COLS as Col<never>[],
+    placeholder: "Filter, for example ip:203.0.113.0/24 cname:cloudfront",
     empty: { icon: Network, title: "No resolved hosts yet", text: "Subdomains with DNS records appear here once the resolve stage runs. Wildcard answers are hidden." },
   },
   live: {
     title: "Live hosts", view: "live", cols: LIVE_COLS as Col<never>[],
+    placeholder: "Filter, for example status:2xx tech:nginx -title:\"default page\"",
     empty: { icon: Globe, title: "No live hosts yet", text: "Live hosts appear here as soon as the probe stage gets its first response. Run the pipeline to start." },
   },
 };
 
+const rowsWord = (n: number) => (n === 1 ? "row" : "rows");
+
 // RES-01: the three results views (subdomains.html, resolved.html, live-hosts.html).
 export function ResultsScreen({ view, onPipeline }: { view: View; onPipeline: () => void }) {
+  const { active } = useEngagement();
+  const id = active?.engagement.id ?? "";
+  // Another engagement starts with its own filters and rows.
+  return <ResultsView key={id} scope={id} view={view} onPipeline={onPipeline} />;
+}
+
+function ResultsView({ view, scope, onPipeline }: { view: View; scope: string; onPipeline: () => void }) {
   const d = DEFS[view];
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
-  const [total, setTotal] = useState<number | null>(null);
+  const [totals, setTotals] = useState<Totals | null>(null);
+  const f = useFilter(view, scope);
+  const input = useRef<HTMLInputElement>(null);
+  // Set when Enter, Escape, a chip or Clear applies a filter: the next totals are read out.
+  const speak = useRef(false);
+  const errorId = `filter-error-${view}`;
+
+  const describe = useCallback(
+    (t: Totals) => (f.active ? `${fmt(t.total)} of ${fmt(t.unfiltered)} ${rowsWord(t.unfiltered)} match the filter.` : `${fmt(t.total)} ${rowsWord(t.total)}, no filter.`),
+    [f.active],
+  );
+
+  const onTotals = useCallback(
+    (t: Totals) => {
+      setTotals((o) => (o && o.total === t.total && o.unfiltered === t.unfiltered ? o : t));
+      if (speak.current) {
+        speak.current = false;
+        announce(describe(t));
+      }
+    },
+    [describe],
+  );
+
+  const onApplied = (e: FilterError | null, text: string) => {
+    if (e) announce(`Filter error at character ${fmt(e.pos + 1)}: ${e.message}`);
+    // The same filter again: no new rows come, so read out what is on screen now.
+    else if (text.trim() === f.active && totals) announce(describe(totals));
+    else speak.current = true;
+  };
+
+  const clear = () => void f.apply("").then((e) => onApplied(e, ""));
+
+  // "/" jumps to the filter, as the kbd hint in the field says.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || document.querySelector(".scrim")) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
+      e.preventDefault();
+      input.current?.focus();
+      input.current?.select();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
+  const count = totals == null ? undefined : f.active ? `${fmt(totals.total)} of ${fmt(totals.unfiltered)}` : fmt(totals.total);
   return (
-    <Screen title={d.title} count={total == null ? undefined : fmt(total)} table={{ label: `${d.title} table`, ref: setScroller }}>
+    <Screen
+      title={d.title}
+      count={count}
+      tools={<FilterBar ref={input} label={d.title.toLowerCase()} placeholder={d.placeholder} chips={view === "live"} f={f} errorId={errorId} onApplied={onApplied} />}
+      table={{ label: `${d.title} table`, ref: setScroller }}
+    >
+      {f.error && <FilterErrorNote id={errorId} text={f.text} error={f.error} />}
       <ResultsTable
         view={view}
         cols={d.cols as Col<{ id: number }>[]}
+        filter={f.active}
         scroller={scroller}
-        onTotal={setTotal}
+        onTotals={onTotals}
+        onClearFilter={clear}
         empty={{
           ...d.empty,
           action: (

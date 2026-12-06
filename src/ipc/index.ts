@@ -160,12 +160,17 @@ import type { ResultsQuery } from "./bindings/ResultsQuery";
 import type { ResultsPage } from "./bindings/ResultsPage";
 import type { ResultCounts } from "./bindings/ResultCounts";
 export type { ResultsQuery, ResultsPage, ResultCounts };
-export type { View } from "./bindings/View";
+import type { View } from "./bindings/View";
+export type { View };
 export type { Sort } from "./bindings/Sort";
 export type { SortCol } from "./bindings/SortCol";
 export type { Rows } from "./bindings/Rows";
 export type { SubRow } from "./bindings/SubRow";
 export type { ResolvedRow } from "./bindings/ResolvedRow";
 export type { LiveRow } from "./bindings/LiveRow";
+import type { FilterError } from "./bindings/FilterError";
+export type { FilterError };
 export const resultsQuery = (query: ResultsQuery) => call<ResultsPage>("results_query", { query });
+/** RES-04: null when the filter is valid for the view, else where it goes wrong. */
+export const filterParse = (view: View, query: string) => call<FilterError | null>("filter_parse", { view, query });
 export const resultsCounts = () => call<ResultCounts>("results_counts");

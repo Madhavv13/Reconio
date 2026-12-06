@@ -6,4 +6,8 @@ export type ResultsQuery = { view: View,
 /**
  * None: the view's natural order (host, or URL for Live hosts).
  */
-sort: Sort | null, offset: number, limit: number, };
+sort: Sort | null, 
+/**
+ * A filter in the §13 language; empty for none.
+ */
+filter: string, offset: number, limit: number, };

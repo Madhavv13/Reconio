@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { AlertCircle, ArrowDown, ArrowUp, RefreshCw, type LucideIcon } from "lucide-react";
+import { AlertCircle, ArrowDown, ArrowUp, RefreshCw, SearchX, type LucideIcon } from "lucide-react";
 import { asAppError, resultsQuery, type Sort, type SortCol, type View } from "../../ipc";
 import { announce } from "../../ui/a11y";
 
@@ -28,63 +28,89 @@ export type Col<R> = {
 
 type Empty = { icon: LucideIcon; title: string; text: string; action?: ReactNode };
 
+export type Totals = { total: number; unfiltered: number };
+
 type Props<R> = {
   view: View;
   cols: Col<R>[];
+  /** A valid filter in the §13 language (RES-04); empty for none. */
+  filter: string;
   /** The Screen's scroll area: the table virtualizes against it. */
   scroller: HTMLDivElement | null;
-  /** Called with the view's row count whenever a page arrives. */
-  onTotal: (n: number | null) => void;
+  /** Called with the view's totals each time a page arrives. */
+  onTotals: (t: Totals) => void;
+  /** Shown in the no-match state when a filter leaves no rows. */
+  onClearFilter: () => void;
   empty: Empty;
 };
 
 // A results view (RES-01, RES-02, RES-03): rows come from Rust a page at a time, only the rows on
 // screen are in the DOM, and sorting runs in SQL. aria-rowcount and aria-rowindex give screen
 // readers each row's place in the whole view, not just in the rows that are rendered.
-export function ResultsTable<R extends { id: number }>({ view, cols, scroller, onTotal, empty }: Props<R>) {
+export function ResultsTable<R extends { id: number }>({ view, cols, filter, scroller, onTotals, onClearFilter, empty }: Props<R>) {
   const [sort, setSort] = useState<Sort | null>(null);
   const [total, setTotal] = useState<number | null>(null);
+  const [unfiltered, setUnfiltered] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [, setTick] = useState(0);
   const pages = useRef(new Map<number, R[]>());
   const loading = useRef(new Set<number>());
-  // Bumped on every sort change: an answer for an older order is dropped.
+  // Bumped on every sort or filter change: an answer for an older order or filter is dropped.
   const gen = useRef(0);
+  // After a sort or filter change the old rows stay on screen until the new first page
+  // arrives, so typing a filter doesn't flash the table empty.
+  const [stale, setStale] = useState(false);
+  const staleRef = useRef(false);
+  const totalsCb = useRef(onTotals);
+  totalsCb.current = onTotals;
   const body = useRef<HTMLTableSectionElement>(null);
   const [margin, setMargin] = useState(0);
   const scrollerRef = useRef(scroller);
   scrollerRef.current = scroller;
 
-  const ensure = useCallback(
-    (page: number) => {
-      if (pages.current.has(page) || loading.current.has(page)) return;
+  const load = useCallback(
+    (page: number, fresh = false) => {
+      if (!fresh && (staleRef.current || pages.current.has(page))) return;
+      if (loading.current.has(page)) return;
       loading.current.add(page);
       const g = gen.current;
-      resultsQuery({ view, sort, offset: page * PAGE, limit: PAGE })
+      resultsQuery({ view, sort, filter, offset: page * PAGE, limit: PAGE })
         .then((p) => {
           if (g !== gen.current) return;
+          if (staleRef.current) {
+            pages.current.clear();
+            staleRef.current = false;
+            setStale(false);
+          }
           pages.current.set(page, p.rows.rows as unknown as R[]);
           setTotal(p.total);
+          setUnfiltered(p.unfiltered);
           setError(null);
           setTick((t) => t + 1);
+          totalsCb.current({ total: p.total, unfiltered: p.unfiltered });
         })
-        .catch((e) => g === gen.current && setError(asAppError(e).message))
+        .catch((e) => {
+          if (g !== gen.current) return;
+          setError(asAppError(e).message);
+          staleRef.current = false;
+          setStale(false);
+        })
         .finally(() => g === gen.current && loading.current.delete(page));
     },
-    [view, sort],
+    [view, sort, filter],
   );
 
-  // A new order starts again from the top.
+  // A new order or filter starts again from the top.
   useEffect(() => {
     gen.current += 1;
-    pages.current.clear();
     loading.current.clear();
-    setTotal(null);
+    if (pages.current.size) {
+      staleRef.current = true;
+      setStale(true);
+    }
     scrollerRef.current?.scrollTo({ top: 0 });
-    ensure(0);
-  }, [ensure]);
-
-  useEffect(() => onTotal(total), [total, onTotal]);
+    load(0, true);
+  }, [load]);
 
   // Where the rows start inside the scroll area: under the top space and the header row.
   useLayoutEffect(() => {
@@ -112,8 +138,8 @@ export function ResultsTable<R extends { id: number }>({ view, cols, scroller, o
 
   useEffect(() => {
     if (!total) return;
-    for (let p = Math.floor(first / PAGE); p <= Math.floor(last / PAGE); p++) ensure(p);
-  }, [first, last, total, ensure]);
+    for (let p = Math.floor(first / PAGE); p <= Math.floor(last / PAGE); p++) load(p);
+  }, [first, last, total, load]);
 
   const rowAt = (i: number): R | undefined => pages.current.get(Math.floor(i / PAGE))?.[i % PAGE];
 
@@ -159,7 +185,7 @@ export function ResultsTable<R extends { id: number }>({ view, cols, scroller, o
             <AlertCircle {...ic} />
             <div className="state-title">Results could not be loaded</div>
             <div className="state-text">{error}</div>
-            <button type="button" className="btn" onClick={() => { setError(null); gen.current += 1; pages.current.clear(); loading.current.clear(); ensure(0); }}>
+            <button type="button" className="btn" onClick={() => { setError(null); gen.current += 1; pages.current.clear(); loading.current.clear(); load(0, true); }}>
               <RefreshCw {...ic} />Retry
             </button>
           </div>
@@ -172,6 +198,22 @@ export function ResultsTable<R extends { id: number }>({ view, cols, scroller, o
         {cols.map((c, j) => <td key={c.id}><div className="skeleton" style={{ height: 10, width: `${30 + ((i * 13 + j * 29) % 60)}%` }} /></td>)}
       </tr>
     ));
+  } else if (total === 0 && filter && unfiltered) {
+    // RES-04: the filter leaves no rows, but the view has some.
+    rows = (
+      <tr className="inline-state">
+        <td colSpan={span}>
+          <div className="state" style={{ padding: "var(--space-8) var(--space-6)" }}>
+            <SearchX {...ic} />
+            <div className="state-title">No rows match this filter</div>
+            <div className="state-text">None of the {unfiltered.toLocaleString("en-US")} rows in this view match. Change the filter or clear it.</div>
+            <div style={{ paddingTop: "var(--space-2)" }}>
+              <button type="button" className="btn" onClick={onClearFilter}>Clear filter</button>
+            </div>
+          </div>
+        </td>
+      </tr>
+    );
   } else if (total === 0) {
     rows = (
       <tr className="inline-state">
@@ -215,7 +257,7 @@ export function ResultsTable<R extends { id: number }>({ view, cols, scroller, o
           <div className="callout callout-err" role="alert"><span>{error}</span></div>
         </div>
       )}
-      <table className="dt" aria-rowcount={total != null && total > 0 ? total + 1 : undefined}>
+      <table className="dt" aria-rowcount={total != null && total > 0 ? total + 1 : undefined} aria-busy={stale || undefined}>
         {head}
         <tbody ref={body}>{rows}</tbody>
       </table>

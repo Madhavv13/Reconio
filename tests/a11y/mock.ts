@@ -7,7 +7,7 @@
 // ?run=done      (default) the last run completed; ?run=none no runs yet; ?run=running run 4 is going
 // ?run=interrupted|paused|queued  run 4 in that state
 import { emit } from "@tauri-apps/api/event";
-import type { LiveRow, ResolvedRow, ResultsQuery, SortCol, SubRow } from "../../src/ipc";
+import type { FilterError, LiveRow, ResolvedRow, ResultsQuery, SortCol, SubRow, View } from "../../src/ipc";
 import type { ActiveEngagement, ChunkRow, ThirdPartyView, TpHost, TpPolicy, Decision, DropRow, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
 import type { Hint } from "../../src/ipc/bindings/Hint";
 import type { Kind } from "../../src/ipc/bindings/Kind";
@@ -341,9 +341,67 @@ function sortKey(col: SortCol, r: any): string | number | null {
   }
 }
 
+// A small stand-in for the Rust filter (src-tauri/src/results/filter.rs): enough of §13 to drive
+// the filter bar. The Rust tests cover the language itself.
+const FIELDS: Record<string, View[]> = {
+  host: ["subdomains", "resolved", "live"], new: ["subdomains", "resolved", "live"],
+  status: ["live"], title: ["live"], tech: ["live"], server: ["live"], port: ["live"], scheme: ["live"], cdn: ["live"], error: ["live"],
+  ip: ["resolved", "live"], cname: ["resolved"], source: ["subdomains"], wildcard: ["subdomains"], thirdparty: ["subdomains", "resolved"],
+};
+type Term = { neg: boolean; field: string | null; vals: string[] };
+function mockFilter(view: View, q: string): Term[] | FilterError {
+  const terms: Term[] = [];
+  const re = /(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(q))) {
+    let tok = m[1];
+    const pos = m.index;
+    const neg = tok[0] === "-" || tok[0] === "!";
+    if (neg) tok = tok.slice(1);
+    const f = /^([a-z]+):(.*)$/i.exec(tok);
+    if (!f) { terms.push({ neg, field: null, vals: [tok.replace(/"/g, "").toLowerCase()] }); continue; }
+    const field = f[1].toLowerCase();
+    const at = pos + (neg ? 1 : 0);
+    if (!FIELDS[field]) return { pos: at, len: field.length + 1, message: `There is no field called "${field}".` };
+    if (!FIELDS[field].includes(view)) return { pos: at, len: field.length + 1, message: `"${field}" works in another view.` };
+    if (!f[2]) return { pos: at, len: field.length + 1, message: `Expected a value after "${field}:".` };
+    const vals = f[2].replace(/"/g, "").toLowerCase().split(",");
+    if (field === "status" && vals.some((v) => !/^([1-5]xx|[1-5]\d\d|err)$/.test(v))) {
+      return { pos: at + field.length + 1, len: f[2].length, message: `"${f[2]}" isn't a valid status value. Use a status code like 200, a class like 2xx, a range like 400-499, or err for no response.` };
+    }
+    terms.push({ neg, field, vals });
+  }
+  return terms;
+}
+function keeps(r: any, t: Term): boolean {
+  const has = (s: string | null | undefined, v: string) => !!s && s.toLowerCase().includes(v);
+  const any = t.vals.some((v) => {
+    switch (t.field) {
+      case null: return has(r.host, v) || has(r.title, v);
+      case "host": return v.includes("*") ? new RegExp(`^${v.replace(/\./g, "\\.").replace(/\*/g, ".*")}$`).test(r.host) : r.host === v;
+      case "status": return v === "err" ? r.status == null : v.endsWith("xx") ? r.status != null && Math.floor(r.status / 100) === Number(v[0]) : r.status === Number(v);
+      case "title": return has(r.title, v);
+      case "server": return has(r.server, v);
+      case "tech": return r.tech.some((x: string) => has(x, v));
+      case "source": return r.sources.includes(v);
+      case "cname": return r.cname.some((x: string) => has(x, v));
+      case "ip": return (r.ip ? [r.ip] : [...(r.a ?? []), ...(r.aaaa ?? [])]).some((x: string) => x.startsWith(v.split("/")[0].replace(/\.0$/, "")));
+      case "wildcard": return String(!!r.wildcard) === v;
+      case "thirdparty": return v === "true" ? !!r.third_party : v === "false" ? !r.third_party : has(r.third_party, v);
+      case "cdn": return v === "true" ? !!r.cdn : v === "false" ? !r.cdn : has(r.cdn, v);
+      case "new": return v === "false";
+      default: return true;
+    }
+  });
+  return t.neg ? !any : any;
+}
+
 function resultsPage(q: ResultsQuery) {
   const has = st.active === "e-acme" && runParam !== "none";
-  const all: any[] = !has ? [] : q.view === "subdomains" ? RES.subs : q.view === "resolved" ? RES.resolved : RES.live;
+  const everything: any[] = !has ? [] : q.view === "subdomains" ? RES.subs : q.view === "resolved" ? RES.resolved : RES.live;
+  const terms = mockFilter(q.view, q.filter ?? "");
+  if (!Array.isArray(terms)) fail(`The filter has an error: ${terms.message}`);
+  const all = everything.filter((r) => terms.every((t) => keeps(r, t)));
   const tie = (r: any) => (q.view === "live" ? r.url : r.host);
   const rows = [...all].sort((x, y) => {
     if (q.sort) {
@@ -353,7 +411,7 @@ function resultsPage(q: ResultsQuery) {
     }
     return (tie(x) < tie(y) ? -1 : 1) * (q.sort?.desc ? -1 : 1);
   });
-  return { total: rows.length, rows: { view: q.view, rows: rows.slice(q.offset, q.offset + Math.max(1, Math.min(q.limit, 1000))) } };
+  return { total: rows.length, unfiltered: everything.length, rows: { view: q.view, rows: rows.slice(q.offset, q.offset + Math.max(1, Math.min(q.limit, 1000))) } };
 }
 
 function fail(message: string): never {
@@ -461,6 +519,10 @@ export function handler(cmd: string, a: any = {}): unknown {
       return probe;
     }
     case "results_query": return resultsPage(a.query);
+    case "filter_parse": {
+      const t = mockFilter(a.view, a.query);
+      return Array.isArray(t) ? null : t;
+    }
     case "results_counts": {
       const has = st.active === "e-acme" && runParam !== "none";
       return has

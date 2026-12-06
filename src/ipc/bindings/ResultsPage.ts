@@ -3,6 +3,10 @@ import type { Rows } from "./Rows";
 
 export type ResultsPage = { 
 /**
- * Rows in the whole view, not just this page.
+ * Rows the filter keeps in the whole view, not just this page.
  */
-total: number, rows: Rows, };
+total: number, 
+/**
+ * Rows in the view without the filter, for "312 of 4,180".
+ */
+unfiltered: number, rows: Rows, };

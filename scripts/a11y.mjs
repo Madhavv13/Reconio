@@ -300,6 +300,68 @@ const scenarios = [
     },
   },
   {
+    name: "results-filter",
+    state: "seeded",
+    async run(page, vp) {
+      const where = `${vp.label} results-filter`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Live hosts/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      const count = page.locator("header.bar .count");
+      const q = page.getByRole("searchbox", { name: "Filter query" }).or(page.getByRole("textbox", { name: "Filter query" }));
+      // "/" jumps to the filter from anywhere that isn't a text field.
+      await page.locator("h1").focus();
+      await page.keyboard.press("/");
+      await expect(where, activeIs(page, () => document.activeElement?.getAttribute("aria-label") === "Filter query"), '"/" did not focus the filter');
+      await page.keyboard.type("status:2xx tech:nginx");
+      await count.getByText(/ of /).waitFor();
+      await scan(page, vp, "live-filtered");
+
+      // RES-04: an error shows where and what, and the last valid rows stay.
+      const before = await count.textContent();
+      await q.fill("status:2xx tech:nginx status:abc");
+      await page.keyboard.press("Enter");
+      await page.locator(".filter-error").getByText(/Character 30/).waitFor();
+      await expect(where, q.getAttribute("aria-invalid").then((v) => v === "true"), "the filter field is not marked invalid");
+      await expect(where, count.textContent().then((t) => t === before), "the previous result did not stay on screen");
+      await expect(where, page.locator('tr[aria-rowindex="2"] td.host').isVisible(), "rows disappeared on a filter error");
+      await scan(page, vp, "live-filter-error");
+
+      // Escape clears the filter; the chips edit the status term by keyboard.
+      await page.keyboard.press("Escape");
+      await page.locator(".filter-error").waitFor({ state: "detached" });
+      await count.getByText(/ of /).waitFor({ state: "detached" });
+      const chip = page.getByRole("group", { name: "Status class" }).getByRole("button", { name: "4xx" });
+      await chip.focus();
+      await page.keyboard.press("Space");
+      await expect(where, chip.getAttribute("aria-pressed").then((v) => v === "true"), "the 4xx chip is not pressed");
+      await expect(where, q.inputValue().then((v) => v === "status:4xx"), "the chip did not write status:4xx");
+      await count.getByText(/ of /).waitFor();
+      await page.keyboard.press("Enter");
+      await count.getByText(/ of /).waitFor({ state: "detached" });
+
+      // A filter that keeps nothing says so and offers to clear it.
+      await q.fill("zzzz-nothing-matches");
+      await page.getByText("No rows match this filter").waitFor();
+      await scan(page, vp, "live-filter-none");
+      await page.getByRole("button", { name: "Clear filter" }).click();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      await expect(where, q.inputValue().then((v) => v === ""), "Clear filter left text in the field");
+
+      // Each view keeps its own filter for the session.
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Subdomains/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Subdomains" }).waitFor();
+      await q.fill("source:github");
+      await count.getByText(/ of /).waitFor();
+      await scan(page, vp, "subdomains-filtered");
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Resolved/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Resolved" }).waitFor();
+      await expect(where, q.inputValue().then((v) => v === ""), "Resolved took the Subdomains filter");
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Subdomains/ }).click();
+      await count.getByText(/ of /).waitFor();
+    },
+  },
+  {
     name: "results-empty",
     state: "seeded",
     query: "&run=none",

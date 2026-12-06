@@ -4,8 +4,12 @@
 //! Sort columns are an enum, and each (view, column) pair maps to a fixed SQL expression, so
 //! nothing the user sends is ever placed in SQL. Empty values always sort last, and every order
 //! ends with a unique key, so paging through a sorted view never skips or repeats a row.
+//! Filters (PRD §13) compile to a SQL condition with bound parameters in `filter`.
+
+pub mod filter;
 
 use crate::error::{AppError, AppResult, ErrorCode};
+use rusqlite::types::Value;
 use rusqlite::{params_from_iter, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -56,6 +60,9 @@ pub struct ResultsQuery {
     pub view: View,
     /// None: the view's natural order (host, or URL for Live hosts).
     pub sort: Option<Sort>,
+    /// A filter in the §13 language; empty for none.
+    #[serde(default)]
+    pub filter: String,
     pub offset: u32,
     pub limit: u32,
 }
@@ -133,8 +140,10 @@ pub enum Rows {
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export)]
 pub struct ResultsPage {
-    /// Rows in the whole view, not just this page.
+    /// Rows the filter keeps in the whole view, not just this page.
     pub total: u32,
+    /// Rows in the view without the filter, for "312 of 4,180".
+    pub unfiltered: u32,
     pub rows: Rows,
 }
 
@@ -152,9 +161,10 @@ pub struct ResultCounts {
 /// The most rows one page may hold.
 pub const MAX_PAGE: u32 = 1000;
 
-const SUB_FROM: &str = "FROM subdomain s";
+// Each view's rows. A filter adds `AND (...)` after the WHERE.
+const SUB_FROM: &str = "FROM subdomain s WHERE 1";
 const RES_FROM: &str = "FROM subdomain s WHERE s.resolved = 1 AND s.wildcard = 0";
-const LIVE_FROM: &str = "FROM http_service h JOIN subdomain s ON s.id = h.subdomain_id";
+const LIVE_FROM: &str = "FROM http_service h JOIN subdomain s ON s.id = h.subdomain_id WHERE 1";
 
 /// The SQL expression a column sorts by in a view, or None if the view has no such column.
 fn sort_expr(view: View, col: SortCol) -> Option<&'static str> {
@@ -196,22 +206,41 @@ fn json_list(s: Option<String>) -> Vec<String> {
     s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-fn count(c: &Connection, from: &str) -> AppResult<u32> {
-    let n: i64 = c.query_row(&format!("SELECT COUNT(*) {from}"), [], |r| r.get(0))?;
+fn count(c: &Connection, from: &str, params: &[Value]) -> AppResult<u32> {
+    let n: i64 = c.query_row(&format!("SELECT COUNT(*) {from}"), params_from_iter(params.iter()), |r| r.get(0))?;
     Ok(n.max(0) as u32)
 }
 
-/// One page of a view, with the view's total (RES-01, RES-03).
+/// The filter's parameters, then LIMIT and OFFSET.
+fn page_params(filter: &[Value], limit: u32, offset: u32) -> Vec<Value> {
+    let mut p = filter.to_vec();
+    p.push(Value::Integer(limit.into()));
+    p.push(Value::Integer(offset.into()));
+    p
+}
+
+/// One page of a view, with the view's totals (RES-01, RES-03, RES-04).
 pub fn query(c: &Connection, q: &ResultsQuery) -> AppResult<ResultsPage> {
     let limit = q.limit.clamp(1, MAX_PAGE);
     let order = order_by(q.view, q.sort)?;
-    let rows = match q.view {
-        View::Subdomains => Rows::Subdomains(subdomains(c, &order, limit, q.offset)?),
-        View::Resolved => Rows::Resolved(resolved(c, &order, limit, q.offset)?),
-        View::Live => Rows::Live(live(c, &order, limit, q.offset)?),
+    let f = filter::compile(q.view, &q.filter)
+        .map_err(|e| AppError::new(ErrorCode::Invalid, format!("The filter has an error: {}", e.message)))?;
+    let base = from_of(q.view);
+    let from = if f.is_empty() {
+        base.to_string()
+    } else {
+        filter::register(c)?;
+        format!("{base} AND {}", f.sql)
     };
-    let total = count(c, from_of(q.view))?;
-    Ok(ResultsPage { total, rows })
+    let p = page_params(&f.params, limit, q.offset);
+    let rows = match q.view {
+        View::Subdomains => Rows::Subdomains(subdomains(c, &from, &order, &p)?),
+        View::Resolved => Rows::Resolved(resolved(c, &from, &order, &p)?),
+        View::Live => Rows::Live(live(c, &from, &order, &p)?),
+    };
+    let total = count(c, &from, &f.params)?;
+    let unfiltered = if f.is_empty() { total } else { count(c, base, &[])? };
+    Ok(ResultsPage { total, unfiltered, rows })
 }
 
 fn from_of(view: View) -> &'static str {
@@ -222,13 +251,13 @@ fn from_of(view: View) -> &'static str {
     }
 }
 
-fn subdomains(c: &Connection, order: &str, limit: u32, offset: u32) -> AppResult<Vec<SubRow>> {
+fn subdomains(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<SubRow>> {
     let mut st = c.prepare(&format!(
         "SELECT s.id, s.host, s.sources, s.resolved, s.wildcard, s.scope_state = 'pending', s.third_party,
                 s.first_seen_at, s.last_seen_at
-         {SUB_FROM} {order} LIMIT ?1 OFFSET ?2"
+         {from} {order} LIMIT ? OFFSET ?"
     ))?;
-    let rows = st.query_map([limit, offset], |r| {
+    let rows = st.query_map(params_from_iter(p.iter()), |r| {
         Ok(SubRow {
             id: r.get(0)?,
             host: r.get(1)?,
@@ -244,12 +273,12 @@ fn subdomains(c: &Connection, order: &str, limit: u32, offset: u32) -> AppResult
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn resolved(c: &Connection, order: &str, limit: u32, offset: u32) -> AppResult<Vec<ResolvedRow>> {
+fn resolved(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<ResolvedRow>> {
     let mut st = c.prepare(&format!(
-        "SELECT s.id, s.host, s.third_party, s.first_seen_at {RES_FROM} {order} LIMIT ?1 OFFSET ?2"
+        "SELECT s.id, s.host, s.third_party, s.first_seen_at {from} {order} LIMIT ? OFFSET ?"
     ))?;
     let mut rows: Vec<ResolvedRow> = st
-        .query_map([limit, offset], |r| {
+        .query_map(params_from_iter(p.iter()), |r| {
             Ok(ResolvedRow {
                 id: r.get(0)?,
                 host: r.get(1)?,
@@ -289,13 +318,13 @@ fn resolved(c: &Connection, order: &str, limit: u32, offset: u32) -> AppResult<V
     Ok(rows)
 }
 
-fn live(c: &Connection, order: &str, limit: u32, offset: u32) -> AppResult<Vec<LiveRow>> {
+fn live(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<LiveRow>> {
     let mut st = c.prepare(&format!(
         "SELECT h.id, s.id, s.host, h.url, h.status_code, h.title, h.tech, h.web_server, h.ip,
                 h.content_length, h.response_ms, h.error, h.cdn, h.location
-         {LIVE_FROM} {order} LIMIT ?1 OFFSET ?2"
+         {from} {order} LIMIT ? OFFSET ?"
     ))?;
-    let rows = st.query_map([limit, offset], |r| {
+    let rows = st.query_map(params_from_iter(p.iter()), |r| {
         Ok(LiveRow {
             id: r.get(0)?,
             subdomain_id: r.get(1)?,
@@ -320,10 +349,10 @@ fn live(c: &Connection, order: &str, limit: u32, offset: u32) -> AppResult<Vec<L
 /// Row counts for the sidebar.
 pub fn counts(c: &Connection) -> AppResult<ResultCounts> {
     Ok(ResultCounts {
-        subdomains: count(c, SUB_FROM)?,
-        resolved: count(c, RES_FROM)?,
-        wildcard: count(c, "FROM subdomain s WHERE s.resolved = 1 AND s.wildcard = 1")?,
-        live: count(c, LIVE_FROM)?,
+        subdomains: count(c, SUB_FROM, &[])?,
+        resolved: count(c, RES_FROM, &[])?,
+        wildcard: count(c, "FROM subdomain s WHERE s.resolved = 1 AND s.wildcard = 1", &[])?,
+        live: count(c, LIVE_FROM, &[])?,
     })
 }
 
@@ -370,7 +399,7 @@ mod tests {
     }
 
     fn q(view: View, sort: Option<(SortCol, bool)>, offset: u32, limit: u32) -> ResultsQuery {
-        ResultsQuery { view, sort: sort.map(|(col, desc)| Sort { col, desc }), offset, limit }
+        ResultsQuery { view, sort: sort.map(|(col, desc)| Sort { col, desc }), filter: String::new(), offset, limit }
     }
 
     fn sub_hosts(p: &ResultsPage) -> Vec<String> {
@@ -478,5 +507,197 @@ mod tests {
         assert_eq!(p.total, 4);
         let p = query(&db.conn, &q(View::Subdomains, None, 0, 0)).unwrap();
         assert_eq!(sub_hosts(&p).len(), 1, "a limit of 0 still returns one row");
+    }
+
+    // ---------- filters (RES-04, PRD §13) ----------
+
+    fn qf(view: View, filter: &str) -> ResultsQuery {
+        ResultsQuery { view, sort: None, filter: filter.into(), offset: 0, limit: 100 }
+    }
+
+    /// The seed, plus tech, CDN and a third-party host to filter on.
+    fn seed_more(db: &RunDb) {
+        seed(db);
+        let c = &db.conn;
+        c.execute_batch(
+            r#"UPDATE http_service SET tech = '["Nginx","React"]', cdn = 'cloudflare' WHERE url = 'https://a.acme.example';
+               UPDATE http_service SET tech = '["Apache"]', title = 'Default Page' WHERE url = 'https://b.acme.example';
+               UPDATE http_service SET scheme = 'http', port = 8080 WHERE url = 'http://b.acme.example:8080';
+               UPDATE subdomain SET third_party = 'Shopify', probe_decision = 'held' WHERE host = 'b.acme.example';"#,
+        )
+        .unwrap();
+    }
+
+    fn live_urls(c: &Connection, f: &str) -> Vec<String> {
+        let p = query(c, &qf(View::Live, f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+        let Rows::Live(r) = p.rows else { unreachable!() };
+        assert_eq!(p.total as usize, r.len());
+        r.into_iter().map(|x| x.url).collect()
+    }
+
+    fn hosts(c: &Connection, view: View, f: &str) -> Vec<String> {
+        let p = query(c, &qf(view, f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+        match p.rows {
+            Rows::Subdomains(r) => r.into_iter().map(|x| x.host).collect(),
+            Rows::Resolved(r) => r.into_iter().map(|x| x.host).collect(),
+            Rows::Live(r) => r.into_iter().map(|x| x.host).collect(),
+        }
+    }
+
+    const A: &str = "https://a.acme.example";
+    const B: &str = "https://b.acme.example";
+    const B8080: &str = "http://b.acme.example:8080";
+
+    #[test]
+    fn live_filters() {
+        let (_d, db) = db();
+        seed_more(&db);
+        let c = &db.conn;
+        assert_eq!(live_urls(c, "status:200"), [A]);
+        assert_eq!(live_urls(c, "status:2xx,4xx"), [A, B]);
+        assert_eq!(live_urls(c, "status:400-499"), [B]);
+        assert_eq!(live_urls(c, "status:err"), [B8080]);
+        assert_eq!(live_urls(c, "-status:err"), [A, B]);
+        assert_eq!(live_urls(c, "tech:nginx"), [A], "case-insensitive, any technology");
+        assert_eq!(live_urls(c, "tech:react,apache"), [A, B]);
+        // A negated term keeps rows where the field is empty.
+        assert_eq!(live_urls(c, "-title:\"default page\""), [B8080, A]);
+        assert_eq!(live_urls(c, "server:NGINX port:8080 scheme:http"), [B8080]);
+        assert_eq!(live_urls(c, "cdn:true"), [A]);
+        assert_eq!(live_urls(c, "-cdn:true"), [B8080, B]);
+        assert_eq!(live_urls(c, "cdn:cloud"), [A]);
+        assert_eq!(live_urls(c, "error:timeout"), [B8080]);
+        assert_eq!(live_urls(c, "ip:203.0.113.0/24"), [B8080, A, B]);
+        assert_eq!(live_urls(c, "ip:203.0.113.6"), Vec::<String>::new());
+        // Free text: host or title.
+        assert_eq!(live_urls(c, "home"), [A]);
+        assert_eq!(live_urls(c, "b.acme"), [B8080, B]);
+        assert_eq!(live_urls(c, "host:a.acme.example"), [A]);
+        assert_eq!(live_urls(c, "host:*.acme.example -host:b.*"), [A]);
+    }
+
+    #[test]
+    fn subdomain_and_resolved_filters() {
+        let (_d, db) = db();
+        seed_more(&db);
+        let c = &db.conn;
+        assert_eq!(hosts(c, View::Subdomains, "source:github"), ["a.acme.example"]);
+        assert_eq!(hosts(c, View::Subdomains, "source:CRTSH -wildcard:true").len(), 3);
+        assert_eq!(hosts(c, View::Subdomains, "wildcard:true"), ["w.dev.acme.example"]);
+        assert_eq!(hosts(c, View::Subdomains, "host:*.dev.acme.example"), ["w.dev.acme.example"]);
+        assert_eq!(hosts(c, View::Subdomains, "thirdparty:held"), ["b.acme.example"]);
+        assert_eq!(hosts(c, View::Resolved, "thirdparty:shopify"), ["b.acme.example"]);
+        assert_eq!(hosts(c, View::Resolved, "thirdparty:false"), ["a.acme.example"]);
+        assert_eq!(hosts(c, View::Resolved, "cname:CDN"), ["b.acme.example"]);
+        assert_eq!(hosts(c, View::Resolved, "ip:2001:db8::/32"), ["b.acme.example"]);
+        assert_eq!(hosts(c, View::Resolved, "ip:203.0.113.5"), ["a.acme.example"]);
+        // Wildcard answers stay hidden from Resolved whatever the filter says.
+        assert_eq!(hosts(c, View::Resolved, "ip:198.51.100.0/24"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn new_means_first_seen_in_the_latest_completed_run() {
+        let (_d, db) = db();
+        let r1 = seed(&db);
+        let c = &db.conn;
+        // No completed run yet: nothing is new.
+        assert!(hosts(c, View::Subdomains, "new:true").is_empty());
+        db.set_run_state(r1, RunState::Completed, None).unwrap();
+        let r2 = db.create_run("{\"name\":\"default\"}", RunState::Running).unwrap();
+        RunDb::upsert_subdomain(c, r2, "n.acme.example", "acme.example", &[], false).unwrap();
+        // Run 2 is still running, so run 1's hosts are the new ones.
+        assert_eq!(hosts(c, View::Subdomains, "new:true").len(), 4);
+        db.set_run_state(r2, RunState::Completed, None).unwrap();
+        assert_eq!(hosts(c, View::Subdomains, "new:true"), ["n.acme.example"]);
+        assert_eq!(hosts(c, View::Subdomains, "new:false").len(), 4);
+        assert!(live_urls(c, "new:true").is_empty());
+    }
+
+    #[test]
+    fn a_filter_counts_both_totals() {
+        let (_d, db) = db();
+        seed(&db);
+        let p = query(&db.conn, &qf(View::Live, "status:200")).unwrap();
+        assert_eq!((p.total, p.unfiltered), (1, 3));
+        let p = query(&db.conn, &qf(View::Live, "")).unwrap();
+        assert_eq!((p.total, p.unfiltered), (3, 3));
+        // Paging and sorting still work under a filter.
+        let p = query(&db.conn, &ResultsQuery { view: View::Live, sort: Some(Sort { col: SortCol::Url, desc: true }), filter: "b.acme".into(), offset: 1, limit: 1 }).unwrap();
+        let Rows::Live(r) = p.rows else { unreachable!() };
+        assert_eq!((p.total, r[0].url.as_str()), (2, B8080));
+    }
+
+    #[test]
+    fn a_bad_filter_is_refused_and_input_stays_data() {
+        let (_d, db) = db();
+        seed(&db);
+        let e = query(&db.conn, &qf(View::Subdomains, "status:200")).unwrap_err();
+        assert!(matches!(e.code, ErrorCode::Invalid));
+        assert!(e.message.contains("works in Live hosts only"), "{}", e.message);
+        for f in [r#"title:"'; DROP TABLE subdomain; --""#, "' OR 1=1 --", "host:*' OR '1'='1", "tech:%", "a_b"] {
+            assert!(live_urls(&db.conn, f).is_empty(), "{f}");
+        }
+        assert_eq!(counts(&db.conn).unwrap().subdomains, 4, "the table is still there");
+    }
+
+    /// RES-03: a filter or sort over 50,000 rows answers in under 150 ms (release build).
+    /// Opt-in: `cargo test --release --lib filters_over_50k_rows -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn filters_over_50k_rows() {
+        let (_d, db) = db();
+        let run = db.create_run("{\"name\":\"default\"}", RunState::Completed).unwrap();
+        let tx = db.conn.unchecked_transaction().unwrap();
+        for i in 0..50_000 {
+            let host = format!("h{i}.acme.example");
+            tx.execute(
+                "INSERT INTO subdomain (host, root_domain, sources, resolved, first_seen_run, last_seen_run, first_seen_at, last_seen_at)
+                 VALUES (?1, 'acme.example', '[\"crtsh\"]', 1, ?2, ?2, ?3, ?3)",
+                rusqlite::params![host, run, i],
+            )
+            .unwrap();
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO dns_record (subdomain_id, type, value, last_seen_run) VALUES (?1, 'A', ?2, ?3)",
+                rusqlite::params![id, format!("203.0.{}.{}", (i / 250) % 250, i % 250 + 1), run],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO http_service (subdomain_id, url, scheme, port, status_code, title, web_server, tech, ip, first_seen_run, last_seen_run, last_seen_at)
+                 VALUES (?1, ?2, 'https', 443, ?3, ?4, 'nginx', '[\"Nginx\",\"React\"]', ?5, ?6, ?6, ?7)",
+                rusqlite::params![id, format!("https://{host}"), [200, 301, 403, 404, 500][i % 5], format!("Page {i}"), format!("203.0.{}.{}", (i / 250) % 250, i % 250 + 1), run, i],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let cases = [
+            (View::Live, "", None),
+            (View::Live, "", Some((SortCol::Title, false))),
+            (View::Live, "status:2xx,4xx", None),
+            (View::Live, "tech:react", None),
+            (View::Live, "-title:\"page 1\"", None),
+            (View::Live, "status:2xx,4xx tech:react -title:\"page 1\"", None),
+            (View::Live, "status:2xx,4xx tech:react -title:\"page 1\"", Some((SortCol::Title, false))),
+            (View::Live, "ip:203.0.0.0/16 page", None),
+            (View::Resolved, "ip:203.0.10.0/24", Some((SortCol::A, true))),
+            (View::Subdomains, "host:*.acme.example source:crtsh new:true", Some((SortCol::Host, true))),
+        ];
+        for (view, f, sort) in cases {
+            // The first page (what a filter or sort change asks for) and a page deep in the list.
+            for offset in [0, 20_000] {
+                let mut times = Vec::new();
+                for _ in 0..10 {
+                    let t = std::time::Instant::now();
+                    query(&db.conn, &ResultsQuery { view, sort: sort.map(|(col, desc)| Sort { col, desc }), filter: f.into(), offset, limit: 200 }).unwrap();
+                    times.push(t.elapsed());
+                }
+                times.sort();
+                let p95 = times[9];
+                println!("{view:?} {f:?} {sort:?} @{offset}: p95 {p95:?}");
+                if offset == 0 {
+                    assert!(p95.as_millis() < 150, "{f}: {p95:?}");
+                }
+            }
+        }
     }
 }

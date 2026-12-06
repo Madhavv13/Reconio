@@ -6,6 +6,8 @@ type Props = {
   count?: ReactNode;
   /** Text after the title in the floating bar. */
   meta?: ReactNode;
+  /** Controls right after the title, such as a results filter (live-hosts.html). */
+  tools?: ReactNode;
   /** Buttons at the right end of the floating bar. */
   actions?: ReactNode;
   /** A table view (results.html): the scroll area is the table's named, focusable region,
@@ -17,7 +19,7 @@ type Props = {
 // One screen inside the content panel: content scrolls under a floating glass bar (NAV-01).
 // The title is the screen's h1 (1.3.1, 2.4.6). When a screen opens and nothing has focus,
 // focus goes to the title so keyboard and screen-reader users start at the top (2.4.3).
-export function Screen({ title, count, meta, actions, table, children }: Props) {
+export function Screen({ title, count, meta, tools, actions, table, children }: Props) {
   const h1 = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     const a = document.activeElement;
@@ -44,6 +46,7 @@ export function Screen({ title, count, meta, actions, table, children }: Props) 
           {count != null && <span className="count">{count}</span>}
         </div>
         {meta && <span className="label muted">{meta}</span>}
+        {tools}
         <span className="spacer" />
         {actions}
       </header>
