@@ -174,3 +174,10 @@ export const resultsQuery = (query: ResultsQuery) => call<ResultsPage>("results_
 /** RES-04: null when the filter is valid for the view, else where it goes wrong. */
 export const filterParse = (view: View, query: string) => call<FilterError | null>("filter_parse", { view, query });
 export const resultsCounts = () => call<ResultCounts>("results_counts");
+import type { HostDetail } from "./bindings/HostDetail";
+export type { HostDetail };
+export type { ThirdPartyInfo } from "./bindings/ThirdPartyInfo";
+/** RES-06: everything known about one host, for the inspector. */
+export const resultsHost = (subdomainId: number) => call<HostDetail>("results_host", { subdomainId });
+/** Opens a probed URL in the system browser. Rust reads the URL by id and allows only http(s). */
+export const resultsOpenUrl = (httpId: number) => call<void>("results_open_url", { httpId });

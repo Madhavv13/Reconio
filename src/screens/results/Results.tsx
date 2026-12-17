@@ -6,30 +6,33 @@ import { useEngagement } from "../../state/engagement";
 import { announce } from "../../ui/a11y";
 import { fmt, fmtTime } from "../../ui/format";
 import { FilterBar, FilterErrorNote } from "./FilterBar";
+import { Inspector } from "./Inspector";
 import { ResultsTable, type Col, type Totals } from "./ResultsTable";
-import { useFilter } from "./useFilter";
+import { StatusChip } from "./StatusChip";
+import { presetFilter, useFilter } from "./useFilter";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
 const None = ({ text = "None" }: { text?: string }) => <span className="faint">{text}</span>;
 
-const shapeOf = (s: number | null) => (s == null ? "serr" : s < 300 ? "s2xx" : s < 400 ? "s3xx" : s < 500 ? "s4xx" : "s5xx");
-const ERROR_WORD: Record<string, string> = { timeout: "Timeout", reset: "Reset", tls: "TLS error", refused: "Refused", dns: "DNS error" };
-function statusWord(s: number | null, error: string | null): string {
-  if (s == null) return (error && ERROR_WORD[error]) ?? "No response";
-  return s < 200 ? "Info" : s < 300 ? "OK" : s < 400 ? "Redirect" : s < 500 ? "Client error" : "Server error";
-}
-
-/** RES-09: a status shows its shape, its code and its class in words, never colour alone. */
-export function StatusChip({ status, error }: { status: number | null; error: string | null }) {
-  return <span className={`status ${shapeOf(status)}`}>{status ?? "err"} {statusWord(status, error)}</span>;
+/** A list cut to its first values plus "+N more": the full list is in the inspector (RES-06). */
+function Summary({ items, empty = "None", tags = false, max = 2 }: { items: string[]; empty?: string; tags?: boolean; max?: number }) {
+  if (!items.length) return <None text={empty} />;
+  const shown = items.slice(0, max);
+  const more = items.length - shown.length;
+  return (
+    <span className="cell-sum">
+      {tags ? shown.map((x) => <span key={x} className="tag">{x}</span>) : <span className="cell-sum-text">{shown.join(", ")}</span>}
+      {more > 0 && <span className="tag">+{fmt(more)} more</span>}
+    </span>
+  );
 }
 
 const providerTag = (p: string | null) => (p ? <span className="tag">{p === "unknown" ? "Third party" : p}</span> : null);
 
 const SUB_COLS: Col<SubRow>[] = [
   { id: "host", header: "Host", sort: "host", data: true, cell: (r) => r.host, title: (r) => r.host },
-  { id: "sources", header: "Sources", sort: "sources", cell: (r) => (r.sources.length ? <span className="row" style={{ gap: 4 }}>{r.sources.map((s) => <span key={s} className="tag">{s}</span>)}</span> : <None />) },
+  { id: "sources", header: "Sources", sort: "sources", cell: (r) => <Summary items={r.sources} tags />, title: (r) => r.sources.join(", ") || undefined },
   { id: "resolved", header: "Resolved", sort: "resolved", cell: (r) => (r.resolved ? "Yes" : <None text="No" />) },
   { id: "first", header: "First seen", sort: "first_seen", data: true, cell: (r) => fmtTime(r.first_seen_at) },
   { id: "last", header: "Last seen", sort: "last_seen", data: true, cell: (r) => fmtTime(r.last_seen_at) },
@@ -45,13 +48,11 @@ const SUB_COLS: Col<SubRow>[] = [
   },
 ];
 
-const list = (v: string[]) => (v.length ? v.join(", ") : <None />);
-
 const RES_COLS: Col<ResolvedRow>[] = [
   { id: "host", header: "Host", sort: "host", data: true, cell: (r) => r.host, title: (r) => r.host },
-  { id: "a", header: "A", sort: "a", data: true, cell: (r) => list(r.a), title: (r) => r.a.join(", ") || undefined },
-  { id: "aaaa", header: "AAAA", sort: "aaaa", data: true, cell: (r) => list(r.aaaa), title: (r) => r.aaaa.join(", ") || undefined },
-  { id: "cname", header: "CNAME", sort: "cname", data: true, cell: (r) => list(r.cname), title: (r) => r.cname.join(" → ") || undefined },
+  { id: "a", header: "A", sort: "a", data: true, cell: (r) => <Summary items={r.a} />, title: (r) => r.a.join(", ") || undefined },
+  { id: "aaaa", header: "AAAA", sort: "aaaa", data: true, cell: (r) => <Summary items={r.aaaa} />, title: (r) => r.aaaa.join(", ") || undefined },
+  { id: "cname", header: "CNAME", sort: "cname", data: true, cell: (r) => <Summary items={r.cname} max={1} />, title: (r) => r.cname.join(" → ") || undefined },
   { id: "records", header: "Records", sort: "records", num: true, cell: (r) => fmt(r.a.length + r.aaaa.length + r.cname.length) },
   { id: "first", header: "First seen", sort: "first_seen", data: true, cell: (r) => fmtTime(r.first_seen_at) },
   { id: "notes", header: "", cell: (r) => providerTag(r.third_party) },
@@ -61,7 +62,7 @@ const LIVE_COLS: Col<LiveRow>[] = [
   { id: "host", header: "URL", sort: "url", data: true, cell: (r) => r.url, title: (r) => r.url },
   { id: "status", header: "Status", sort: "status", cell: (r) => <StatusChip status={r.status} error={r.error} /> },
   { id: "title", header: "Title", sort: "title", cell: (r) => r.title || <None text={r.status == null ? "No response" : "No title"} />, title: (r) => r.title ?? undefined },
-  { id: "tech", header: "Technologies", sort: "tech", cell: (r) => (r.tech.length ? r.tech.join(", ") : <None text="None found" />), title: (r) => r.tech.join(", ") || undefined },
+  { id: "tech", header: "Technologies", sort: "tech", cell: (r) => <Summary items={r.tech} empty="None found" />, title: (r) => r.tech.join(", ") || undefined },
   { id: "server", header: "Server", sort: "server", data: true, cell: (r) => r.server || <None /> },
   { id: "ip", header: "IP", sort: "ip", data: true, cell: (r) => r.ip || <None /> },
   { id: "length", header: "Length", sort: "length", num: true, cell: (r) => (r.length != null ? fmt(r.length) : "–") },
@@ -73,6 +74,8 @@ type Def = {
   title: string;
   view: View;
   cols: Col<never>[];
+  /** The subdomain a row belongs to: the inspector shows one host. */
+  key: (r: never) => number;
   /** Placeholders from the mockups (subdomains.html, resolved.html, live-hosts.html). */
   placeholder: string;
   empty: { icon: typeof Globe; title: string; text: string };
@@ -80,17 +83,17 @@ type Def = {
 
 const DEFS: Record<View, Def> = {
   subdomains: {
-    title: "Subdomains", view: "subdomains", cols: SUB_COLS as Col<never>[],
+    title: "Subdomains", view: "subdomains", cols: SUB_COLS as Col<never>[], key: (r: SubRow) => r.id,
     placeholder: "Filter, for example source:crtsh host:*.api.acme.example",
     empty: { icon: List, title: "No subdomains yet", text: "Run the pipeline to enumerate subdomains for the root domains in scope." },
   },
   resolved: {
-    title: "Resolved", view: "resolved", cols: RES_COLS as Col<never>[],
+    title: "Resolved", view: "resolved", cols: RES_COLS as Col<never>[], key: (r: ResolvedRow) => r.id,
     placeholder: "Filter, for example ip:203.0.113.0/24 cname:cloudfront",
     empty: { icon: Network, title: "No resolved hosts yet", text: "Subdomains with DNS records appear here once the resolve stage runs. Wildcard answers are hidden." },
   },
   live: {
-    title: "Live hosts", view: "live", cols: LIVE_COLS as Col<never>[],
+    title: "Live hosts", view: "live", cols: LIVE_COLS as Col<never>[], key: (r: LiveRow) => r.subdomain_id,
     placeholder: "Filter, for example status:2xx tech:nginx -title:\"default page\"",
     empty: { icon: Globe, title: "No live hosts yet", text: "Live hosts appear here as soon as the probe stage gets its first response. Run the pipeline to start." },
   },
@@ -99,15 +102,55 @@ const DEFS: Record<View, Def> = {
 const rowsWord = (n: number) => (n === 1 ? "row" : "rows");
 
 // RES-01: the three results views (subdomains.html, resolved.html, live-hosts.html).
-export function ResultsScreen({ view, onPipeline }: { view: View; onPipeline: () => void }) {
+export function ResultsScreen({ view, onPipeline, onView }: { view: View; onPipeline: () => void; onView: (v: View) => void }) {
   const { active } = useEngagement();
   const id = active?.engagement.id ?? "";
   // Another engagement starts with its own filters and rows.
-  return <ResultsView key={id} scope={id} view={view} onPipeline={onPipeline} />;
+  return <ResultsView key={id} scope={id} view={view} onPipeline={onPipeline} onView={onView} />;
 }
 
-function ResultsView({ view, scope, onPipeline }: { view: View; scope: string; onPipeline: () => void }) {
+type Row = { id: number; host: string };
+
+/** Where the inspector replaces the table (layout.css, max-width 760px). */
+const NARROW = "(max-width: 760px)";
+
+function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: string; onPipeline: () => void; onView: (v: View) => void }) {
   const d = DEFS[view];
+  // RES-06: the host open in the inspector, by subdomain id, so new rows never move it (RES-10).
+  const [sel, setSel] = useState<{ id: number; host: string } | null>(null);
+  const [focusSheet, setFocusSheet] = useState(0);
+  const rowKey = d.key as (r: Row) => number;
+
+  const select = (r: Row, how: "pointer" | "arrow" | "enter") => {
+    const id = rowKey(r);
+    if (sel?.id !== id) {
+      setSel({ id, host: r.host });
+      if (how !== "arrow") announce(`Inspector shows ${r.host}.`);
+    }
+    // In a narrow window the inspector replaces the table, so focus has to move into it.
+    if (how === "enter" || (how === "pointer" && window.matchMedia(NARROW).matches)) setFocusSheet((n) => n + 1);
+  };
+
+  const close = () => {
+    const id = sel?.id;
+    setSel(null);
+    // 2.4.3: back to the host's row (the one in the Tab order, when the host has several), or
+    // to the table if it has scrolled away. A table that was hidden needs a few frames to render.
+    let tries = 0;
+    const back = () => {
+      const tr = scroller?.querySelector<HTMLElement>(`tr[data-key="${id}"][tabindex="0"]`) ?? scroller?.querySelector<HTMLElement>(`tr[data-key="${id}"]`);
+      if (tr) tr.focus({ preventScroll: true });
+      else if (++tries < 10) requestAnimationFrame(back);
+      else scroller?.focus();
+    };
+    requestAnimationFrame(back);
+  };
+
+  const showIn = (v: View, host: string) => {
+    presetFilter(scope, v, `host:${host}`);
+    onView(v);
+  };
+
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const [totals, setTotals] = useState<Totals | null>(null);
   const f = useFilter(view, scope);
@@ -162,6 +205,7 @@ function ResultsView({ view, scope, onPipeline }: { view: View; scope: string; o
       count={count}
       tools={<FilterBar ref={input} label={d.title.toLowerCase()} placeholder={d.placeholder} chips={view === "live"} f={f} errorId={errorId} onApplied={onApplied} />}
       table={{ label: `${d.title} table`, ref: setScroller }}
+      sheet={sel && <Inspector id={sel.id} host={sel.host} view={view} focusToken={focusSheet} onClose={close} onShowIn={showIn} />}
     >
       {f.error && <FilterErrorNote id={errorId} text={f.text} error={f.error} />}
       <ResultsTable
@@ -171,6 +215,10 @@ function ResultsView({ view, scope, onPipeline }: { view: View; scope: string; o
         scroller={scroller}
         onTotals={onTotals}
         onClearFilter={clear}
+        rowKey={rowKey as (r: { id: number }) => number}
+        selected={sel?.id ?? null}
+        onSelect={(r, how) => select(r as Row, how)}
+        onClose={close}
         empty={{
           ...d.empty,
           action: (

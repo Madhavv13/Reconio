@@ -136,9 +136,9 @@ function Shell() {
         <RunDetailsScreen key={id} runId={id} onRun={setPickedRun} onBack={() => setScreen("pipeline")} />
       );
     },
-    subdomains: () => <ResultsScreen view="subdomains" onPipeline={() => setScreen("pipeline")} />,
-    resolved: () => <ResultsScreen view="resolved" onPipeline={() => setScreen("pipeline")} />,
-    live: () => <ResultsScreen view="live" onPipeline={() => setScreen("pipeline")} />,
+    subdomains: () => <ResultsScreen view="subdomains" onPipeline={() => setScreen("pipeline")} onView={setScreen} />,
+    resolved: () => <ResultsScreen view="resolved" onPipeline={() => setScreen("pipeline")} onView={setScreen} />,
+    live: () => <ResultsScreen view="live" onPipeline={() => setScreen("pipeline")} onView={setScreen} />,
     dropped: () => <DroppedScreen runId={pickedRun} onRun={setPickedRun} onEditScope={() => setScreen("scope")} />,
     scope: () => <ScopeScreen />,
     engagement: () => <EngagementSettings onManageThirdParty={() => openThirdParty(true)} />,

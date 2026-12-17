@@ -281,7 +281,8 @@ const ok = (tool: ToolStatus["tool"], v: string): ToolStatus => ({
 // About 1,300 seeded names for acme.example, deterministic, so sorting and paging can be checked.
 const LABELS = ["api", "admin", "app", "auth", "beta", "blog", "cdn", "ci", "dev", "docs", "git", "grafana", "help", "img", "jira", "kb", "login", "mail", "media", "portal", "shop", "sso", "stage", "static", "store", "vpn", "www", "careers", "promo", "files"];
 const SRC = ["crtsh", "github", "chaos", "virustotal", "securitytrails"];
-const TECH = [["Nginx"], ["Nginx", "React"], ["Cloudflare"], ["Apache", "PHP"], ["Envoy"], [], ["Next.js", "Vercel"], ["IIS", "ASP.NET"]];
+const TECH = [["Nginx"], ["Nginx", "React"], ["Cloudflare"], ["Apache", "PHP"], ["Envoy"], [], ["Next.js", "Vercel"], ["IIS", "ASP.NET"],
+  ["Nginx:1.18.0", "PHP:7.4.3", "WordPress:6.2", "jQuery:3.5.1", "HSTS", "Cloudflare", "Google Tag Manager", "Yoast SEO:21.1"]];
 // 13 entries, so a null status lands on rows the generator keeps (it skips every third name).
 const STATUS = [200, 200, 200, 200, 200, 301, 302, 401, 403, 404, 500, 503, null];
 const TP: Record<string, string> = { shop: "Shopify", help: "Zendesk", careers: "unknown" };
@@ -314,7 +315,16 @@ const RES: Res = (() => {
       tech: status == null ? [] : TECH[i % TECH.length], server: status == null ? null : i % 4 === 0 ? "cloudflare" : "nginx",
       ip, length: status == null ? null : 900 + ((i * 131) % 40000), time_ms: status == null ? null : 40 + ((i * 17) % 900),
       error: status == null ? "timeout" : null, cdn: i % 4 === 0 && status != null ? "cloudflare" : null, location: status === 301 || status === 302 ? `https://www.acme.example/${label}` : null,
+      content_type: status == null ? null : "text/html; charset=utf-8",
     });
+    // Some hosts answer on a second port too: the inspector lists every response.
+    if (i % 11 === 0 && status != null) {
+      out.live.push({
+        id: 100000 + i, subdomain_id: i + 1, host, url: `https://${host}:8443`, status: 401, title: "Admin console",
+        tech: ["Grafana:9.5.2", "Go"], server: null, ip, length: 1210, time_ms: 88, error: null, cdn: null, location: null,
+        content_type: "text/html",
+      });
+    }
   }
   return out;
 })();
@@ -412,6 +422,23 @@ function resultsPage(q: ResultsQuery) {
     return (tie(x) < tie(y) ? -1 : 1) * (q.sort?.desc ? -1 : 1);
   });
   return { total: rows.length, unfiltered: everything.length, rows: { view: q.view, rows: rows.slice(q.offset, q.offset + Math.max(1, Math.min(q.limit, 1000))) } };
+}
+
+/** RES-06: everything the mock knows about one host. */
+function hostDetail(id: number) {
+  const s = RES.subs.find((x) => x.id === id);
+  if (!s || st.active !== "e-acme") throw { code: "not_found", message: "This host is no longer in the engagement. It may have been removed by a scope change." };
+  const r = RES.resolved.find((x) => x.id === id);
+  const target = r?.cname[r.cname.length - 1] ?? null;
+  return {
+    id, host: s.host, sources: s.sources, resolved: s.resolved, wildcard: s.wildcard, pending: s.pending, new: id % 6 === 0,
+    a: r?.a ?? [], aaaa: r?.aaaa ?? [], cname: r?.cname ?? [],
+    http: RES.live.filter((x) => x.subdomain_id === id).sort((x, y) => (x.url < y.url ? -1 : 1)),
+    third_party: s.third_party
+      ? { provider: s.third_party, target, decision: s.third_party === "Shopify" ? "probe" : "held", how: s.third_party === "Shopify" ? "host" : null, decided_by: s.third_party === "Shopify" ? "pentester" : null, decided_at: s.third_party === "Shopify" ? now - 7200 : null }
+      : null,
+    first_seen_at: s.first_seen_at, last_seen_at: s.last_seen_at, first_seen_run: 3, last_seen_run: 4,
+  };
 }
 
 function fail(message: string): never {
@@ -519,6 +546,8 @@ export function handler(cmd: string, a: any = {}): unknown {
       return probe;
     }
     case "results_query": return resultsPage(a.query);
+    case "results_host": return hostDetail(a.subdomainId);
+    case "results_open_url": return null;
     case "filter_parse": {
       const t = mockFilter(a.view, a.query);
       return Array.isArray(t) ? null : t;

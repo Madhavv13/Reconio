@@ -68,6 +68,13 @@ async function scan(page, vp, name) {
 }
 
 const activeIs = (page, js) => page.evaluate(js);
+/** Waits up to 2 s for the focused element to match: focus that moves in the next frame. */
+const focusMoves = (page, js) => page.waitForFunction(js, null, { timeout: 2000 }).then(() => true, () => false);
+/** The host of a results row (Live hosts shows the URL, so its host is read from the URL). */
+const sheetHost = async (_page, row) => {
+  const t = ((await row.locator("td.host").textContent()) ?? "").trim();
+  return t.includes("://") ? new URL(t).hostname : t;
+};
 const focusLost = (page) => activeIs(page, () => !document.activeElement || document.activeElement === document.body);
 
 async function expect(where, cond, what) {
@@ -359,6 +366,76 @@ const scenarios = [
       await expect(where, q.inputValue().then((v) => v === ""), "Resolved took the Subdomains filter");
       await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Subdomains/ }).click();
       await count.getByText(/ of /).waitFor();
+    },
+  },
+  {
+    name: "results-inspector",
+    state: "seeded",
+    async run(page, vp) {
+      const where = `${vp.label} results-inspector`;
+      const nav = (name) => page.getByRole("navigation", { name: "Main" }).getByRole("button", { name });
+      const sheet = page.getByRole("complementary", { name: "Inspector" });
+      const q = page.getByRole("searchbox", { name: "Filter query" }).or(page.getByRole("textbox", { name: "Filter query" }));
+      await nav(/^Live hosts/).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      const row = (n) => page.locator(`tr[aria-rowindex="${n}"]`);
+      await row(2).locator("td.host").waitFor();
+
+      // RES-06: a click opens the host in the inspector and marks its row.
+      const wide = vp.width >= 1000;
+      const host2 = await sheetHost(page, row(2));
+      await row(2).click();
+      await sheet.getByRole("heading", { level: 2, name: host2 }).waitFor();
+      await sheet.getByRole("heading", { name: "DNS records" }).waitFor();
+      if (wide) await expect(where, row(2).getAttribute("aria-selected").then((v) => v === "true"), "the clicked row is not selected");
+      // Narrow: the inspector replaces the table, so focus moves into it.
+      else await expect(where, focusMoves(page, () => document.activeElement?.classList.contains("insp-title")), "focus did not move into the inspector");
+      await scan(page, vp, "live-inspector");
+
+      // The arrow keys move between rows (and the inspector follows while open); Enter moves
+      // into the sheet; Escape closes it and returns to the row.
+      if (wide) await row(2).focus();
+      else {
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+        await expect(where, focusMoves(page, () => document.activeElement?.getAttribute("aria-rowindex") === "2"), "Escape did not return focus to the row");
+      }
+      await page.keyboard.press("ArrowDown");
+      const host3 = await sheetHost(page, row(3));
+      if (wide) await sheet.getByRole("heading", { level: 2, name: host3 }).waitFor();
+      await expect(where, focusMoves(page, () => document.activeElement?.getAttribute("aria-rowindex") === "3"), "focus did not move to the next row");
+      await page.keyboard.press("Enter");
+      await sheet.getByRole("heading", { level: 2, name: host3 }).waitFor();
+      await expect(where, focusMoves(page, () => document.activeElement?.classList.contains("insp-title")), "Enter did not move focus into the inspector");
+      await page.keyboard.press("Escape");
+      await sheet.waitFor({ state: "detached" });
+      await expect(where, focusMoves(page, () => document.activeElement?.getAttribute("aria-rowindex") === "3"), "Escape did not return focus to the row");
+
+      // A host on two ports shows both responses, every technology and its own Open button.
+      await q.fill("host:auth-1.acme.example");
+      await page.locator("header.bar .count").getByText(/ of /).waitFor();
+      await row(2).click();
+      await sheet.getByRole("heading", { name: "HTTP responses (2)" }).waitFor();
+      await sheet.getByRole("button", { name: "Open in browser: https://auth-1.acme.example:8443" }).click();
+      await scan(page, vp, "live-inspector-ports");
+
+      // Show in Resolved opens that view filtered to the host.
+      await sheet.getByRole("button", { name: "Show in Resolved" }).click();
+      await page.getByRole("heading", { level: 1, name: "Resolved" }).waitFor();
+      await expect(where, q.inputValue().then((v) => v === "host:auth-1.acme.example"), "Show in Resolved did not filter to the host");
+      await row(2).locator("td.host").getByText("auth-1.acme.example").waitFor();
+
+      // A third-party host shows its CNAME chain and who decided.
+      await nav(/^Subdomains/).click();
+      await page.getByRole("heading", { level: 1, name: "Subdomains" }).waitFor();
+      await q.fill("host:shop.acme.example");
+      await page.locator("header.bar .count").getByText(/ of /).waitFor();
+      await row(2).click();
+      await sheet.getByRole("heading", { name: "Third party" }).waitFor();
+      await sheet.getByText("Decided by").waitFor();
+      await scan(page, vp, "subdomains-inspector-third-party");
+      await sheet.getByRole("button", { name: "Close inspector" }).click();
+      await sheet.waitFor({ state: "detached" });
     },
   },
   {

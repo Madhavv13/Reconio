@@ -56,6 +56,23 @@ a{color:inherit;text-decoration:none}
 .sheet-head .grow{display:grid;gap:6px}
 .sheet .tabs{margin:0 calc(var(--space-5) * -1);padding:0 var(--space-3)}
 .sheet-section{display:grid;gap:var(--space-2)}
+/* the sheet ends where the pipeline bar (or the panel edge) starts */
+.sheet.float-right{bottom:var(--bottom)}
+/* a table under the inspector keeps its columns clear of it */
+.table-view.with-sheet{padding-right:calc(var(--size-inspector) + var(--space-3) * 2)}
+.insp-title{overflow-wrap:anywhere}
+.insp-response{display:grid;gap:var(--space-2)}
+.insp-url{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);overflow-wrap:anywhere;min-width:0}
+.insp-url .data{min-width:0;font-size:12px}
+.insp-open{justify-self:start;font-family:var(--font-sans)}
+
+/* selectable result rows (RES-06): the row is the control */
+.dt.selectable tbody tr[data-key]{cursor:pointer}
+.dt.selectable tbody tr[data-key]:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+/* a cut list: first values, then "+N more" that is never cut off */
+.cell-sum{display:flex;align-items:center;gap:4px;min-width:0}
+.cell-sum-text{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.cell-sum .tag{flex:none}
 
 /* pipeline bar sits centered; stage labels carry counts */
 .pipe-stage .mono{font-size:12px;color:var(--text-2)}
@@ -127,6 +144,9 @@ button.nav-item,button.menu-item{border:0;background:transparent;width:100%;font
   .pipebar.float-bottom{left:var(--space-3);right:var(--space-3);transform:none;height:auto;flex-wrap:wrap;row-gap:6px;padding:6px 8px}
   .pipebar .pipe-meter{flex:1 1 160px;width:auto}
   .content{--bottom:calc(140px + var(--space-3) * 2)}
+  /* the inspector covers the table instead of squeezing it; Escape or Close brings it back */
+  .sheet.float-right{left:var(--space-3);width:auto}
+  .table-view.with-sheet{padding-right:0}
 }
 /* Below 760 px the sidebar moves above the content and the bar stops floating over it. */
 @media (max-width:760px){
@@ -144,4 +164,7 @@ button.nav-item,button.menu-item{border:0;background:transparent;width:100%;font
   /* like the top bar, the pipeline bar stops floating: it sits below the content */
   .pipebar.float-bottom{position:relative;inset:auto;order:1;flex:none;margin:0 var(--space-3) var(--space-3)}
   .content{--bottom:var(--space-3)}
+  /* too little room for both: the inspector replaces the table (list, then detail) until it closes */
+  .table-view.with-sheet{display:none}
+  .sheet.float-right{position:relative;inset:auto;order:0;flex:1;min-height:0;width:auto;margin:0 var(--space-3) var(--space-3)}
 }

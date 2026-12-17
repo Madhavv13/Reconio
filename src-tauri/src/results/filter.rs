@@ -409,7 +409,7 @@ fn contains(s: &str) -> Value {
 
 /// The latest DNS answers of the row's host, as step A's Resolved view shows them.
 const LATEST_DNS: &str = "d.subdomain_id = s.id AND d.last_seen_run = (SELECT MAX(x.last_seen_run) FROM dns_record x WHERE x.subdomain_id = s.id)";
-const LATEST_DONE: &str = "(SELECT MAX(r.id) FROM run r WHERE r.state = 'completed')";
+pub(crate) const LATEST_DONE: &str = "(SELECT MAX(r.id) FROM run r WHERE r.state = 'completed')";
 
 /// The SQL for one value of a term. Every value goes into `p`; the returned text is fixed per
 /// (view, field, kind of value).

@@ -13,13 +13,15 @@ type Props = {
   /** A table view (results.html): the scroll area is the table's named, focusable region,
    *  and its header row sticks under the floating bar. */
   table?: { label: string; ref: Ref<HTMLDivElement> };
+  /** A side sheet over the right of the content, such as the results inspector (NAV-01). */
+  sheet?: ReactNode;
   children: ReactNode;
 };
 
 // One screen inside the content panel: content scrolls under a floating glass bar (NAV-01).
 // The title is the screen's h1 (1.3.1, 2.4.6). When a screen opens and nothing has focus,
 // focus goes to the title so keyboard and screen-reader users start at the top (2.4.3).
-export function Screen({ title, count, meta, tools, actions, table, children }: Props) {
+export function Screen({ title, count, meta, tools, actions, table, sheet, children }: Props) {
   const h1 = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     const a = document.activeElement;
@@ -30,7 +32,7 @@ export function Screen({ title, count, meta, tools, actions, table, children }: 
     <>
       {/* 2.1.1: a table region takes focus so the arrow keys scroll it. */}
       <div
-        className={table ? "scroll table-wrap table-view" : "scroll"}
+        className={[table ? "scroll table-wrap table-view" : "scroll", sheet && "with-sheet"].filter(Boolean).join(" ")}
         ref={table?.ref}
         role={table ? "region" : undefined}
         aria-label={table?.label}
@@ -50,6 +52,7 @@ export function Screen({ title, count, meta, tools, actions, table, children }: 
         <span className="spacer" />
         {actions}
       </header>
+      {sheet}
     </>
   );
 }

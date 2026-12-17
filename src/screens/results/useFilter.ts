@@ -4,6 +4,11 @@ import { filterParse, type FilterError, type View } from "../../ipc";
 /** Each view's filter for this session, per engagement. Saved filters (RES-05) come later. */
 const session = new Map<string, string>();
 
+/** Sets a view's filter before it opens, for "Show in Resolved" in the inspector. */
+export function presetFilter(scope: string, view: View, text: string) {
+  session.set(`${scope}\u0000${view}`, text);
+}
+
 /** A pause in typing before the filter is checked and applied. */
 const TYPE_DELAY = 250;
 /** A longer pause before an error shows, so an unfinished term like `status:` isn't flagged

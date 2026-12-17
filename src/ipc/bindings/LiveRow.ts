@@ -7,4 +7,4 @@ export type LiveRow = { id: number, subdomain_id: number, host: string, url: str
 /**
  * None when the probe got no response (see `error`).
  */
-status: number | null, title: string | null, tech: Array<string>, server: string | null, ip: string | null, length: number | null, time_ms: number | null, error: string | null, cdn: string | null, location: string | null, };
+status: number | null, title: string | null, tech: Array<string>, server: string | null, ip: string | null, length: number | null, time_ms: number | null, error: string | null, cdn: string | null, location: string | null, content_type: string | null, };

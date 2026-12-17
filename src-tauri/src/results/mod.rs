@@ -126,6 +126,7 @@ pub struct LiveRow {
     pub error: Option<String>,
     pub cdn: Option<String>,
     pub location: Option<String>,
+    pub content_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -318,32 +319,167 @@ fn resolved(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<V
     Ok(rows)
 }
 
+/// The columns `live_row` reads, in order.
+const LIVE_COLS: &str = "h.id, s.id, s.host, h.url, h.status_code, h.title, h.tech, h.web_server, h.ip,
+                h.content_length, h.response_ms, h.error, h.cdn, h.location, h.content_type";
+
+fn live_row(r: &rusqlite::Row) -> rusqlite::Result<LiveRow> {
+    Ok(LiveRow {
+        id: r.get(0)?,
+        subdomain_id: r.get(1)?,
+        host: r.get(2)?,
+        url: r.get(3)?,
+        // httpx reports 0 for a probe with no response; that is "no status", not a code.
+        status: r.get::<_, Option<i64>>(4)?.filter(|&s| s > 0).map(|s| s as u16),
+        title: r.get(5)?,
+        tech: json_list(r.get(6)?),
+        server: r.get(7)?,
+        ip: r.get(8)?,
+        length: r.get(9)?,
+        time_ms: r.get(10)?,
+        error: r.get(11)?,
+        cdn: r.get(12)?,
+        location: r.get(13)?,
+        content_type: r.get(14)?,
+    })
+}
+
 fn live(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<LiveRow>> {
-    let mut st = c.prepare(&format!(
-        "SELECT h.id, s.id, s.host, h.url, h.status_code, h.title, h.tech, h.web_server, h.ip,
-                h.content_length, h.response_ms, h.error, h.cdn, h.location
-         {from} {order} LIMIT ? OFFSET ?"
-    ))?;
-    let rows = st.query_map(params_from_iter(p.iter()), |r| {
-        Ok(LiveRow {
-            id: r.get(0)?,
-            subdomain_id: r.get(1)?,
-            host: r.get(2)?,
-            url: r.get(3)?,
-            // httpx reports 0 for a probe with no response; that is "no status", not a code.
-            status: r.get::<_, Option<i64>>(4)?.filter(|&s| s > 0).map(|s| s as u16),
-            title: r.get(5)?,
-            tech: json_list(r.get(6)?),
-            server: r.get(7)?,
-            ip: r.get(8)?,
-            length: r.get(9)?,
-            time_ms: r.get(10)?,
-            error: r.get(11)?,
-            cdn: r.get(12)?,
-            location: r.get(13)?,
-        })
-    })?;
+    let mut st = c.prepare(&format!("SELECT {LIVE_COLS} {from} {order} LIMIT ? OFFSET ?"))?;
+    let rows = st.query_map(params_from_iter(p.iter()), live_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// A third-party host's flag and decision (SCOPE-11).
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct ThirdPartyInfo {
+    /// The provider, or `unknown`.
+    pub provider: String,
+    /// The CNAME target that caused the flag.
+    pub target: Option<String>,
+    /// `held`, `probe` or `skip`.
+    pub decision: String,
+    /// host, provider, policy, remembered_host or remembered_provider.
+    pub how: Option<String>,
+    pub decided_by: Option<String>,
+    #[ts(type = "number | null")]
+    pub decided_at: Option<i64>,
+}
+
+/// Everything known about one host, for the inspector (RES-06).
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct HostDetail {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub host: String,
+    pub sources: Vec<String>,
+    pub resolved: bool,
+    pub wildcard: bool,
+    pub pending: bool,
+    /// First seen in the latest completed run (RES-07).
+    pub new: bool,
+    /// The latest DNS answers. CNAMEs are in chain order.
+    pub a: Vec<String>,
+    pub aaaa: Vec<String>,
+    pub cname: Vec<String>,
+    /// Every probed URL of the host, all ports.
+    pub http: Vec<LiveRow>,
+    pub third_party: Option<ThirdPartyInfo>,
+    #[ts(type = "number")]
+    pub first_seen_at: i64,
+    #[ts(type = "number")]
+    pub last_seen_at: i64,
+    #[ts(type = "number")]
+    pub first_seen_run: i64,
+    #[ts(type = "number")]
+    pub last_seen_run: i64,
+}
+
+/// One host's details for the inspector (RES-06).
+pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
+    type Raw = (String, Option<String>, bool, bool, bool, bool, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>, i64, i64, i64, i64);
+    let raw: Option<Raw> = c
+        .query_row(
+            &format!(
+                "SELECT s.host, s.sources, s.resolved, s.wildcard, s.scope_state = 'pending',
+                        COALESCE(s.first_seen_run = {}, 0),
+                        s.third_party, s.third_party_target, s.probe_decision, s.decided_how, s.decided_by, s.decided_at,
+                        s.first_seen_at, s.last_seen_at, s.first_seen_run, s.last_seen_run
+                 FROM subdomain s WHERE s.id = ?1",
+                filter::LATEST_DONE
+            ),
+            [id],
+            |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?,
+                    r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?))
+            },
+        )
+        .map(Some)
+        .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })?;
+    let Some((host, sources, resolved, wildcard, pending, new, tp, target, decision, how, by, at, first_at, last_at, first_run, last_run)) = raw else {
+        return Err(AppError::new(ErrorCode::NotFound, "This host is no longer in the engagement. It may have been removed by a scope change."));
+    };
+    let mut d = HostDetail {
+        id,
+        host,
+        sources: json_list(sources),
+        resolved,
+        wildcard,
+        pending,
+        new,
+        a: vec![],
+        aaaa: vec![],
+        cname: vec![],
+        http: vec![],
+        third_party: tp.map(|provider| ThirdPartyInfo {
+            provider,
+            target,
+            decision: decision.unwrap_or_else(|| "held".into()),
+            how,
+            decided_by: by,
+            decided_at: at,
+        }),
+        first_seen_at: first_at,
+        last_seen_at: last_at,
+        first_seen_run: first_run,
+        last_seen_run: last_run,
+    };
+    // The latest answers only, as in Resolved; record order keeps the CNAME chain in order.
+    let mut st = c.prepare(
+        "SELECT d.type, d.value FROM dns_record d
+         WHERE d.subdomain_id = ?1
+           AND d.last_seen_run = (SELECT MAX(x.last_seen_run) FROM dns_record x WHERE x.subdomain_id = ?1)
+         ORDER BY d.id",
+    )?;
+    for rec in st.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (kind, value) = rec?;
+        match kind.as_str() {
+            "A" => d.a.push(value),
+            "AAAA" => d.aaaa.push(value),
+            "CNAME" => d.cname.push(value),
+            _ => {}
+        }
+    }
+    let mut st = c.prepare(&format!("SELECT {LIVE_COLS} {LIVE_FROM} AND s.id = ?1 ORDER BY h.url"))?;
+    d.http = st.query_map([id], live_row)?.collect::<Result<_, _>>()?;
+    Ok(d)
+}
+
+/// The URL of one probed service, for "Open in browser". Only http and https are returned, so
+/// nothing else stored in a row can reach the system opener.
+pub fn service_url(c: &Connection, http_id: i64) -> AppResult<String> {
+    let url: Option<String> = c
+        .query_row("SELECT url FROM http_service WHERE id = ?1", [http_id], |r| r.get(0))
+        .map(Some)
+        .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })?;
+    let url = url.ok_or_else(|| AppError::new(ErrorCode::NotFound, "This URL is no longer in the engagement."))?;
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) || url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(AppError::new(ErrorCode::Invalid, "Only http and https URLs can be opened in the browser."));
+    }
+    Ok(url)
 }
 
 /// Row counts for the sidebar.
@@ -507,6 +643,70 @@ mod tests {
         assert_eq!(p.total, 4);
         let p = query(&db.conn, &q(View::Subdomains, None, 0, 0)).unwrap();
         assert_eq!(sub_hosts(&p).len(), 1, "a limit of 0 still returns one row");
+    }
+
+    // ---------- inspector (RES-06) ----------
+
+    fn id_of(c: &Connection, host: &str) -> i64 {
+        c.query_row("SELECT id FROM subdomain WHERE host = ?1", [host], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn host_detail_has_every_record_response_and_decision() {
+        let (_d, db) = db();
+        seed_more(&db);
+        let c = &db.conn;
+        c.execute_batch("UPDATE subdomain SET third_party_target = 'b.cdn.example', probe_decision = 'skip', decided_by = 'tester', decided_at = 42, decided_how = 'host' WHERE host = 'b.acme.example';").unwrap();
+        let d = host(c, id_of(c, "b.acme.example")).unwrap();
+        assert_eq!(d.host, "b.acme.example");
+        assert_eq!((d.a.as_slice(), d.aaaa.as_slice(), d.cname.as_slice()), (&["203.0.113.9".to_string()][..], &["2001:db8::1".to_string()][..], &["b.cdn.example".to_string()][..]));
+        // Both ports, in URL order, each with its own response.
+        let urls: Vec<_> = d.http.iter().map(|h| (h.url.as_str(), h.status)).collect();
+        assert_eq!(urls, [(B8080, None), (B, Some(403))]);
+        assert_eq!(d.http[1].tech, ["Apache"]);
+        assert!(d.http.iter().all(|h| h.subdomain_id == d.id));
+        let tp = d.third_party.unwrap();
+        assert_eq!((tp.provider.as_str(), tp.target.as_deref(), tp.decision.as_str()), ("Shopify", Some("b.cdn.example"), "skip"));
+        assert_eq!((tp.decided_by.as_deref(), tp.decided_at, tp.how.as_deref()), (Some("tester"), Some(42), Some("host")));
+        assert!(d.resolved && !d.wildcard && !d.pending && !d.new);
+
+        // A host that was found but never resolved or probed.
+        let d = host(c, id_of(c, "c.acme.example")).unwrap();
+        assert!(!d.resolved && d.a.is_empty() && d.http.is_empty() && d.third_party.is_none());
+        assert_eq!(d.sources, ["crtsh"]);
+    }
+
+    #[test]
+    fn host_detail_shows_only_the_latest_answers() {
+        let (_d, db) = db();
+        let r1 = db.create_run("{\"name\":\"default\"}", RunState::Completed).unwrap();
+        RunDb::set_resolved(&db.conn, r1, "a.acme.example", "acme.example", &[ip("203.0.113.5")], &[], &[], false).unwrap();
+        let r2 = db.create_run("{\"name\":\"default\"}", RunState::Running).unwrap();
+        RunDb::set_resolved(&db.conn, r2, "a.acme.example", "acme.example", &[ip("203.0.113.77")], &[], &[], false).unwrap();
+        let d = host(&db.conn, id_of(&db.conn, "a.acme.example")).unwrap();
+        assert_eq!(d.a, ["203.0.113.77"]);
+        assert!(d.new, "first seen in run 1, the latest completed run");
+    }
+
+    #[test]
+    fn a_missing_host_or_url_is_refused() {
+        let (_d, db) = db();
+        seed(&db);
+        assert!(matches!(host(&db.conn, 9999).unwrap_err().code, ErrorCode::NotFound));
+        assert!(matches!(service_url(&db.conn, 9999).unwrap_err().code, ErrorCode::NotFound));
+    }
+
+    #[test]
+    fn only_http_urls_can_be_opened() {
+        let (_d, db) = db();
+        seed(&db);
+        let c = &db.conn;
+        let id: i64 = c.query_row("SELECT id FROM http_service WHERE url = ?1", ["https://a.acme.example"], |r| r.get(0)).unwrap();
+        assert_eq!(service_url(c, id).unwrap(), "https://a.acme.example");
+        for bad in ["file:///C:/Windows/System32/calc.exe", "javascript:alert(1)", "https://a.example/\ncalc", "ms-settings:"] {
+            c.execute("UPDATE http_service SET url = ?1 WHERE id = ?2", rusqlite::params![bad, id]).unwrap();
+            assert!(matches!(service_url(c, id).unwrap_err().code, ErrorCode::Invalid), "{bad}");
+        }
     }
 
     // ---------- filters (RES-04, PRD §13) ----------
