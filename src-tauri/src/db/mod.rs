@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const APP_MIGRATIONS: &[&str] = &[include_str!("sql/app_v1.sql")];
-pub const ENGAGEMENT_MIGRATIONS: &[&str] = &[include_str!("sql/engagement_v1.sql"), include_str!("sql/engagement_v2.sql")];
+pub const ENGAGEMENT_MIGRATIONS: &[&str] =
+    &[include_str!("sql/engagement_v1.sql"), include_str!("sql/engagement_v2.sql"), include_str!("sql/engagement_v3.sql")];
 
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -77,6 +78,28 @@ mod tests {
             // Running again is a no-op.
             migrate(&mut c, migs, Some(dir.path())).unwrap();
         }
+    }
+
+    /// Schema v3 (program rules): an engagement database written by v2 keeps its data, gets the
+    /// header table, and is copied to backups first (UPD-04).
+    #[test]
+    fn engagement_v2_upgrades_to_v3_and_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = open(&dir.path().join("engagement.db")).unwrap();
+        migrate(&mut c, &ENGAGEMENT_MIGRATIONS[..2], None).unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('engagement_id', 'e1')", []).unwrap();
+        c.execute("INSERT INTO scope_rule (kind, effect, pattern, normalized, created_at) VALUES ('domain', 'in', 'acme.example', 'acme.example', 1)", []).unwrap();
+        assert!(c.prepare("SELECT name FROM program_header").is_err(), "v2 has no program_header");
+
+        let backups = dir.path().join("backups");
+        migrate(&mut c, ENGAGEMENT_MIGRATIONS, Some(&backups)).unwrap();
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 3);
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1, "the v2 database was copied first");
+        c.execute("INSERT INTO program_header (name, value, position) VALUES ('X-A', '1', 0)", []).unwrap();
+        let rules: i64 = c.query_row("SELECT COUNT(*) FROM scope_rule", [], |r| r.get(0)).unwrap();
+        let id: String = c.query_row("SELECT value FROM meta WHERE key = 'engagement_id'", [], |r| r.get(0)).unwrap();
+        assert_eq!((rules, id.as_str()), (1, "e1"));
+        assert_eq!(crate::program::load(&c).unwrap().headers.len(), 1);
     }
 
     #[test]

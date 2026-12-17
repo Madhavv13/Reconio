@@ -2,6 +2,7 @@
 
 use crate::db::{self, APP_MIGRATIONS, ENGAGEMENT_MIGRATIONS};
 use crate::error::{AppError, AppResult, ErrorCode};
+use crate::program::{self, ProgramProfile, ProgramSaved};
 use crate::scope::{parse, Effect, Kind, Rule};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -304,6 +305,16 @@ impl EngagementDb {
 
     pub fn scope_list(&self) -> AppResult<Vec<Rule>> {
         load_rules(&self.conn)
+    }
+
+    /// The program profile, caps and headers (ENG-09, ENG-10).
+    pub fn program(&self) -> AppResult<ProgramProfile> {
+        program::load(&self.conn)
+    }
+
+    /// Validates and saves the program profile. Problems come back as data and nothing is saved.
+    pub fn set_program(&mut self, input: &ProgramProfile) -> AppResult<ProgramSaved> {
+        program::set(&mut self.conn, input)
     }
 
     /// Adds rules, skipping any the engagement already has. Returns how many were added.

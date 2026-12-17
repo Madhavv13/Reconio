@@ -473,8 +473,7 @@ pub fn service_url(c: &Connection, http_id: i64) -> AppResult<String> {
         .query_row("SELECT url FROM http_service WHERE id = ?1", [http_id], |r| r.get(0))
         .optional()?;
     let url = url.ok_or_else(|| AppError::new(ErrorCode::NotFound, "This URL is no longer in the engagement."))?;
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) || url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if !crate::program::is_http_url(&url) {
         return Err(AppError::new(ErrorCode::Invalid, "Only http and https URLs can be opened in the browser."));
     }
     Ok(url)
