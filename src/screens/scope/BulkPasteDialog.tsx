@@ -25,7 +25,7 @@ export function BulkPasteDialog({ onClose, onApplied, initial }: Props) {
   const [authorized, setAuthorized] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const preview = usePreview(texts.in, texts.out);
+  const preview = usePreview(texts.in, texts.out, false, (e) => setError(e ? e.message : null));
 
   const fresh = preview?.rules.filter((r) => !r.existing) ?? [];
   const addsIn = fresh.some((r) => r.effect === "in");

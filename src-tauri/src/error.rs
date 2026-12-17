@@ -17,6 +17,8 @@ pub enum ErrorCode {
     /// ENG-03: adding in-scope rules needs the authorization confirmed again.
     AttestationRequired,
     ConfirmMismatch,
+    /// Something the webview sent is larger than the core accepts (`limits`).
+    TooLarge,
     /// A run cannot start: scope check 1, the tool check, or a run already active (SCOPE-08).
     RunBlocked,
 }

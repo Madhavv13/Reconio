@@ -2,6 +2,7 @@
 
 use crate::db::{self, APP_MIGRATIONS, ENGAGEMENT_MIGRATIONS};
 use crate::error::{AppError, AppResult, ErrorCode};
+use crate::limits;
 use crate::scope::{parse, Effect, Kind, Rule};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -57,7 +58,14 @@ pub fn os_user() -> String {
     if u.trim().is_empty() { "unknown user".into() } else { u }
 }
 
+/// Checks the free-text fields of an engagement.
+fn check_texts(client: &Option<String>, notes: &Option<String>) -> AppResult<()> {
+    limits::text_chars("The client name", client.as_deref().unwrap_or(""), limits::CLIENT_MAX)?;
+    limits::text_chars("The notes", notes.as_deref().unwrap_or(""), limits::NOTES_MAX)
+}
+
 fn check_name(name: &str) -> AppResult<String> {
+    limits::text_chars("The name", name, limits::SHORT_INPUT_MAX)?;
     let n = name.trim();
     if n.is_empty() {
         return Err(AppError::new(ErrorCode::Invalid, "Enter a name."));
@@ -131,6 +139,8 @@ impl Store {
     /// ENG-01: creates the engagement, its folder and database, and saves its scope.
     pub fn create(&mut self, input: NewEngagement) -> AppResult<Engagement> {
         let name = check_name(&input.name)?;
+        check_texts(&input.client, &input.notes)?;
+        limits::scope_text(&input.in_text, &input.out_text)?;
         if !input.authorized {
             return Err(AppError::new(ErrorCode::AttestationRequired, "Confirm that you are authorized to test this scope."));
         }
@@ -162,6 +172,7 @@ impl Store {
 
     pub fn update(&self, id: &str, name: &str, client: Option<String>, notes: Option<String>) -> AppResult<Engagement> {
         let name = check_name(name)?;
+        check_texts(&client, &notes)?;
         self.get(id)?;
         if self.name_taken(&name, Some(id))? {
             return Err(AppError::new(ErrorCode::NameTaken, format!("An engagement called {name} already exists. Choose another name.")));
@@ -201,7 +212,8 @@ impl Store {
 
     pub fn save_settings(&self, mut s: crate::settings::Settings) -> AppResult<crate::settings::Settings> {
         s.validate()?;
-        self.set_setting("settings", &serde_json::to_string(&s).expect("settings serialize"))?;
+        let json = serde_json::to_string(&s).map_err(|e| AppError::new(ErrorCode::Invalid, format!("Settings could not be saved: {e}")))?;
+        self.set_setting("settings", &json)?;
         Ok(s)
     }
 
@@ -213,6 +225,7 @@ impl Store {
     /// engagement's database first, and pass the name exactly as the user typed it.
     pub fn delete(&self, id: &str, typed_name: &str) -> AppResult<()> {
         let e = self.get(id)?;
+        limits::text_chars("The name", typed_name, limits::SHORT_INPUT_MAX)?;
         if typed_name.trim() != e.name {
             return Err(AppError::new(ErrorCode::ConfirmMismatch, "The name you typed does not match. Nothing was deleted."));
         }
@@ -388,6 +401,34 @@ mod tests {
         assert_eq!(s.list().unwrap().len(), 1);
         // A failed create leaves no folder behind.
         assert_eq!(std::fs::read_dir(dir.path().join("engagements")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn oversized_input_is_refused_with_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let mut big = new("big");
+        big.in_text = "a.example\n".repeat(limits::SCOPE_TEXT_MAX / 10 + 1);
+        let e = s.create(big).unwrap_err();
+        assert_eq!(e.code, ErrorCode::TooLarge);
+        assert!(e.message.contains("limit is 2 MB"), "{}", e.message);
+
+        let mut long = new("long");
+        long.client = Some("c".repeat(limits::CLIENT_MAX + 1));
+        assert_eq!(s.create(long).unwrap_err().code, ErrorCode::TooLarge);
+        let mut notes = new("notes");
+        notes.notes = Some("n".repeat(limits::NOTES_MAX + 1));
+        assert_eq!(s.create(notes).unwrap_err().code, ErrorCode::TooLarge);
+        assert_eq!(s.create(new(&"n".repeat(limits::SHORT_INPUT_MAX + 1))).unwrap_err().code, ErrorCode::TooLarge);
+        // Nothing was created, and nothing is left on disk.
+        assert!(s.list().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(dir.path().join("engagements")).unwrap().count(), 0);
+
+        let e = s.create(new("ok")).unwrap();
+        assert_eq!(s.update(&e.id, "ok", None, Some("n".repeat(limits::NOTES_MAX + 1))).unwrap_err().code, ErrorCode::TooLarge);
+        assert_eq!(s.delete(&e.id, &"x".repeat(limits::SHORT_INPUT_MAX + 1)).unwrap_err().code, ErrorCode::TooLarge);
+        // At the limit is fine.
+        s.update(&e.id, "ok", Some("c".repeat(limits::CLIENT_MAX)), Some("n".repeat(limits::NOTES_MAX))).unwrap();
     }
 
     #[test]

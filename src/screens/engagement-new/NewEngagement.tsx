@@ -30,7 +30,7 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
   const [authorized, setAuthorized] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<AppError | null>(null);
-  const preview = usePreview(texts.in, texts.out, true);
+  const preview = usePreview(texts.in, texts.out, true, setError);
 
   const submit = async () => {
     setBusy(true);

@@ -35,17 +35,26 @@ pub struct KeyStatus {
     pub masked: Option<String>,
 }
 
-/// Shows enough of a key to recognise it and never enough to use it.
+/// The shortest key that shows its last four characters. A shorter key shows nothing, so the
+/// part left hidden is never short enough to guess.
+const MASK_REVEAL_FROM: usize = 16;
+
+/// Shows enough of a key to recognise it and never enough to use it: the last four characters of
+/// a long key, plus a vendor prefix such as `ghp_` (public, not secret). A short key shows only
+/// dots. The number of dots is fixed, so the length is not shown either.
 pub fn mask(key: &str) -> String {
-    let chars: Vec<char> = key.chars().collect();
-    let n = chars.len();
-    if n < 12 {
-        let tail: String = chars[n.saturating_sub(2)..].iter().collect();
-        return format!("{}{tail}", "•".repeat(8));
+    let dots = "•".repeat(8);
+    let n = key.chars().count();
+    if n < MASK_REVEAL_FROM {
+        return dots;
     }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[n - 4..].iter().collect();
-    format!("{head}{}{tail}", "•".repeat(12))
+    let tail: String = key.chars().skip(n - 4).collect();
+    // A prefix is 2 to 5 letters and an underscore, and only counts when something else follows.
+    let prefix: String = match key.char_indices().find(|(_, c)| !c.is_ascii_alphabetic()) {
+        Some((i, '_')) if (2..=5).contains(&i) => key.chars().take(i + 1).collect(),
+        _ => String::new(),
+    };
+    format!("{prefix}{dots}{tail}")
 }
 
 fn source(id: &str) -> AppResult<&'static Source> {
@@ -88,12 +97,16 @@ pub fn list() -> AppResult<Vec<KeyStatus>> {
 
 pub fn set(id: &str, value: &str) -> AppResult<KeyStatus> {
     let s = source(id)?;
+    crate::limits::text_chars("The key", value, crate::limits::KEY_MAX)?;
     let v = value.trim();
     if v.is_empty() {
         return Err(AppError::new(ErrorCode::Invalid, "Paste a key first."));
     }
     if v.chars().any(char::is_whitespace) {
         return Err(AppError::new(ErrorCode::Invalid, "The key contains a space or line break. Check that you copied only the key."));
+    }
+    if v.chars().any(char::is_control) {
+        return Err(AppError::new(ErrorCode::Invalid, "The key contains a control character. Check that you copied only the key."));
     }
     if id == "censys" && !v.contains(':') {
         return Err(AppError::new(ErrorCode::Invalid, "Censys needs the API ID and the secret, written as id:secret."));
@@ -114,10 +127,46 @@ pub fn delete(id: &str) -> AppResult<()> {
 mod tests {
     use super::*;
 
+    /// These are refused before the keychain is touched.
     #[test]
-    fn masks_never_reveal_the_middle() {
-        assert_eq!(mask("ghp_abcdefghijklmnop3f2a"), "ghp_••••••••••••3f2a");
-        assert_eq!(mask("short"), "••••••••rt");
+    fn bad_keys_are_refused_up_front() {
+        let big = "k".repeat(crate::limits::KEY_MAX + 1);
+        assert_eq!(set("github", &big).unwrap_err().code, ErrorCode::TooLarge);
+        assert_eq!(set("github", "abc\u{7}def").unwrap_err().code, ErrorCode::Invalid);
+        assert_eq!(set("github", "ab cd").unwrap_err().code, ErrorCode::Invalid);
+        assert_eq!(set("nope", "abc").unwrap_err().code, ErrorCode::Invalid);
+        assert_eq!(set("censys", "nocolon").unwrap_err().code, ErrorCode::Invalid);
+    }
+
+    #[test]
+    fn masks_never_reveal_more_than_the_last_four() {
+        // A long key with a vendor prefix: prefix, fixed dots, last four.
+        assert_eq!(mask("ghp_abcdefghijklmnop3f2a"), "ghp_••••••••3f2a");
+        // A long key without one: last four only.
+        assert_eq!(mask("0123456789abcdefABCD"), "••••••••ABCD");
+        // A prefix must be letters then an underscore; anything else is not shown.
+        assert_eq!(mask("sk-0123456789abcdef9999"), "••••••••9999");
+        assert_eq!(mask("a1b_0123456789abcdef9999"), "••••••••9999");
+        // Below 16 characters nothing is shown, and the dots do not give the length away.
+        assert_eq!(mask("short"), "••••••••");
+        assert_eq!(mask("123456789012345"), "••••••••");
+        assert_eq!(mask(""), "••••••••");
+        assert_eq!(mask("0123456789abcdef"), "••••••••cdef");
         assert!(!mask("ghp_abcdefghijklmnop3f2a").contains("abcdef"));
+        // Multi-byte characters are counted as characters, not bytes.
+        assert_eq!(mask("ключ-ключ-ключ-ключ"), "••••••••ключ");
+    }
+
+    /// Whatever the key, at most 4 + 5 of its characters are ever shown.
+    #[test]
+    fn mask_shows_at_most_nine_characters() {
+        for n in 0..80 {
+            let key: String = (0..n).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+            let shown = mask(&key).chars().filter(|&c| c != '•').count();
+            assert!(shown <= 9, "{n}: {shown}");
+            if n < MASK_REVEAL_FROM {
+                assert_eq!(shown, 0);
+            }
+        }
     }
 }

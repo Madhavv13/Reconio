@@ -3,7 +3,7 @@ import { Check, ClipboardPaste, Plus, Search, Shield, Trash2, Upload } from "luc
 import { Screen } from "../../shell/Screen";
 import { useEngagement } from "../../state/engagement";
 import {
-  scopeDelete, scopeImport, scopeList, scopeTest,
+  asAppError, scopeDelete, scopeImport, scopeList, scopeTest,
   type AppError, type Decision, type Effect, type Rule, type ScopeView,
 } from "../../ipc";
 import { KIND_LABEL, fmt, fmtTime, plural } from "../../ui/format";
@@ -126,8 +126,14 @@ export function ScopeScreen() {
 
   const onFile = async (f: File | undefined) => {
     if (!f) return;
-    const text = await f.text();
-    const r = await scopeImport(text, f.name, importList);
+    let r;
+    try {
+      r = await scopeImport(await f.text(), f.name, importList);
+    } catch (e) {
+      setError(asAppError(e).message);
+      if (file.current) file.current.value = "";
+      return;
+    }
     const note = r.skipped.length
       ? `${plural(r.skipped.length, "row")} from ${f.name} skipped: ${r.skipped.slice(0, 3).map((s) => `${s.text} (${s.reason})`).join(", ")}${r.skipped.length > 3 ? ", …" : ""}.`
       : `From ${f.name}.`;

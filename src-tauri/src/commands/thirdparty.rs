@@ -1,6 +1,7 @@
 //! Third-party host commands (SCOPE-11, PRD §9.4) and the engagement's third-party policy.
 
 use super::{AppState, Result};
+use crate::limits;
 use crate::pipeline::store::RunDb;
 use crate::pipeline::thirdparty::{HostChoice, ProviderChoice, ThirdPartyView, TpPolicy};
 use crate::pipeline::{Events, LogLine, RunLogEvent, RunView, EVT_RUN_LOG, EVT_RUN_STATE};
@@ -40,6 +41,14 @@ pub async fn third_party_decide(
     providers: Vec<ProviderChoice>,
     remember: bool,
 ) -> Result<Vec<String>> {
+    limits::count("The host list", hosts.len(), limits::DECISIONS_MAX)?;
+    limits::count("The provider list", providers.len(), limits::DECISIONS_MAX)?;
+    for h in &hosts {
+        limits::text_chars("A host", &h.host, limits::HOST_MAX)?;
+    }
+    for p in &providers {
+        limits::text_chars("A provider", &p.provider, limits::HOST_MAX)?;
+    }
     let (id, folder) = state.active_folder()?;
     let settings = state.store().settings()?;
     state.runs.decide(id, folder, settings, None, hosts, providers, remember, Arc::new(WindowEvents(app))).await

@@ -81,8 +81,9 @@ impl Default for Settings {
                 keep_running_in_background: false,
                 notify_when_run_ends: true,
             },
-            // SET-08: every opt-in is off by default.
-            privacy: Privacy { check_for_updates: true, send_crash_reports: false, send_usage_statistics: false },
+            // SET-08: nothing leaves the machine until the user turns it on. No update endpoint exists
+            // yet, and Reconio makes no network calls of its own (PRD §15.2).
+            privacy: Privacy { check_for_updates: false, send_crash_reports: false, send_usage_statistics: false },
         }
     }
 }
@@ -115,9 +116,11 @@ impl Settings {
         range("Runs at once", self.performance.runs_at_once, 1, 8)?;
         range("Chunks at once per stage", self.performance.chunks_per_stage, 1, 8)?;
 
+        crate::limits::count("The resolver list", self.resolvers.len(), crate::limits::RESOLVERS_MAX)?;
         let mut seen = std::collections::HashSet::new();
         let mut clean = Vec::new();
         for r in &self.resolvers {
+            crate::limits::text_chars("A resolver", r, 100)?;
             let r = r.trim();
             if r.is_empty() || r.starts_with('#') {
                 continue;
@@ -163,5 +166,16 @@ mod tests {
         assert!(s.validate().is_err());
         s.resolvers = vec![];
         assert!(s.validate().unwrap_err().message.contains("at least one resolver"));
+    }
+
+    #[test]
+    fn the_resolver_list_has_a_limit() {
+        let mut s = Settings::default();
+        s.resolvers = (0..=crate::limits::RESOLVERS_MAX).map(|i| format!("10.0.{}.{}", i / 250, i % 250 + 1)).collect();
+        assert_eq!(s.validate().unwrap_err().code, ErrorCode::TooLarge);
+        s.resolvers.pop();
+        s.validate().unwrap();
+        s.resolvers = vec!["1".repeat(101)];
+        assert_eq!(s.validate().unwrap_err().code, ErrorCode::TooLarge);
     }
 }

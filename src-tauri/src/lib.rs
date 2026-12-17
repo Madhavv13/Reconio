@@ -1,8 +1,14 @@
+// Release builds abort on panic (Cargo.toml), so no code that runs from a command or the pipeline may
+// panic: handle the error, or make the case impossible by type and say why. Tests may unwrap.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo, clippy::unimplemented))]
+
 pub mod commands;
+pub mod crash;
 pub mod db;
 pub mod engagements;
 pub mod error;
 pub mod keys;
+pub mod limits;
 pub mod pipeline;
 pub mod results;
 pub mod scope;
@@ -16,6 +22,7 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    crash::install();
     tauri::Builder::default()
         // The opener is for Rust only (results_open_url, run_open_log, the reveal commands). The webview
         // is granted none of its commands (capabilities/default.json), so its link-click script, which
@@ -23,6 +30,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .setup(|app| {
             let root = db::default_data_dir(app.path().data_dir()?);
+            std::fs::create_dir_all(&root)?;
+            crash::set_dir(&root);
             let store = engagements::Store::open(&root)?;
             // ENG-08: reopen the last engagement.
             let mut active = None;
@@ -84,7 +93,8 @@ pub fn run() {
             commands::results::results_open_url
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Reconio")
+        // Start-up only: nothing is open yet and there is no window to report to.
+        .unwrap_or_else(|e| crash::fatal("could not start", &e))
         .run(|app, event| {
             // Quitting pauses active runs: every result is kept and the next launch can resume
             // them. If Reconio dies instead, the Job Object ends the tools and the run comes back

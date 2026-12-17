@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { scopeParsePreview, type Effect, type Hint, type HintAction, type Preview, type PreviewRule } from "../../ipc";
+import { asAppError, scopeParsePreview, type AppError, type Effect, type Hint, type HintAction, type Preview, type PreviewRule } from "../../ipc";
 import { KIND_LABEL, fmt, plural } from "../../ui/format";
 
-/** Parses both boxes in the Rust core as the user types (200 ms debounce). */
-export function usePreview(inText: string, outText: string, fresh = false): Preview | null {
+/** Parses both boxes in the Rust core as the user types (200 ms debounce). `onError` gets a
+ *  refusal, such as text over the size limit, and null once a later preview works. */
+export function usePreview(inText: string, outText: string, fresh = false, onError?: (e: AppError | null) => void): Preview | null {
   const [preview, setPreview] = useState<Preview | null>(null);
   useEffect(() => {
     if (!inText.trim() && !outText.trim()) {
@@ -12,12 +13,24 @@ export function usePreview(inText: string, outText: string, fresh = false): Prev
     }
     let live = true;
     const t = setTimeout(() => {
-      scopeParsePreview(inText, outText, fresh).then((p) => live && setPreview(p));
+      scopeParsePreview(inText, outText, fresh).then(
+        (p) => {
+          if (!live) return;
+          setPreview(p);
+          onError?.(null);
+        },
+        (e) => {
+          if (!live) return;
+          setPreview(null);
+          onError?.(asAppError(e));
+        },
+      );
     }, 200);
     return () => {
       live = false;
       clearTimeout(t);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- onError is a setState from the caller
   }, [inText, outText, fresh]);
   return preview;
 }

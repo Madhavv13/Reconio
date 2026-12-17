@@ -779,8 +779,10 @@ fn accept_answers(ctx: &Ctx, answers: Vec<dnsx::Answer>, to_probe: &Option<Unbou
             if d.verdict != Verdict::In {
                 let value = match (d.reason, d.rule.as_ref()) {
                     (Reason::IpOutRule, Some(rule)) => {
-                        let ip = ips.iter().find(|ip| rule_contains(rule, ip)).unwrap_or(&ips[0]);
-                        format!("{} → {ip}", a.host)
+                        match ips.iter().find(|ip| rule_contains(rule, ip)).or(ips.first()) {
+                            Some(ip) => format!("{} → {ip}", a.host),
+                            None => a.host.clone(),
+                        }
                     }
                     _ => a.host.clone(),
                 };
