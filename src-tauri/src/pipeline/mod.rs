@@ -8,6 +8,7 @@ pub mod log;
 pub mod manager;
 pub mod orchestrator;
 pub mod profile;
+pub mod private;
 pub mod provider_config;
 pub mod resume;
 pub mod store;

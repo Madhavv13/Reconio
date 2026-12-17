@@ -32,6 +32,8 @@ pub fn run() {
             let root = db::default_data_dir(app.path().data_dir()?);
             std::fs::create_dir_all(&root)?;
             crash::set_dir(&root);
+            // Keys from a run that was killed must not stay on disk (§15.1).
+            pipeline::provider_config::clean_all(&root);
             let store = engagements::Store::open(&root)?;
             // ENG-08: reopen the last engagement.
             let mut active = None;
