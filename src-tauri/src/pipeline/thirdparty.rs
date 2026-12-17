@@ -152,11 +152,10 @@ impl TpConfig {
         if let Some(d) = self.hosts.get(host) {
             return (Some(*d), "remembered_host");
         }
-        if provider != UNKNOWN {
-            if let Some(d) = self.providers.get(provider) {
+        if provider != UNKNOWN
+            && let Some(d) = self.providers.get(provider) {
                 return (Some(*d), "remembered_provider");
             }
-        }
         match self.policy.policy {
             Policy::Ask => (None, "policy"),
             Policy::Probe => (Some(TpDecision::Probe), "policy"),
@@ -397,15 +396,14 @@ impl RunDb {
             for h in list {
                 decided.insert(h, (p.decision, "provider"));
             }
-            if remember {
-                if p.provider != UNKNOWN {
+            if remember
+                && p.provider != UNKNOWN {
                     tx.execute(
                         "INSERT INTO third_party_decision (match_kind, value, decision, decided_by, decided_at) VALUES ('provider', ?1, ?2, ?3, ?4)
                          ON CONFLICT (match_kind, value) DO UPDATE SET decision = excluded.decision, decided_by = excluded.decided_by, decided_at = excluded.decided_at",
                         params![p.provider, p.decision.as_str(), by, now],
                     )?;
                 }
-            }
         }
         for h in hosts {
             decided.insert(h.host.clone(), (h.decision, "host"));

@@ -99,7 +99,7 @@ proptest! {
         let cut = cut.min(labels.len() - 2);
         let base = labels[cut..].join(".");
         for pattern in [host.clone(), format!("*.{base}")] {
-            let m = build(&[pattern.clone()], &[pattern.clone()]);
+            let m = build(std::slice::from_ref(&pattern), std::slice::from_ref(&pattern));
             prop_assert_eq!(m.decide_host(&host).verdict, Verdict::Out, "{}", pattern);
         }
     }

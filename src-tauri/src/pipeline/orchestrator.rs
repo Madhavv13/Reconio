@@ -127,7 +127,7 @@ pub fn fmt_n(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -236,11 +236,10 @@ impl Ctx {
     pub fn release(&self, hosts: Vec<String>) {
         let tx = if self.profile.probe.enabled { upgrade(&self.probe_tx) } else { None };
         for h in hosts {
-            if let Some(tx) = &tx {
-                if lock(&self.probed).insert(h.clone()) {
+            if let Some(tx) = &tx
+                && lock(&self.probed).insert(h.clone()) {
                     let _ = tx.send(h);
                 }
-            }
         }
         self.dirty.store(true, Ordering::Relaxed);
     }
@@ -829,11 +828,10 @@ fn accept_answers(ctx: &Ctx, answers: Vec<dnsx::Answer>, to_probe: &Option<Unbou
                     None => {}
                 }
             }
-            if let Some(tx) = to_probe {
-                if lock(&ctx.probed).insert(a.host.clone()) {
+            if let Some(tx) = to_probe
+                && lock(&ctx.probed).insert(a.host.clone()) {
                     let _ = tx.send(a.host);
                 }
-            }
         }
         Ok(())
     });
@@ -1010,8 +1008,8 @@ fn accept_responses(ctx: &Ctx, rs: Vec<httpx::Response>, st: &Mutex<ProbeChunk>,
                 let server = r.web_server.as_deref().map(|s| format!(" {s}")).unwrap_or_default();
                 lines.push(format!("{} {}{title}{server}", r.url, r.status.unwrap_or(0)));
             }
-            if let Some(target) = r.location.as_deref().and_then(httpx::location_host) {
-                if target != r.input {
+            if let Some(target) = r.location.as_deref().and_then(httpx::location_host)
+                && target != r.input {
                     let d = ctx.matcher.decide_host(&target);
                     if d.verdict == Verdict::Out {
                         if ctx.drop_item(c, Stage::Probe, &format!("{target} (redirect from {})", r.url), &d) {
@@ -1021,7 +1019,6 @@ fn accept_responses(ctx: &Ctx, rs: Vec<httpx::Response>, st: &Mutex<ProbeChunk>,
                         lock(st).redirects.push(target);
                     }
                 }
-            }
         }
         Ok(())
     });
@@ -1274,7 +1271,7 @@ pub async fn run(ctx: Arc<Ctx>, plan: Plan) -> RunState {
                 }
                 c.flush_log();
                 n += 1;
-                if n % 10 == 0 && c.dirty.swap(false, Ordering::Relaxed) {
+                if n.is_multiple_of(10) && c.dirty.swap(false, Ordering::Relaxed) {
                     c.publish();
                 }
             }

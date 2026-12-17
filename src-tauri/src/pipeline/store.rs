@@ -12,6 +12,9 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::Path;
 
+/// One `run` row: profile, state, started, ended, error.
+type RunRow = (String, String, Option<i64>, Option<i64>, Option<String>);
+
 pub struct RunDb {
     pub conn: Connection,
 }
@@ -288,6 +291,7 @@ impl RunDb {
     }
 
     /// Check 3 passed: stores the DNS records and marks the host resolved and in scope.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_resolved(c: &Connection, run: i64, host: &str, root: &str, a: &[IpAddr], aaaa: &[IpAddr], cname: &[String], wildcard: bool) -> rusqlite::Result<()> {
         Self::upsert_subdomain(c, run, host, root, &[], false)?;
         let id: i64 = c.query_row("SELECT id FROM subdomain WHERE host = ?1", [host], |r| r.get(0))?;
@@ -426,7 +430,7 @@ impl RunDb {
 
     /// A stored run, as the Pipeline screen shows it when the run is not in memory.
     pub fn run_view(&self, engagement_id: &str, run: i64, roots: Vec<String>) -> AppResult<Option<RunView>> {
-        let row: Option<(String, String, Option<i64>, Option<i64>, Option<String>)> = self
+        let row: Option<RunRow> = self
             .conn
             .query_row("SELECT profile, state, started_at, ended_at, error FROM run WHERE id = ?1", [run], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))

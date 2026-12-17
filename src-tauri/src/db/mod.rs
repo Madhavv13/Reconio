@@ -80,8 +80,8 @@ pub fn migrate(conn: &mut Connection, migrations: &[&str], backup_dir: Option<&P
         return Ok(());
     }
     let mut saved: Option<PathBuf> = None;
-    if version > 0 {
-        if let Some(dir) = backup_dir {
+    if version > 0
+        && let Some(dir) = backup_dir {
             saved = Some(backup(conn, dir, target).map_err(|e| {
                 AppError::new(
                     ErrorCode::Db,
@@ -89,7 +89,6 @@ pub fn migrate(conn: &mut Connection, migrations: &[&str], backup_dir: Option<&P
                 )
             })?);
         }
-    }
     // IMMEDIATE takes the write lock now, and the version is read again under it: two connections
     // that start together (the active engagement and a run) must not both apply the same migration.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

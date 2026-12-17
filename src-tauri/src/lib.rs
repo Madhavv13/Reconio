@@ -41,12 +41,11 @@ pub fn run() {
             let store = engagements::Store::open(&root).unwrap_or_else(|e| crash::fatal("Reconio could not open its database", &e));
             // ENG-08: reopen the last engagement.
             let mut active = None;
-            if let Some(id) = store.last_engagement()? {
-                if let Ok((e, edb)) = store.open_engagement(&id) {
+            if let Some(id) = store.last_engagement()?
+                && let Ok((e, edb)) = store.open_engagement(&id) {
                     commands::set_title(app.handle(), Some(&e.name));
                     active = Some(edb);
                 }
-            }
             app.manage(AppState { store: Mutex::new(store), active: Mutex::new(active), runs: pipeline::RunManager::new() });
             Ok(())
         })

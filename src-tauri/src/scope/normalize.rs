@@ -25,11 +25,10 @@ fn strip_brackets(s: &str) -> &str {
 }
 
 fn strip_port(authority: &str) -> &str {
-    if authority.starts_with('[') {
-        if let Some(end) = authority.find(']') {
+    if authority.starts_with('[')
+        && let Some(end) = authority.find(']') {
             return &authority[..=end];
         }
-    }
     match authority.rsplit_once(':') {
         Some((h, p)) if !h.contains(':') && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
         _ => authority,
@@ -98,12 +97,11 @@ pub fn normalize_rule(token: &str) -> Result<Normalized, String> {
         return Err("Empty".into());
     }
     // CIDR: address/prefix.
-    if let Some((a, b)) = t.split_once('/') {
-        if let (Ok(ip), Ok(prefix)) = (strip_brackets(a).parse::<IpAddr>(), b.parse::<u8>()) {
+    if let Some((a, b)) = t.split_once('/')
+        && let (Ok(ip), Ok(prefix)) = (strip_brackets(a).parse::<IpAddr>(), b.parse::<u8>()) {
             let net = IpNet::new(ip, prefix).map_err(|_| format!("Prefix /{prefix} is too long for this address"))?;
             return Ok(Normalized { kind: Kind::Cidr, value: net.trunc().to_string(), dropped_path: None });
         }
-    }
     let (host, dropped_path) = split_host(t);
     if host.is_empty() {
         return Err("No host in this line".into());

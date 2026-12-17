@@ -175,14 +175,13 @@ impl RunManager {
 
         let (run_id, profile, plan, loaded) = match spec {
             RunSpec::New(name) => {
-                if let Some(last) = db.last_run_id()? {
-                    if let Some(st @ (RunState::Paused | RunState::Interrupted | RunState::Queued)) = db.run_state(last)? {
+                if let Some(last) = db.last_run_id()?
+                    && let Some(st @ (RunState::Paused | RunState::Interrupted | RunState::Queued)) = db.run_state(last)? {
                         return Err(blocked(format!(
                             "Run {last} is {}. Resume it or stop it before starting a new run.",
                             st.as_str()
                         )));
                     }
-                }
                 let tools = match tools {
                     Some(t) => t,
                     None => verified_tools().await?,
@@ -408,11 +407,10 @@ impl RunManager {
         };
         let probe = db.decide(run, &hosts, &providers, remember)?;
         if let Some((ctx, _)) = self.handle_ctx(&engagement_id) {
-            if remember {
-                if let Ok(cfg) = db.tp_config() {
+            if remember
+                && let Ok(cfg) = db.tp_config() {
                     ctx.set_third_party(cfg);
                 }
-            }
             ctx.say("reconio", super::Level::Info, format!("Third-party decisions applied: {} host{} to probe", probe.len(), if probe.len() == 1 { "" } else { "s" }));
             ctx.release(probe.clone());
             ctx.publish();
@@ -435,7 +433,7 @@ impl RunManager {
         if !db.set_chunk_state_by_seq(run, stage, seq, "failed", "skipped")? {
             return Err(AppError::new(ErrorCode::Invalid, "Only a failed chunk can be skipped."));
         }
-        Ok(db.run_view(engagement_id, run, roots::root_domains(&db.rules()?))?)
+        db.run_view(engagement_id, run, roots::root_domains(&db.rules()?))
     }
 
     /// Quitting Reconio pauses every run, so the next launch can resume it, and waits up to

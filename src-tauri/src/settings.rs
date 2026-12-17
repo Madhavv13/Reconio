@@ -152,6 +152,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn limits_and_resolvers_are_checked() {
         let mut s = Settings::default();
         s.tools.httpx.threads = 301;
@@ -169,6 +170,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn the_resolver_list_has_a_limit() {
         let mut s = Settings::default();
         s.resolvers = (0..=crate::limits::RESOLVERS_MAX).map(|i| format!("10.0.{}.{}", i / 250, i % 250 + 1)).collect();
