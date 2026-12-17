@@ -181,3 +181,18 @@ export type { ThirdPartyInfo } from "./bindings/ThirdPartyInfo";
 export const resultsHost = (subdomainId: number) => call<HostDetail>("results_host", { subdomainId });
 /** Opens a probed URL in the system browser. Rust reads the URL by id and allows only http(s). */
 export const resultsOpenUrl = (httpId: number) => call<void>("results_open_url", { httpId });
+
+// ---------- export (EXP) ----------
+import type { ExportSpec } from "./bindings/ExportSpec";
+import type { ExportPreview } from "./bindings/ExportPreview";
+import type { ExportText } from "./bindings/ExportText";
+import type { ExportSaved } from "./bindings/ExportSaved";
+export type { ExportSpec, ExportPreview, ExportText, ExportSaved };
+export type { ExportPreset } from "./bindings/ExportPreset";
+export type { ExportFormat } from "./bindings/ExportFormat";
+/** EXP-03: the first 50 lines of an export and its size. */
+export const exportPreview = (spec: ExportSpec) => call<ExportPreview>("export_preview", { spec });
+/** EXP-06: the export as text for the clipboard; refused above 50,000 lines. */
+export const exportClipboard = (spec: ExportSpec) => call<ExportText>("export_clipboard", { spec });
+/** EXP-01: Rust asks where to save and writes the file; the webview never sends a path. */
+export const exportWrite = (spec: ExportSpec) => call<ExportSaved>("export_write", { spec });

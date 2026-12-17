@@ -4,7 +4,8 @@ import gsap from "gsap";
 type Props<T extends string> = {
   label: string;
   value: T;
-  options: { value: T; label: string }[];
+  /** A disabled option stays visible but can't be chosen. */
+  options: { value: T; label: string; disabled?: boolean }[];
   onChange: (v: T) => void;
   /** Compact, for panel heads (the log's level filter). */
   size?: "sm";
@@ -32,7 +33,7 @@ export function Segmented<T extends string>({ label, value, options, onChange, s
     <div className="seg" role="group" aria-label={label} ref={root} style={size === "sm" ? { height: "var(--size-control-sm)" } : undefined}>
       <span className="seg-thumb" ref={thumb} />
       {options.map((o) => (
-        <button key={o.value} type="button" aria-pressed={o.value === value} onClick={() => onChange(o.value)} style={size === "sm" ? { height: 20, fontSize: 12 } : undefined}>
+        <button key={o.value} type="button" aria-pressed={o.value === value} disabled={o.disabled} onClick={() => onChange(o.value)} style={size === "sm" ? { height: 20, fontSize: 12 } : undefined}>
           {o.label}
         </button>
       ))}

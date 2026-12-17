@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
-import { Activity, Ban, Briefcase, Globe, List, Network, Settings as SettingsIcon, Shield } from "lucide-react";
+import { Activity, Ban, Briefcase, Download, Globe, List, Network, Settings as SettingsIcon, Shield } from "lucide-react";
 import { Sidebar, type NavItem } from "./shell/Sidebar";
 import { Screen } from "./shell/Screen";
 import { ErrorBoundary } from "./shell/ErrorBoundary";
@@ -13,7 +13,8 @@ import { RunDetailsScreen } from "./screens/run-details/RunDetails";
 import { DroppedScreen } from "./screens/dropped/Dropped";
 import { ThirdPartyScreen } from "./screens/third-party/ThirdParty";
 import { ResultsScreen } from "./screens/results/Results";
-import { isActiveRun, onboardingDone, resultsCounts, type ResultCounts, type RunView } from "./ipc";
+import { ExportScreen } from "./screens/export/ExportScreen";
+import { isActiveRun, onboardingDone, resultsCounts, type ExportPreset, type ResultCounts, type RunView, type View } from "./ipc";
 import { Onboarding } from "./screens/onboarding/Onboarding";
 import { NewEngagement } from "./screens/engagement-new/NewEngagement";
 import { ScopeScreen } from "./screens/scope/ScopeScreen";
@@ -21,7 +22,8 @@ import { EngagementSettings } from "./screens/engagement-settings/EngagementSett
 import { Settings } from "./screens/settings/Settings";
 import { fmt } from "./ui/format";
 
-type ScreenId = "pipeline" | "run-details" | "third-party" | "subdomains" | "resolved" | "live" | "dropped" | "scope" | "engagement" | "settings" | "new";
+type ScreenId = "pipeline" | "run-details" | "third-party" | "subdomains" | "resolved" | "live" | "dropped" | "scope" | "export" | "engagement" | "settings" | "new";
+const RESULT_VIEWS: ScreenId[] = ["subdomains", "resolved", "live"];
 /** Screens that belong to a sidebar item without being one. */
 const NAV_OF: Partial<Record<ScreenId, ScreenId>> = { "run-details": "pipeline", "third-party": "pipeline" };
 
@@ -66,6 +68,14 @@ function Shell() {
     setTpRemembered(remembered);
     setScreen("third-party");
   };
+  // The Export screen starts from what opened it: a preset from the palette, or the results view
+  // the user was on. `n` changes on every opening, so it starts afresh even when already open.
+  const [exportStart, setExportStart] = useState<{ n: number; preset?: ExportPreset; view?: View }>({ n: 0 });
+  const openExport = (preset?: ExportPreset) => {
+    setPickedRun(null);
+    setExportStart((s) => ({ n: s.n + 1, preset, view: RESULT_VIEWS.includes(screen) ? (screen as View) : undefined }));
+    setScreen("export");
+  };
   const engagementId = active?.engagement.id;
   useEffect(() => setPickedRun(null), [engagementId]);
 
@@ -79,6 +89,8 @@ function Shell() {
     { id: "go.dropped", group: "Go to", label: "Dropped by scope", keys: "G D", enabled: hasEngagement, run: go("dropped") },
     { id: "go.scope", group: "Go to", label: "Scope", keys: "G P", enabled: hasEngagement, run: go("scope") },
     { id: "go.pipeline", group: "Go to", label: "Pipeline", enabled: hasEngagement, run: go("pipeline") },
+    { id: "export.urls", group: "Export", label: "Export URL list", keywords: "save copy live hosts txt", enabled: hasEngagement, run: () => openExport("urls") },
+    { id: "export.nuclei", group: "Export", label: "Export Nuclei-ready URL list", keywords: "save copy live hosts txt", enabled: hasEngagement, run: () => openExport("nuclei") },
     { id: "go.engagement", group: "Go to", label: "Engagement settings", enabled: hasEngagement, run: go("engagement") },
     { id: "settings.open", group: "Settings", label: "Open settings", keys: "Ctrl+,", run: go("settings") },
     { id: "engagement.new", group: "Engagements", label: "New engagement", run: go("new") },
@@ -112,7 +124,7 @@ function Shell() {
   const current: ScreenId = noEngagement && screen !== "settings" ? "new" : screen;
 
   const running = isActiveRun(run);
-  // Sidebar as in the mockups. Export joins it in Module 4.
+  // Sidebar as in the mockups.
   const nav: NavItem[] = noEngagement
     ? []
     : [
@@ -128,6 +140,7 @@ function Shell() {
         },
         { group: "Engagement" },
         { id: "scope", label: "Scope", icon: Shield, count: active ? fmt(active.rule_count) : undefined, countLabel: active?.rule_count === 1 ? "rule" : "rules" },
+        { id: "export", label: "Export", icon: Download },
         { id: "engagement", label: "Engagement settings", icon: Briefcase },
       ];
   const bottom: NavItem[] = [{ id: "settings", label: "Settings", icon: SettingsIcon }];
@@ -158,6 +171,7 @@ function Shell() {
     live: () => <ResultsScreen view="live" onPipeline={() => setScreen("pipeline")} onView={setScreen} />,
     dropped: () => <DroppedScreen runId={pickedRun} onRun={setPickedRun} onEditScope={() => setScreen("scope")} />,
     scope: () => <ScopeScreen />,
+    export: () => <ExportScreen key={exportStart.n} preset={exportStart.preset} view={exportStart.view} onView={setScreen} />,
     engagement: () => <EngagementSettings onManageThirdParty={() => openThirdParty(true)} />,
     settings: () => <Settings />,
   };
@@ -169,7 +183,11 @@ function Shell() {
           items={nav}
           bottom={bottom}
           current={NAV_OF[current] ?? current}
-          onSelect={(id) => { setPickedRun(null); setScreen(id as ScreenId); }}
+          onSelect={(id) => {
+            if (id === "export") return openExport();
+            setPickedRun(null);
+            setScreen(id as ScreenId);
+          }}
           onNewEngagement={() => setScreen("new")}
         />
       </div>

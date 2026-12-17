@@ -100,6 +100,8 @@ a{color:inherit;text-decoration:none}
 
 /* export preview */
 .preview{max-height:420px;overflow:auto;white-space:pre;margin:0}
+.seg button:disabled{color:var(--text-off);cursor:not-allowed}
+.seg button:disabled:hover{color:var(--text-off)}
 
 
 @media (max-width:1100px){.cols,.cols-side{grid-template-columns:minmax(0,1fr)}.stage-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
