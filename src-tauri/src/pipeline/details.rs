@@ -1,8 +1,9 @@
 //! Run details (RUN-11) and the Dropped by scope list (SCOPE-05): read-only views of a stored run.
 
 use super::store::RunDb;
-use super::{RunSummary, Stage};
+use super::{Profile, RunSummary, Stage};
 use crate::error::AppResult;
+use crate::program::CapsView;
 use crate::tools::Tool;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,8 @@ pub struct RunDetails {
     pub chunks: Vec<ChunkRow>,
     /// The profile saved with the run, pretty-printed (RUN-02).
     pub profile_json: String,
+    /// The program caps and headers the run used (ENG-10), or None.
+    pub caps: Option<CapsView>,
 }
 
 /// One item dropped by a scope check (SCOPE-05).
@@ -103,6 +106,13 @@ pub fn reason_text(stage: Stage, reason: &str, value: &str) -> String {
     }
 }
 
+/// The command as shown to the user: an argument with a space (a program header such as
+/// `X-Bug-Bounty: handle`) is in double quotes so the line reads as it was run.
+fn command_line(tool: Tool, args: &[String]) -> String {
+    let words: Vec<String> = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect();
+    format!("{} {}", tool.name(), words.join(" "))
+}
+
 impl RunDb {
     pub fn details(&self, run: i64) -> AppResult<Option<RunDetails>> {
         let Some(summary) = self.history()?.into_iter().find(|r| r.run_id == run) else { return Ok(None) };
@@ -118,7 +128,7 @@ impl RunDb {
                     continue;
                 }
                 tools.push(ToolRow { stage, tool: stage.tool(), version: version.clone() });
-                args.push(StageArgs { stage, tool: stage.tool(), command: format!("{} {}", stage.tool().name(), list.join(" ")) });
+                args.push(StageArgs { stage, tool: stage.tool(), command: command_line(stage.tool(), &list) });
             }
         }
         let mut chunks = Vec::new();
@@ -145,10 +155,11 @@ impl RunDb {
             }
         }
         let profile = self.profile_json(run)?;
+        let caps = Profile::caps_of(&profile);
         let profile_json = serde_json::from_str::<serde_json::Value>(&profile)
             .and_then(|v| serde_json::to_string_pretty(&v))
             .unwrap_or(profile);
-        Ok(Some(RunDetails { run: summary, tools, args, chunks, profile_json }))
+        Ok(Some(RunDetails { run: summary, tools, args, chunks, profile_json, caps }))
     }
 
     pub fn set_chunk_out(&self, run: i64, stage: Stage, seq: u32, n: u32) -> AppResult<()> {

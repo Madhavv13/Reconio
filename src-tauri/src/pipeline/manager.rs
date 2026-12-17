@@ -8,6 +8,7 @@ use super::resume::{self, Plan};
 use super::store::RunDb;
 use super::{Events, Profile, ProfileName, RunState, RunView, Stage};
 use crate::error::{AppError, AppResult, ErrorCode};
+use crate::program::ProgramRules;
 use crate::scope::{roots, Matcher};
 use crate::settings::Settings;
 use crate::tools::{self, ToolState};
@@ -183,11 +184,15 @@ impl RunManager {
                         )));
                     }
                 }
+                // ENG-10: the program's caps and headers are read now and saved with the run, so
+                // Resume sends the same values. A header that needs {handle} blocks the run.
+                let program = ProgramRules::resolve(&crate::program::load(&db.conn)?).map_err(blocked)?;
                 let tools = match tools {
                     Some(t) => t,
                     None => verified_tools().await?,
                 };
-                let profile = Profile::build(name, &settings);
+                let mut profile = Profile::build(name, &settings);
+                profile.program = program;
                 let json = serde_json::to_string(&profile).map_err(|e| AppError::new(ErrorCode::Invalid, e.to_string()))?;
                 let run_id = db.create_run(&json, RunState::Queued)?;
                 let plan = Plan::fresh(&roots);

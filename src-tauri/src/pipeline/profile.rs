@@ -1,6 +1,7 @@
 //! Run profiles (RUN-02). A profile is a versioned JSON document saved with every run, so each
 //! run's configuration can be reproduced. Limits come from Settings → Tools (§11.5).
 
+use crate::program::{CapsView, ProgramRules};
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -87,6 +88,11 @@ pub struct Profile {
     pub probe: ProbeCfg,
     pub chunk: ChunkCfg,
     pub resolvers: Vec<String>,
+    /// The engagement's program caps and headers when the run started (ENG-10). Saved here so
+    /// Resume sends the same values and run details can list them. Runs saved before schema v3
+    /// have none.
+    #[serde(default)]
+    pub program: ProgramRules,
 }
 
 impl Profile {
@@ -122,7 +128,19 @@ impl Profile {
             },
             chunk: ChunkCfg { resolve_size: 1000, probe_size: 100, wait_s: 2, parallel: s.performance.chunks_per_stage },
             resolvers: s.resolvers.clone(),
+            program: ProgramRules::default(),
         }
+    }
+
+    /// What the pipeline bar and run details say about the program caps. None when there are none,
+    /// or when nothing is probed: the caps change only the probe stage (§11.2).
+    pub fn caps(&self) -> Option<CapsView> {
+        self.probe.enabled.then(|| self.program.caps(self.probe.rate)).flatten()
+    }
+
+    /// `caps` of a profile saved with a run.
+    pub fn caps_of(saved: &str) -> Option<CapsView> {
+        serde_json::from_str::<Profile>(saved).ok()?.caps()
     }
 
     pub fn ports(&self) -> String {

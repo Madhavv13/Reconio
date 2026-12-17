@@ -22,15 +22,22 @@ pub fn supports(version: &str) -> bool {
     super::in_range(version, MIN, MAX)
 }
 
+/// The program's rate cap lowers the profile's rate (`-rl`, or `-rlm` for a per-minute cap) and each
+/// of its headers is one `-H` argument followed by one `Name: value` argument, so a value is never
+/// parsed as a flag or by a shell (ENG-10). The names and values were checked when they were saved.
 pub fn args(p: &Profile) -> Vec<String> {
-    vec![
-        "-silent".into(), "-json".into(), "-probe".into(), "-sc".into(), "-title".into(), "-server".into(),
-        "-td".into(), "-ct".into(), "-cl".into(), "-rt".into(), "-ip".into(), "-cdn".into(), "-location".into(),
-        "-ob".into(), "-p".into(), p.ports(), "-r".into(), p.resolvers.join(","),
-        "-t".into(), p.probe.threads.to_string(),
-        "-rl".into(), p.probe.rate.to_string(),
-        "-timeout".into(), p.probe.timeout.to_string(),
+    let mut a: Vec<String> = [
+        "-silent", "-json", "-probe", "-sc", "-title", "-server", "-td", "-ct", "-cl", "-rt", "-ip", "-cdn", "-location", "-ob", "-p",
     ]
+    .map(String::from)
+    .into();
+    a.extend([p.ports(), "-r".into(), p.resolvers.join(","), "-t".into(), p.probe.threads.to_string()]);
+    a.extend(p.program.rate(p.probe.rate).flags());
+    a.extend(["-timeout".into(), p.probe.timeout.to_string()]);
+    for h in &p.program.headers {
+        a.extend(["-H".into(), format!("{}: {}", h.name, h.value)]);
+    }
+    a
 }
 
 pub fn display_args(p: &Profile) -> Vec<String> {
@@ -177,6 +184,7 @@ pub fn parse(line: &str, stats: &mut ParseStats) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::{Header, ProgramProfile, ProgramRules, RateUnit};
 
     fn all(text: &str) -> (Vec<Response>, ParseStats) {
         let mut st = ParseStats::default();
@@ -226,6 +234,79 @@ mod tests {
         assert_eq!(location_host("//cdn.example/x"), None);
         assert_eq!(parse_ms("150.0639ms"), Some(150));
         assert_eq!(parse_ms("1.5s"), Some(1500));
+    }
+
+    /// Thorough (httpx 100/s) with the program's rules, resolved as a run does when it starts.
+    fn with_program(cap: Option<u32>, unit: RateUnit, handle: Option<&str>, ua: Option<&str>, headers: &[(&str, &str)]) -> Profile {
+        let mut p = Profile::build(crate::pipeline::ProfileName::Thorough, &crate::settings::Settings::default());
+        assert_eq!(p.probe.rate, 100);
+        let input = ProgramProfile {
+            handle: handle.map(Into::into),
+            rate_cap: cap,
+            rate_unit: unit,
+            user_agent: ua.map(Into::into),
+            headers: headers.iter().map(|(n, v)| Header { name: n.to_string(), value: v.to_string() }).collect(),
+            ..Default::default()
+        };
+        p.program = ProgramRules::resolve(&input).unwrap();
+        p
+    }
+
+    fn pair<'a>(a: &'a [String], flag: &str) -> Vec<&'a str> {
+        a.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect()
+    }
+
+    #[test]
+    fn a_per_second_cap_below_the_profile_gives_rl_with_the_cap() {
+        let a = args(&with_program(Some(10), RateUnit::Second, None, None, &[]));
+        assert_eq!(pair(&a, "-rl"), ["10"], "cap 10 and Thorough 100 give -rl 10");
+        assert!(!a.contains(&"-rlm".to_string()));
+    }
+
+    #[test]
+    fn a_cap_above_the_profile_changes_nothing() {
+        let capped = args(&with_program(Some(500), RateUnit::Second, None, None, &[]));
+        let plain = args(&Profile::build(crate::pipeline::ProfileName::Thorough, &crate::settings::Settings::default()));
+        assert_eq!(capped, plain, "arguments are identical to a run with no program rules");
+        assert_eq!(pair(&capped, "-rl"), ["100"]);
+    }
+
+    #[test]
+    fn a_per_minute_cap_gives_rlm_and_no_conflicting_rl() {
+        let a = args(&with_program(Some(30), RateUnit::Minute, None, None, &[]));
+        assert_eq!(pair(&a, "-rlm"), ["30"]);
+        assert!(!a.contains(&"-rl".to_string()), "{a:?}");
+        // 6,000 a minute is 100 a second: not lower than the profile, so the profile's -rl stays.
+        let high = args(&with_program(Some(6_000), RateUnit::Minute, None, None, &[]));
+        assert_eq!(pair(&high, "-rl"), ["100"]);
+        assert!(!high.contains(&"-rlm".to_string()));
+    }
+
+    #[test]
+    fn each_header_is_one_h_argument_with_the_handle_replaced() {
+        let p = with_program(None, RateUnit::Second, Some("pentester"), None, &[("X-Intigriti-Username", "{handle}"), ("X-Bug-Bounty", "h1-{handle}")]);
+        let a = args(&p);
+        assert_eq!(pair(&a, "-H"), ["X-Intigriti-Username: pentester", "X-Bug-Bounty: h1-pentester"]);
+        // Name and value travel together as one argument, right after -H, so a value is never a flag.
+        let i = a.iter().position(|x| x == "-H").unwrap();
+        assert_eq!(a[i + 1], "X-Intigriti-Username: pentester");
+        assert_eq!(a.iter().filter(|x| x.as_str() == "-H").count(), 2);
+        assert!(!a.iter().any(|x| x.contains("{handle}")));
+    }
+
+    #[test]
+    fn the_user_agent_is_sent_as_a_header() {
+        let a = args(&with_program(None, RateUnit::Second, Some("me"), Some("Infomaniak-YWH-Bugbounty/{handle}"), &[("X-A", "1")]));
+        assert_eq!(pair(&a, "-H"), ["User-Agent: Infomaniak-YWH-Bugbounty/me", "X-A: 1"]);
+    }
+
+    #[test]
+    fn a_header_value_that_looks_like_a_flag_stays_one_argument() {
+        // The supervisor refuses update and proxy flags in any argument (RUN-14). A header travels
+        // as "Name: value", so it starts with a name and can never be one of those flags.
+        let a = args(&with_program(None, RateUnit::Second, None, None, &[("X-A", "-proxy http://evil.example"), ("X-B", "-up")]));
+        assert_eq!(pair(&a, "-H"), ["X-A: -proxy http://evil.example", "X-B: -up"]);
+        assert!(crate::supervisor::final_args(&a).is_ok());
     }
 
     #[test]

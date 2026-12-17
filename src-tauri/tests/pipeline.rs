@@ -5,7 +5,9 @@ use reconio_lib::engagements::{NewEngagement, Store};
 use reconio_lib::pipeline::log::LogLine;
 use reconio_lib::pipeline::manager::StartRequest;
 use reconio_lib::pipeline::orchestrator::ToolSet;
+use reconio_lib::error::ErrorCode;
 use reconio_lib::pipeline::{Events, ProfileName, RunManager, RunState, RunView, Stage};
+use reconio_lib::program::{self, Header, ProgramProfile, RateUnit};
 use reconio_lib::settings::Settings;
 use reconio_lib::tools::Tool;
 use rusqlite::Connection;
@@ -231,6 +233,84 @@ async fn a_run_cannot_start_without_a_root_domain() {
     let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
     let e = m.start(req, Arc::new(Collect::default())).await.unwrap_err();
     assert!(e.message.contains("No root domain"), "{}", e.message);
+}
+
+fn set_program(eng: &Eng, p: &ProgramProfile) {
+    let saved = program::set(&mut db(eng), p).unwrap();
+    assert!(saved.issues.is_empty(), "{:?}", saved.issues);
+}
+
+fn header(name: &str, value: &str) -> Header {
+    Header { name: name.into(), value: value.into() }
+}
+
+fn run_db(eng: &Eng) -> reconio_lib::pipeline::store::RunDb {
+    reconio_lib::pipeline::store::RunDb::open(&eng.folder).unwrap()
+}
+
+/// ENG-10: a header with `{handle}` and no handle blocks the run, and it says which header.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_is_blocked_when_a_program_header_needs_a_handle() {
+    let eng = engagement("acme.example", "");
+    set_program(&eng, &ProgramProfile { headers: vec![header("X-Bug-Bounty", "{handle}")], ..Default::default() });
+    let m = RunManager::new();
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
+    let e = m.start(req, Arc::new(Collect::default())).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RunBlocked);
+    assert!(e.message.contains("X-Bug-Bounty") && e.message.contains("handle"), "{}", e.message);
+    assert_eq!(count(&db(&eng), "SELECT COUNT(*) FROM run"), 0, "no run was created");
+}
+
+/// ENG-10 and RUN-11: the cap and headers reach the saved arguments, the run view and the run details.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_caps_and_headers_are_applied_and_listed() {
+    let eng = engagement("acme.example", "");
+    set_program(
+        &eng,
+        &ProgramProfile {
+            handle: Some("h1-pentester".into()),
+            rate_cap: Some(10),
+            rate_unit: RateUnit::Second,
+            headers: vec![header("X-Bug-Bounty", "{handle}")],
+            ..Default::default()
+        },
+    );
+    let (m, ev, started) = run(&eng, ProfileName::Default).await;
+    assert_eq!(started.caps.as_ref().unwrap().line, "httpx 10/s \u{b7} 1 header");
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    let c = db(&eng);
+    assert_eq!(state_of(&c), "completed");
+
+    let args: String = c.query_row("SELECT args FROM run_stage WHERE stage = 'probe'", [], |r| r.get(0)).unwrap();
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    let at = args.iter().position(|a| a == "-rl").expect("-rl");
+    assert_eq!(args[at + 1], "10", "the cap is lower than the profile rate");
+    let h = args.iter().position(|a| a == "-H").expect("-H");
+    assert_eq!(args[h + 1], "X-Bug-Bounty: h1-pentester");
+    assert!(ev.lines.lock().unwrap().iter().any(|l| l.msg.contains("Program caps applied: httpx 10/s")));
+    assert_eq!(ev.states.lock().unwrap().last().unwrap().caps.as_ref().unwrap().line, "httpx 10/s \u{b7} 1 header");
+
+    let d = run_db(&eng).details(started.run_id).unwrap().unwrap();
+    let caps = d.caps.unwrap();
+    assert_eq!(caps.rate, "10/s");
+    assert_eq!(caps.headers, vec![header("X-Bug-Bounty", "h1-pentester")]);
+    assert!(d.args.iter().any(|a| a.command.contains("-H \"X-Bug-Bounty: h1-pentester\"")), "{:?}", d.args);
+    // A later change to the program does not alter this run's record.
+    set_program(&eng, &ProgramProfile::default());
+    let again = run_db(&eng).details(started.run_id).unwrap().unwrap();
+    assert_eq!(again.caps.unwrap().line, "httpx 10/s \u{b7} 1 header");
+}
+
+/// Without program data nothing is added and no caps line is shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_without_a_program_has_no_caps() {
+    let eng = engagement("acme.example", "");
+    let (m, _, started) = run(&eng, ProfileName::Default).await;
+    assert!(started.caps.is_none());
+    wait_done(&m, &eng.id, Duration::from_secs(30)).await;
+    let args: String = db(&eng).query_row("SELECT args FROM run_stage WHERE stage = 'probe'", [], |r| r.get(0)).unwrap();
+    assert!(!args.contains("\"-H\""), "{args}");
+    assert!(run_db(&eng).details(started.run_id).unwrap().unwrap().caps.is_none());
 }
 
 /// Runs the real pinned tools with the exact arguments Reconio builds. Opt-in, because it uses

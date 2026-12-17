@@ -192,6 +192,7 @@ impl Ctx {
             held: 0,
             failed_chunks: Vec::new(),
             pending_chunks: Vec::new(),
+            caps: profile.caps(),
         };
         Ctx {
             engagement_id,
@@ -1255,6 +1256,9 @@ pub async fn run(ctx: Arc<Ctx>, plan: Plan) -> RunState {
             Level::Info,
             format!("Run {} started with the {} profile. Root domains: {}", ctx.run_id, ctx.profile.name.label(), ctx.roots.join(", ")),
         );
+    }
+    if let Some(caps) = ctx.profile.caps() {
+        ctx.say("reconio", Level::Info, format!("Program caps applied: {}", caps.line));
     }
 
     // Log lines reach the UI every 50 ms (NFR-P4); the run state every 500 ms when it changed.

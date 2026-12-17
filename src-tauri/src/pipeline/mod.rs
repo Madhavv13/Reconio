@@ -229,6 +229,8 @@ pub struct RunView {
     pub failed_chunks: Vec<ChunkRef>,
     /// Unfinished chunks per stage: what Resume runs (RUN-06, RUN-07).
     pub pending_chunks: Vec<ChunkCount>,
+    /// The program caps and headers this run follows, for the pipeline bar (ENG-10).
+    pub caps: Option<crate::program::CapsView>,
 }
 
 /// One chunk, as the failed-chunk banner and run details show it.

@@ -3,7 +3,7 @@
 //! Every write deduplicates by natural key with `ON CONFLICT DO UPDATE`, so a retried or
 //! resumed chunk never doubles a row (RUN-06).
 
-use super::{ChunkCount, ChunkRef, ProfileName, RunState, RunSummary, RunView, Stage, StageState, StageView, StatusClasses};
+use super::{ChunkCount, ChunkRef, Profile, ProfileName, RunState, RunSummary, RunView, Stage, StageState, StageView, StatusClasses};
 use crate::db::{self, ENGAGEMENT_MIGRATIONS};
 use crate::error::AppResult;
 use crate::scope::Rule;
@@ -446,6 +446,7 @@ impl RunDb {
             held: self.held_count(run)?,
             failed_chunks: failed,
             pending_chunks: pending,
+            caps: Profile::caps_of(&profile),
         }))
     }
 
