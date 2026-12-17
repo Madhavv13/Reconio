@@ -7,6 +7,7 @@ import { EngagementProvider, useEngagement } from "./state/engagement";
 import { RunProvider, useRun } from "./state/run";
 import { CommandsProvider, useCommands, type Command } from "./state/commands";
 import { PipelineBar } from "./shell/PipelineBar";
+import { IntegrityBanner } from "./shell/IntegrityBanner";
 import { PipelineScreen } from "./screens/pipeline/PipelineScreen";
 import { InterruptedDialog } from "./screens/pipeline/RunBanners";
 import { RunDetailsScreen } from "./screens/run-details/RunDetails";
@@ -173,7 +174,9 @@ function Shell() {
           onNewEngagement={() => setScreen("new")}
         />
       </div>
-      <main className="app-main">
+      <main className={active?.integrity && current !== "settings" && current !== "new" ? "app-main has-banner" : "app-main"}>
+        {/* NFR-R3: a database that failed its check opens read-only; every engagement screen says so. */}
+        {current !== "settings" && current !== "new" && <IntegrityBanner />}
         <div className={running && current !== "new" ? "content" : "content no-pipe"}>
           <ErrorBoundary key={current}>{screens[current]()}</ErrorBoundary>
           {running && current !== "new" && <PipelineBar onDropped={() => { setPickedRun(null); setScreen("dropped"); }} onThirdParty={() => openThirdParty(false)} />}

@@ -49,14 +49,14 @@ pub async fn third_party_decide(
     for p in &providers {
         limits::text_chars("A provider", &p.provider, limits::HOST_MAX)?;
     }
-    let (id, folder) = state.active_folder()?;
+    let (id, folder) = state.writable_folder()?;
     let settings = state.store().settings()?;
     state.runs.decide(id, folder, settings, None, hosts, providers, remember, Arc::new(WindowEvents(app))).await
 }
 
 #[tauri::command]
 pub fn third_party_forget(state: State<'_, AppState>, id: i64) -> Result<()> {
-    let (_, folder) = state.active_folder()?;
+    let (_, folder) = state.writable_folder()?;
     RunDb::open(&folder)?.forget(id)
 }
 
@@ -69,7 +69,7 @@ pub fn third_party_policy_get(state: State<'_, AppState>) -> Result<TpPolicy> {
 /// Applies from the next run; a run going on keeps the policy it started with.
 #[tauri::command]
 pub fn third_party_policy_set(state: State<'_, AppState>, policy: TpPolicy) -> Result<TpPolicy> {
-    let (_, folder) = state.active_folder()?;
+    let (_, folder) = state.writable_folder()?;
     let db = RunDb::open(&folder)?;
     db.set_tp_policy(policy)?;
     db.tp_policy()

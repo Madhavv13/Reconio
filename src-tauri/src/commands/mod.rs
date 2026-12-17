@@ -30,6 +30,15 @@ impl AppState {
     pub fn active(&self) -> MutexGuard<'_, Option<EngagementDb>> {
         self.active.lock().unwrap_or_else(|p| p.into_inner())
     }
+    /// Like `active_folder`, for a command that changes data: refused while the engagement is
+    /// open read-only after a failed integrity check (NFR-R3).
+    pub fn writable_folder(&self) -> AppResult<(String, std::path::PathBuf)> {
+        let found = self.active_folder()?;
+        if self.active().as_ref().is_some_and(|e| e.integrity().is_some()) {
+            return Err(read_only());
+        }
+        Ok(found)
+    }
     /// The open engagement's id and folder.
     pub fn active_folder(&self) -> AppResult<(String, std::path::PathBuf)> {
         let store = self.store();
@@ -41,6 +50,13 @@ impl AppState {
 
 pub fn no_engagement() -> AppError {
     AppError::new(ErrorCode::NoEngagement, "Open or create an engagement first.")
+}
+
+pub fn read_only() -> AppError {
+    AppError::new(
+        ErrorCode::ReadOnly,
+        "This engagement is open read-only because its database failed an integrity check. Results can be viewed, but nothing can be changed. See the notice at the top of the window.",
+    )
 }
 
 /// ENG-02: the window title is `<engagement> — Reconio`.

@@ -17,6 +17,8 @@ pub enum ErrorCode {
     /// ENG-03: adding in-scope rules needs the authorization confirmed again.
     AttestationRequired,
     ConfirmMismatch,
+    /// The engagement's database failed its integrity check and is open read-only (NFR-R3).
+    ReadOnly,
     /// Something the webview sent is larger than the core accepts (`limits`).
     TooLarge,
     /// A run cannot start: scope check 1, the tool check, or a run already active (SCOPE-08).
@@ -48,6 +50,14 @@ impl std::error::Error for AppError {}
 
 impl From<rusqlite::Error> for AppError {
     fn from(e: rusqlite::Error) -> Self {
+        if let rusqlite::Error::SqliteFailure(f, _) = &e {
+            if f.code == rusqlite::ErrorCode::ReadOnly {
+                return AppError::new(
+                    ErrorCode::ReadOnly,
+                    "This engagement is open read-only because its database failed an integrity check, so nothing can be changed. See the notice at the top of the window for how to recover.",
+                );
+            }
+        }
         AppError::new(ErrorCode::Db, format!("Database error: {e}"))
     }
 }

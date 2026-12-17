@@ -32,7 +32,7 @@ pub fn run_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileView>> {
 
 #[tauri::command]
 pub async fn run_start(app: AppHandle, state: State<'_, AppState>, profile: ProfileName) -> Result<RunView> {
-    let (engagement_id, folder) = state.active_folder()?;
+    let (engagement_id, folder) = state.writable_folder()?;
     let settings = state.store().settings()?;
     let req = StartRequest { engagement_id, folder, settings, profile, tools: None };
     state.runs.start(req, Arc::new(WindowEvents(app))).await
@@ -41,7 +41,7 @@ pub async fn run_start(app: AppHandle, state: State<'_, AppState>, profile: Prof
 /// RUN-05: Stop. For a paused or interrupted run this is "Discard the rest".
 #[tauri::command]
 pub fn run_stop(state: State<'_, AppState>) -> Result<Option<RunView>> {
-    let (id, folder) = state.active_folder()?;
+    let (id, folder) = state.writable_folder()?;
     state.runs.stop(&id, &folder)
 }
 
@@ -55,7 +55,7 @@ pub fn run_pause(state: State<'_, AppState>) -> Result<RunView> {
 /// RUN-06, RUN-07: Resume a paused or interrupted run. Only unfinished chunks run.
 #[tauri::command]
 pub async fn run_resume(app: AppHandle, state: State<'_, AppState>, run_id: i64) -> Result<RunView> {
-    let (id, folder) = state.active_folder()?;
+    let (id, folder) = state.writable_folder()?;
     let settings = state.store().settings()?;
     state.runs.resume(id, folder, settings, None, run_id, Arc::new(WindowEvents(app))).await
 }
@@ -63,7 +63,7 @@ pub async fn run_resume(app: AppHandle, state: State<'_, AppState>, run_id: i64)
 /// RUN-09: Retry a failed chunk.
 #[tauri::command]
 pub async fn run_chunk_retry(app: AppHandle, state: State<'_, AppState>, stage: Stage, seq: u32) -> Result<Option<RunView>> {
-    let (id, folder) = state.active_folder()?;
+    let (id, folder) = state.writable_folder()?;
     let settings = state.store().settings()?;
     state.runs.retry_chunk(id, folder, settings, None, stage, seq, Arc::new(WindowEvents(app))).await
 }
@@ -71,7 +71,7 @@ pub async fn run_chunk_retry(app: AppHandle, state: State<'_, AppState>, stage: 
 /// RUN-09: Skip a failed chunk.
 #[tauri::command]
 pub fn run_chunk_skip(state: State<'_, AppState>, stage: Stage, seq: u32) -> Result<Option<RunView>> {
-    let (id, folder) = state.active_folder()?;
+    let (id, folder) = state.writable_folder()?;
     state.runs.skip_chunk(&id, &folder, stage, seq)
 }
 
@@ -83,7 +83,10 @@ pub fn run_current(state: State<'_, AppState>) -> Result<Option<RunView>> {
     if let Some(v) = state.runs.view(&id) {
         return Ok(Some(v));
     }
-    state.runs.recover_once(&id, &folder)?;
+    // A read-only engagement is not changed, so a run left over from a crash is shown as it is.
+    if !crate::db::is_read_only(&folder) {
+        state.runs.recover_once(&id, &folder)?;
+    }
     let db = RunDb::open(&folder)?;
     let Some(run) = db.last_run_id()? else { return Ok(None) };
     let roots = roots::root_domains(&db.rules()?);

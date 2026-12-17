@@ -47,8 +47,28 @@ pub fn fatal(context: &str, error: &dyn std::fmt::Display) -> ! {
         let _ = append(&dir.join(FILE), &entry);
     }
     eprintln!("Reconio {context}: {error}");
+    show_message(&format!("{context}.
+
+{error}
+
+Nothing was deleted. If this keeps happening, keep the data folder as it is and report the problem."));
     std::process::exit(1)
 }
+
+/// A message box, for a failure before the window exists. The text stays on this machine.
+#[cfg(windows)]
+fn show_message(text: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    // SAFETY: both strings are NUL-terminated and outlive the call; a null owner window is allowed.
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Reconio").as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_message(_text: &str) {}
 
 /// A panic message, and whether it was a fixed literal (safe as written) or built at run time.
 pub enum Payload<'a> {

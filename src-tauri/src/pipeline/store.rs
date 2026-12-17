@@ -41,6 +41,10 @@ fn u(n: i64) -> u32 {
 
 impl RunDb {
     pub fn open(engagement_folder: &Path) -> AppResult<RunDb> {
+        // An engagement that failed its integrity check is read-only everywhere (NFR-R3).
+        if db::is_read_only(engagement_folder) {
+            return Ok(RunDb { conn: db::open_read_only(&engagement_folder.join("engagement.db"))? });
+        }
         let mut conn = db::open(&engagement_folder.join("engagement.db"))?;
         db::migrate(&mut conn, ENGAGEMENT_MIGRATIONS, Some(&engagement_folder.join("backups")))?;
         Ok(RunDb { conn })

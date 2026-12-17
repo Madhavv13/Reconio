@@ -238,6 +238,10 @@ function activeView(): ActiveEngagement | null {
     folder: `C:\\Users\\pentester\\AppData\\Roaming\\Reconio\\engagements\\${e.id}`,
     size_bytes: 196608,
     rule_count: st.rules[e.id]?.length ?? 0,
+    // ?integrity=damaged: the engagement failed its integrity check and is open read-only (NFR-R3).
+    integrity: new URLSearchParams(location.search).get("integrity") === "damaged"
+      ? { detail: "Tree 4 page 11 cell 3: invalid page number 902", backups: 1 }
+      : null,
   };
 }
 

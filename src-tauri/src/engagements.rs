@@ -272,18 +272,88 @@ pub fn folder_size(path: &Path) -> u64 {
         .sum()
 }
 
+/// Written while an engagement is open and removed when it is closed, so a file left behind
+/// means Reconio ended without closing it (a crash, a kill, a power cut). NFR-R3.
+pub const OPEN_MARKER: &str = "engagement.open";
+
+/// Why an engagement opened read-only (NFR-R3).
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct Integrity {
+    /// The first problem SQLite's `quick_check` reported.
+    pub detail: String,
+    /// Copies in the engagement's `backups` folder that a restore could use.
+    pub backups: u32,
+}
+
+fn count_backups(folder: &Path) -> u32 {
+    std::fs::read_dir(folder.join("backups"))
+        .map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "db")).count() as u32)
+        .unwrap_or(0)
+}
+
 /// One engagement's database. Only one is open for writing at a time (§9.2).
 pub struct EngagementDb {
     pub id: String,
     conn: Connection,
+    folder: PathBuf,
+    integrity: Option<Integrity>,
+}
+
+impl Drop for EngagementDb {
+    fn drop(&mut self) {
+        // A damaged engagement keeps its marker, so the next open checks it again until the user
+        // has restored a good copy.
+        if self.integrity.is_none() {
+            let _ = std::fs::remove_file(self.folder.join(OPEN_MARKER));
+        }
+        db::set_read_only(&self.folder, false);
+    }
 }
 
 impl EngagementDb {
+    /// Opens the engagement's database. After an unclean exit (the marker is still there) the
+    /// database is checked first; one that fails opens read-only, without migration (NFR-R3).
     pub fn open(folder: &Path, id: &str) -> AppResult<EngagementDb> {
-        let mut conn = db::open(&folder.join("engagement.db"))?;
-        db::migrate(&mut conn, ENGAGEMENT_MIGRATIONS, Some(&folder.join("backups")))?;
-        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('engagement_id', ?1)", [id])?;
-        Ok(EngagementDb { id: id.to_string(), conn })
+        let path = folder.join("engagement.db");
+        let marker = folder.join(OPEN_MARKER);
+        let unclean = marker.exists();
+        let problem = if unclean && path.exists() { db::quick_check(&path) } else { None };
+        // Best effort: without the marker a crash is not noticed, but the engagement still opens.
+        let _ = std::fs::write(&marker, format!("{}\n{}\n", std::process::id(), db::now()));
+        if let Some(detail) = problem {
+            db::set_read_only(folder, true);
+            let integrity = Integrity { detail: detail.lines().next().unwrap_or("").chars().take(200).collect(), backups: count_backups(folder) };
+            return match db::open_read_only(&path) {
+                Ok(conn) => Ok(EngagementDb { id: id.to_string(), conn, folder: folder.to_path_buf(), integrity: Some(integrity) }),
+                Err(e) => {
+                    db::set_read_only(folder, false);
+                    Err(e)
+                }
+            };
+        }
+        db::set_read_only(folder, false);
+        let opened = (|| -> AppResult<Connection> {
+            let mut conn = db::open(&path)?;
+            db::migrate(&mut conn, ENGAGEMENT_MIGRATIONS, Some(&folder.join("backups")))?;
+            conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('engagement_id', ?1)", [id])?;
+            Ok(conn)
+        })();
+        match opened {
+            Ok(conn) => Ok(EngagementDb { id: id.to_string(), conn, folder: folder.to_path_buf(), integrity: None }),
+            Err(e) => {
+                // Not opened, so not left "open"; a marker from a crash stays for the next try.
+                if !unclean {
+                    let _ = std::fs::remove_file(&marker);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Set when the database failed its integrity check and is open read-only.
+    pub fn integrity(&self) -> Option<&Integrity> {
+        self.integrity.as_ref()
     }
 
     fn meta(&self, key: &str) -> AppResult<Option<String>> {
@@ -429,6 +499,106 @@ mod tests {
         assert_eq!(s.delete(&e.id, &"x".repeat(limits::SHORT_INPUT_MAX + 1)).unwrap_err().code, ErrorCode::TooLarge);
         // At the limit is fine.
         s.update(&e.id, "ok", Some("c".repeat(limits::CLIENT_MAX)), Some("n".repeat(limits::NOTES_MAX))).unwrap();
+    }
+
+    /// A folder with a saved engagement and enough rows to have several pages, closed again.
+    fn folder_with_data(dir: &Path) -> (Store, Engagement, PathBuf) {
+        let mut s = Store::open(dir).unwrap();
+        let e = s.create(new("acme.example")).unwrap();
+        let folder = s.folder(&e.id);
+        let (_, mut edb) = s.open_engagement(&e.id).unwrap();
+        let rules: Vec<Rule> = (0..1500).map(|i| Rule::from_input(&format!("host{i}.acme.example"), Effect::In).unwrap()).collect();
+        edb.scope_add(&rules).unwrap();
+        drop(edb);
+        (s, e, folder)
+    }
+
+    /// NFR-R3: after an unclean exit a damaged database opens read-only, says why, and refuses writes.
+    #[test]
+    fn a_damaged_database_opens_read_only_after_an_unclean_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, e, folder) = folder_with_data(dir.path());
+        let db = folder.join("engagement.db");
+        // A clean close leaves no marker.
+        assert!(!folder.join(OPEN_MARKER).exists());
+        // Keep a good copy, as a pre-migration backup would be.
+        std::fs::create_dir_all(folder.join("backups")).unwrap();
+        std::fs::copy(&db, folder.join("backups").join("before-v2-1.db")).unwrap();
+        crate::db::tests::damage(&db);
+
+        // Simulate the crash: the marker is still there.
+        std::fs::write(folder.join(OPEN_MARKER), "123\n1\n").unwrap();
+        let (_, mut edb) = s.open_engagement(&e.id).unwrap();
+        let why = edb.integrity().expect("the damage is found");
+        assert_eq!(why.backups, 1);
+        assert!(!why.detail.is_empty());
+        // Writes are refused with the read-only code, through the active database and through a run's.
+        let rule = Rule::from_input("new.acme.example", Effect::In).unwrap();
+        assert_eq!(edb.scope_add(&[rule]).unwrap_err().code, ErrorCode::ReadOnly);
+        assert!(crate::db::is_read_only(&folder));
+        let run_db = crate::pipeline::store::RunDb::open(&folder).unwrap();
+        let e2: AppError = run_db.conn.execute("DELETE FROM scope_rule", []).unwrap_err().into();
+        assert_eq!(e2.code, ErrorCode::ReadOnly);
+        drop(run_db);
+        drop(edb);
+
+        // A damaged engagement stays read-only on the next open, even though that session ended
+        // normally, until the user puts a good copy back.
+        assert!(folder.join(OPEN_MARKER).exists());
+        assert!(!crate::db::is_read_only(&folder));
+        let (_, edb) = s.open_engagement(&e.id).unwrap();
+        assert!(edb.integrity().is_some());
+        drop(edb);
+
+        // Restore: replace engagement.db with the backup.
+        let _ = std::fs::remove_file(folder.join("engagement.db-wal"));
+        let _ = std::fs::remove_file(folder.join("engagement.db-shm"));
+        std::fs::copy(folder.join("backups").join("before-v2-1.db"), &db).unwrap();
+        let (_, mut edb) = s.open_engagement(&e.id).unwrap();
+        assert!(edb.integrity().is_none());
+        assert!(!crate::db::is_read_only(&folder));
+        edb.scope_add(&[Rule::from_input("new.acme.example", Effect::In).unwrap()]).unwrap();
+        drop(edb);
+        assert!(!folder.join(OPEN_MARKER).exists(), "closed cleanly again");
+    }
+
+    #[test]
+    fn an_unclean_exit_with_a_sound_database_opens_normally() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, e, folder) = folder_with_data(dir.path());
+        std::fs::write(folder.join(OPEN_MARKER), "123\n1\n").unwrap();
+        let (_, edb) = s.open_engagement(&e.id).unwrap();
+        assert!(edb.integrity().is_none());
+        assert_eq!(edb.scope_list().unwrap().len(), 1504);
+        // While it is open the marker is there; closing removes it.
+        assert!(folder.join(OPEN_MARKER).exists());
+        drop(edb);
+        assert!(!folder.join(OPEN_MARKER).exists());
+    }
+
+    /// With no marker the check is skipped, which keeps a normal open fast on a large database.
+    #[test]
+    fn a_clean_exit_skips_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, e, folder) = folder_with_data(dir.path());
+        assert!(!folder.join(OPEN_MARKER).exists());
+        let (_, edb) = s.open_engagement(&e.id).unwrap();
+        assert!(edb.integrity().is_none());
+    }
+
+    /// A database that cannot be opened is reported, and the engagement is not left marked open.
+    #[test]
+    fn a_failed_open_does_not_leave_the_engagement_marked_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, e, folder) = folder_with_data(dir.path());
+        // A database from a newer Reconio cannot be opened.
+        {
+            let c = Connection::open(folder.join("engagement.db")).unwrap();
+            c.pragma_update(None, "user_version", 99).unwrap();
+        }
+        let err = s.open_engagement(&e.id).err().unwrap();
+        assert!(err.message.contains("newer Reconio"), "{}", err.message);
+        assert!(!folder.join(OPEN_MARKER).exists());
     }
 
     #[test]

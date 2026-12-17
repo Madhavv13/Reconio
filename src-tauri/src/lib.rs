@@ -34,7 +34,9 @@ pub fn run() {
             crash::set_dir(&root);
             // Keys from a run that was killed must not stay on disk (§15.1).
             pipeline::provider_config::clean_all(&root);
-            let store = engagements::Store::open(&root)?;
+            // A database that cannot be opened or upgraded stops Reconio before any window shows, so
+            // the reason is told in a message box (the data is untouched: see `db::migrate`).
+            let store = engagements::Store::open(&root).unwrap_or_else(|e| crash::fatal("Reconio could not open its database", &e));
             // ENG-08: reopen the last engagement.
             let mut active = None;
             if let Some(id) = store.last_engagement()? {
@@ -102,8 +104,12 @@ pub fn run() {
             // them. If Reconio dies instead, the Job Object ends the tools and the run comes back
             // as interrupted (RUN-07).
             if let tauri::RunEvent::Exit = event {
-                let runs = app.state::<AppState>().runs.clone();
+                let state = app.state::<AppState>();
+                let runs = state.runs.clone();
                 tauri::async_runtime::block_on(runs.pause_all(std::time::Duration::from_secs(3)));
+                // Close the open engagement, so its "open" marker goes: a marker left behind means an
+                // unclean exit, and the next open checks the database (NFR-R3).
+                *state.active() = None;
             }
         });
 }
