@@ -1,6 +1,6 @@
 //! Settings, API keys, onboarding and data-folder commands (SET-01 to SET-09, ONB-01).
 
-use super::{reveal, AppState, Result};
+use super::{AppState, Result, reveal};
 use crate::engagements::folder_size;
 use crate::keys::{self, KeyStatus};
 use crate::settings::Settings;
@@ -67,11 +67,7 @@ pub struct DataInfo {
 #[tauri::command]
 pub fn data_info(state: State<'_, AppState>) -> Result<DataInfo> {
     let store = state.store();
-    let engagements = store
-        .list()?
-        .into_iter()
-        .map(|e| EngagementStorage { size_bytes: folder_size(&store.folder(&e.id)), id: e.id, name: e.name })
-        .collect();
+    let engagements = store.list()?.into_iter().map(|e| EngagementStorage { size_bytes: folder_size(&store.folder(&e.id)), id: e.id, name: e.name }).collect();
     Ok(DataInfo { folder: store.root().display().to_string(), engagements })
 }
 

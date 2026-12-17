@@ -4,7 +4,7 @@ use super::{AppState, Result};
 use crate::limits;
 use crate::pipeline::store::RunDb;
 use crate::pipeline::thirdparty::{HostChoice, ProviderChoice, ThirdPartyView, TpPolicy};
-use crate::pipeline::{Events, LogLine, RunLogEvent, RunView, EVT_RUN_LOG, EVT_RUN_STATE};
+use crate::pipeline::{EVT_RUN_LOG, EVT_RUN_STATE, Events, LogLine, RunLogEvent, RunView};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 

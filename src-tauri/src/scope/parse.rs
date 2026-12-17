@@ -219,11 +219,7 @@ pub fn import_file(text: &str, file_name: &str, list: Effect) -> ImportResult {
                 continue;
             }
         }
-        let effect = effect_col
-            .or(eligible_col)
-            .and_then(|c| rec.get(c))
-            .and_then(|v| parse_effect(v))
-            .unwrap_or(list);
+        let effect = effect_col.or(eligible_col).and_then(|c| rec.get(c)).and_then(|v| parse_effect(v)).unwrap_or(list);
         push(&mut out, effect, value);
     }
     out
@@ -239,12 +235,7 @@ mod tests {
         let got: Vec<_> = r.iter().map(|x| (x.normalized.as_str(), x.effect)).collect();
         assert_eq!(
             got,
-            vec![
-                ("*.acme.example", Effect::In),
-                ("api.acme.example", Effect::In),
-                ("www.acme.example", Effect::In),
-                ("203.0.113.0/24", Effect::In)
-            ]
+            vec![("*.acme.example", Effect::In), ("api.acme.example", Effect::In), ("www.acme.example", Effect::In), ("203.0.113.0/24", Effect::In)]
         );
         assert!(inv.is_empty());
     }

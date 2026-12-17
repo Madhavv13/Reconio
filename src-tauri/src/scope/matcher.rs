@@ -56,11 +56,7 @@ enum Seg {
 fn compile_pattern(p: &str) -> Vec<Seg> {
     let labels: Vec<&str> = p.split('.').collect();
     let last = labels.len() - 1;
-    labels
-        .iter()
-        .enumerate()
-        .map(|(i, l)| if *l == "*" && (i == 0 || i == last) { Seg::Multi } else { Seg::Label(l.to_string()) })
-        .collect()
+    labels.iter().enumerate().map(|(i, l)| if *l == "*" && (i == 0 || i == last) { Seg::Multi } else { Seg::Label(l.to_string()) }).collect()
 }
 
 fn glob_label(p: &[u8], s: &[u8]) -> bool {
@@ -75,9 +71,7 @@ fn match_segs(segs: &[Seg], labels: &[&str]) -> bool {
     match segs.first() {
         None => labels.is_empty(),
         Some(Seg::Multi) => (1..=labels.len()).any(|k| match_segs(&segs[1..], &labels[k..])),
-        Some(Seg::Label(g)) => {
-            !labels.is_empty() && glob_label(g.as_bytes(), labels[0].as_bytes()) && match_segs(&segs[1..], &labels[1..])
-        }
+        Some(Seg::Label(g)) => !labels.is_empty() && glob_label(g.as_bytes(), labels[0].as_bytes()) && match_segs(&segs[1..], &labels[1..]),
     }
 }
 

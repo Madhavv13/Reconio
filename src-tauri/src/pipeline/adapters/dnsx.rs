@@ -3,15 +3,35 @@
 //! Reconio never passes `-wd`: dnsx then prints nothing, and wildcard hosts must be kept and
 //! marked instead (§11.2), so wildcard DNS is detected by `pipeline::wildcard`.
 
-use super::{clean_host, object, str_field, str_list, ParseStats};
+use super::{ParseStats, clean_host, object, str_field, str_list};
 use crate::pipeline::profile::Profile;
 use std::net::IpAddr;
 
 pub const MIN: super::Version = (1, 2, 0);
 pub const MAX: super::Version = (2, 0, 0);
 const KNOWN: &[&str] = &[
-    "host", "ttl", "resolver", "a", "aaaa", "cname", "status_code", "timestamp", "query-time", "raw", "all",
-    "ns", "mx", "ptr", "soa", "txt", "srv", "caa", "axfr", "has_internal_ips", "internal_ips", "wildcard",
+    "host",
+    "ttl",
+    "resolver",
+    "a",
+    "aaaa",
+    "cname",
+    "status_code",
+    "timestamp",
+    "query-time",
+    "raw",
+    "all",
+    "ns",
+    "mx",
+    "ptr",
+    "soa",
+    "txt",
+    "srv",
+    "caa",
+    "axfr",
+    "has_internal_ips",
+    "internal_ips",
+    "wildcard",
 ];
 
 pub fn supports(version: &str) -> bool {
@@ -20,11 +40,20 @@ pub fn supports(version: &str) -> bool {
 
 pub fn args(p: &Profile) -> Vec<String> {
     vec![
-        "-silent".into(), "-json".into(), "-a".into(), "-aaaa".into(), "-cname".into(), "-or".into(),
-        "-r".into(), p.resolvers.join(","),
-        "-t".into(), p.resolve.threads.to_string(),
-        "-rl".into(), p.resolve.rate.to_string(),
-        "-retry".into(), p.resolve.retry.to_string(),
+        "-silent".into(),
+        "-json".into(),
+        "-a".into(),
+        "-aaaa".into(),
+        "-cname".into(),
+        "-or".into(),
+        "-r".into(),
+        p.resolvers.join(","),
+        "-t".into(),
+        p.resolve.threads.to_string(),
+        "-rl".into(),
+        p.resolve.rate.to_string(),
+        "-retry".into(),
+        p.resolve.retry.to_string(),
     ]
 }
 
@@ -59,12 +88,7 @@ pub fn parse(line: &str, stats: &mut ParseStats) -> Option<Answer> {
         return None;
     };
     let ips = |k: &str| str_list(&o, k).iter().filter_map(|s| s.parse().ok()).collect::<Vec<IpAddr>>();
-    Some(Answer {
-        host,
-        a: ips("a"),
-        aaaa: ips("aaaa"),
-        cname: str_list(&o, "cname").iter().map(|c| clean_host(c)).collect(),
-    })
+    Some(Answer { host, a: ips("a"), aaaa: ips("aaaa"), cname: str_list(&o, "cname").iter().map(|c| clean_host(c)).collect() })
 }
 
 #[cfg(test)]

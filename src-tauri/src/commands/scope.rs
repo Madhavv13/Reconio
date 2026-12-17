@@ -1,6 +1,6 @@
 //! Scope commands (SCOPE-01 to SCOPE-03, SCOPE-08, SCOPE-09, SCOPE-12).
 
-use super::{no_engagement, AppState, Result};
+use super::{AppState, Result, no_engagement};
 use crate::engagements::Attestation;
 use crate::error::{AppError, ErrorCode};
 use crate::limits;
@@ -59,13 +59,7 @@ pub fn scope_parse_preview(state: State<'_, AppState>, in_text: String, out_text
 /// Saves every valid rule from the two boxes; invalid lines are skipped. Adding an in-scope
 /// rule needs `reconfirm` (the user confirmed authorization again, ENG-03).
 #[tauri::command]
-pub fn scope_apply(
-    state: State<'_, AppState>,
-    in_text: String,
-    out_text: String,
-    note: Option<String>,
-    reconfirm: bool,
-) -> Result<ApplyResult> {
+pub fn scope_apply(state: State<'_, AppState>, in_text: String, out_text: String, note: Option<String>, reconfirm: bool) -> Result<ApplyResult> {
     limits::scope_text(&in_text, &out_text)?;
     if let Some(n) = &note {
         limits::text_chars("The note", n, limits::RULE_NOTE_MAX)?;
@@ -74,12 +68,7 @@ pub fn scope_apply(
     let edb = active.as_mut().ok_or_else(no_engagement)?;
     let p = parse::preview(&in_text, &out_text, &edb.scope_list()?);
     let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-    let new: Vec<Rule> = p
-        .rules
-        .iter()
-        .filter(|r| !r.existing)
-        .map(|r| Rule { note: note.clone(), ..r.to_rule() })
-        .collect();
+    let new: Vec<Rule> = p.rules.iter().filter(|r| !r.existing).map(|r| Rule { note: note.clone(), ..r.to_rule() }).collect();
     let adds_in = new.iter().any(|r| r.effect == Effect::In);
     if adds_in && !reconfirm {
         return Err(AppError::new(

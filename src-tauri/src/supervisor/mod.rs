@@ -23,10 +23,7 @@ use ts_rs::TS;
 #[cfg(windows)]
 mod job;
 
-pub const PROXY_ENV: [&str; 8] = [
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-];
+pub const PROXY_ENV: [&str; 8] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"];
 /// ProjectDiscovery cloud settings. Nothing here is needed, and a key in the environment would make
 /// httpx upload results if a dashboard flag ever slipped in.
 pub const PDCP_ENV: [&str; 2] = ["PDCP_API_KEY", "PDCP_API_SERVER"];
@@ -34,10 +31,27 @@ pub const ALWAYS_ARGS: [&str; 2] = ["-duc", "-nc"];
 /// Flags no run may pass (RUN-14): self-update, proxies, and the ProjectDiscovery cloud (sign-in,
 /// dashboard upload, result databases). Checked in `-flag`, `--flag` and `-flag=value` forms.
 pub const FORBIDDEN_ARGS: [&str; 21] = [
-    "-up", "-update", "-proxy", "-http-proxy", "-socks-proxy",
-    "-auth", "-ac", "-auth-config", "-pd", "-dashboard", "-pdu", "-dashboard-upload",
-    "-aid", "-asset-id",
-    "-rdb", "-result-db", "-rdbc", "-result-db-config", "-rdbt", "-rdbcs", "-result-db-conn",
+    "-up",
+    "-update",
+    "-proxy",
+    "-http-proxy",
+    "-socks-proxy",
+    "-auth",
+    "-ac",
+    "-auth-config",
+    "-pd",
+    "-dashboard",
+    "-pdu",
+    "-dashboard-upload",
+    "-aid",
+    "-asset-id",
+    "-rdb",
+    "-result-db",
+    "-rdbc",
+    "-result-db-config",
+    "-rdbt",
+    "-rdbcs",
+    "-result-db-conn",
 ];
 
 static TOOL_HOME: OnceLock<PathBuf> = OnceLock::new();
@@ -176,9 +190,7 @@ pub fn spawn(mut cmd: Command) -> Result<Child, SupervisorError> {
 pub async fn output(path: &Path, args: &[String]) -> Result<String, SupervisorError> {
     const LIMIT: Duration = Duration::from_secs(15);
     let child = spawn(build_command(path, args)?)?;
-    let out = tokio::time::timeout(LIMIT, child.wait_with_output())
-        .await
-        .map_err(|_| SupervisorError::Timeout(LIMIT))??;
+    let out = tokio::time::timeout(LIMIT, child.wait_with_output()).await.map_err(|_| SupervisorError::Timeout(LIMIT))??;
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     s.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok(s)
@@ -207,12 +219,7 @@ async fn pump(reader: impl AsyncRead + Unpin, stream: Stream, tx: mpsc::Sender<T
 }
 
 /// Collects lines and hands them to `emit` in batches.
-pub async fn batch_lines(
-    mut rx: mpsc::Receiver<ToolLine>,
-    interval: Duration,
-    max: usize,
-    mut emit: impl FnMut(Vec<ToolLine>),
-) {
+pub async fn batch_lines(mut rx: mpsc::Receiver<ToolLine>, interval: Duration, max: usize, mut emit: impl FnMut(Vec<ToolLine>)) {
     let mut buf = Vec::new();
     // First tick after one interval, not immediately, so a flush never fires at time zero.
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -311,7 +318,7 @@ pub async fn run_job(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::{resolve_path, Tool};
+    use crate::tools::{Tool, resolve_path};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -338,7 +345,9 @@ mod tests {
     fn forbidden_flags_are_refused_in_every_form() {
         for name in FORBIDDEN_ARGS {
             let bare = name.trim_start_matches('-');
-            for form in [format!("-{bare}"), format!("--{bare}"), format!("-{bare}=x"), format!("--{bare}=http://p:1"), format!("-{bare}="), format!("---{bare}")] {
+            for form in
+                [format!("-{bare}"), format!("--{bare}"), format!("-{bare}=x"), format!("--{bare}=http://p:1"), format!("-{bare}="), format!("---{bare}")]
+            {
                 assert!(matches!(final_args(&s(&["-silent", &form])), Err(SupervisorError::ForbiddenFlag(_))), "{form}");
             }
         }
@@ -351,11 +360,8 @@ mod tests {
     #[test]
     fn the_tools_get_an_empty_home_and_no_cloud_settings() {
         let cmd = build_command(Path::new("tool"), &[]).unwrap();
-        let envs: std::collections::HashMap<String, Option<String>> = cmd
-            .as_std()
-            .get_envs()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
-            .collect();
+        let envs: std::collections::HashMap<String, Option<String>> =
+            cmd.as_std().get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
         let home = tool_home().to_string_lossy().into_owned();
         for var in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] {
             let v = envs.get(var).cloned().flatten().unwrap_or_else(|| panic!("{var} not set"));
@@ -380,12 +386,7 @@ mod tests {
     #[test]
     fn removes_proxy_environment() {
         let cmd = build_command(Path::new("tool"), &[]).unwrap();
-        let removed: Vec<_> = cmd
-            .as_std()
-            .get_envs()
-            .filter(|(_, v)| v.is_none())
-            .map(|(k, _)| k.to_string_lossy().into_owned())
-            .collect();
+        let removed: Vec<_> = cmd.as_std().get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
         // Windows environment keys are case-insensitive, so HTTP_PROXY also covers http_proxy.
         let same = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
         for var in PROXY_ENV {
@@ -421,9 +422,7 @@ mod tests {
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = lines.clone();
         let (_keep, cancel) = watch::channel(false);
-        let end = run_job(&resolve_path(Tool::Subfinder), &s(&["-version"]), None, cancel, move |b| sink.lock().unwrap().extend(b))
-            .await
-            .unwrap();
+        let end = run_job(&resolve_path(Tool::Subfinder), &s(&["-version"]), None, cancel, move |b| sink.lock().unwrap().extend(b)).await.unwrap();
         assert_eq!(end, JobEnd { code: Some(0), cancelled: false });
         let all = lines.lock().unwrap();
         assert!(all.iter().any(|l| l.text.contains("Current Version")), "{all:?}");

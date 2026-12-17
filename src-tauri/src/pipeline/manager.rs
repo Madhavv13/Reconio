@@ -8,14 +8,14 @@ use super::resume::{self, Plan};
 use super::store::RunDb;
 use super::{Events, Profile, ProfileName, RunState, RunView, Stage};
 use crate::error::{AppError, AppResult, ErrorCode};
-use crate::scope::{roots, Matcher};
+use crate::scope::{Matcher, roots};
 use crate::settings::Settings;
 use crate::tools::{self, ToolState};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{Notify, watch};
 
 struct Handle {
     ctx: Arc<Ctx>,
@@ -151,7 +151,15 @@ impl RunManager {
     }
 
     /// Resumes a paused or interrupted run, or a finished one after Retry (RUN-06, RUN-07, RUN-09).
-    pub async fn resume(self: &Arc<Self>, engagement_id: String, folder: PathBuf, settings: Settings, tools: Option<ToolSet>, run: i64, events: Arc<dyn Events>) -> AppResult<RunView> {
+    pub async fn resume(
+        self: &Arc<Self>,
+        engagement_id: String,
+        folder: PathBuf,
+        settings: Settings,
+        tools: Option<ToolSet>,
+        run: i64,
+        events: Arc<dyn Events>,
+    ) -> AppResult<RunView> {
         self.launch(engagement_id, folder, settings, tools, RunSpec::Resume(run), events).await
     }
 
@@ -176,12 +184,10 @@ impl RunManager {
         let (run_id, profile, plan, loaded) = match spec {
             RunSpec::New(name) => {
                 if let Some(last) = db.last_run_id()?
-                    && let Some(st @ (RunState::Paused | RunState::Interrupted | RunState::Queued)) = db.run_state(last)? {
-                        return Err(blocked(format!(
-                            "Run {last} is {}. Resume it or stop it before starting a new run.",
-                            st.as_str()
-                        )));
-                    }
+                    && let Some(st @ (RunState::Paused | RunState::Interrupted | RunState::Queued)) = db.run_state(last)?
+                {
+                    return Err(blocked(format!("Run {last} is {}. Resume it or stop it before starting a new run.", st.as_str())));
+                }
                 let tools = match tools {
                     Some(t) => t,
                     None => verified_tools().await?,
@@ -197,8 +203,7 @@ impl RunManager {
                 if !matches!(state, RunState::Paused | RunState::Interrupted | RunState::Completed) {
                     return Err(blocked(format!("Run {run} is {} and cannot be resumed.", state.as_str())));
                 }
-                let profile: Profile = serde_json::from_str(&db.profile_json(run)?)
-                    .unwrap_or_else(|_| Profile::build(ProfileName::Default, &settings));
+                let profile: Profile = serde_json::from_str(&db.profile_json(run)?).unwrap_or_else(|_| Profile::build(ProfileName::Default, &settings));
                 // The user's Resume of a paused or interrupted run retries failed chunks too; a
                 // finished run is reopened only for chunks or hosts marked for work (Retry, Probe).
                 let include_failed = matches!(state, RunState::Paused | RunState::Interrupted);
@@ -407,11 +412,14 @@ impl RunManager {
         };
         let probe = db.decide(run, &hosts, &providers, remember)?;
         if let Some((ctx, _)) = self.handle_ctx(&engagement_id) {
-            if remember
-                && let Ok(cfg) = db.tp_config() {
-                    ctx.set_third_party(cfg);
-                }
-            ctx.say("reconio", super::Level::Info, format!("Third-party decisions applied: {} host{} to probe", probe.len(), if probe.len() == 1 { "" } else { "s" }));
+            if remember && let Ok(cfg) = db.tp_config() {
+                ctx.set_third_party(cfg);
+            }
+            ctx.say(
+                "reconio",
+                super::Level::Info,
+                format!("Third-party decisions applied: {} host{} to probe", probe.len(), if probe.len() == 1 { "" } else { "s" }),
+            );
             ctx.release(probe.clone());
             ctx.publish();
         } else if !probe.is_empty() && db.run_state(run)? == Some(RunState::Completed) {

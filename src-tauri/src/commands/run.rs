@@ -6,7 +6,7 @@ use crate::pipeline::log::{self, LogLine};
 use crate::pipeline::manager::StartRequest;
 use crate::pipeline::profile::ProfileView;
 use crate::pipeline::store::RunDb;
-use crate::pipeline::{Events, Profile, ProfileName, RunLogEvent, RunSummary, RunView, Stage, EVT_RUN_LOG, EVT_RUN_STATE};
+use crate::pipeline::{EVT_RUN_LOG, EVT_RUN_STATE, Events, Profile, ProfileName, RunLogEvent, RunSummary, RunView, Stage};
 use crate::scope::roots;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
@@ -114,8 +114,7 @@ pub fn run_open_log(state: State<'_, AppState>, run_id: i64) -> Result<()> {
     if !path.is_file() {
         return Err(AppError::new(ErrorCode::NotFound, "This run has no log file."));
     }
-    tauri_plugin_opener::open_path(&path, None::<&str>)
-        .map_err(|e| AppError::new(ErrorCode::Io, format!("Could not open the log file: {e}")))
+    tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| AppError::new(ErrorCode::Io, format!("Could not open the log file: {e}")))
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
@@ -132,9 +131,7 @@ pub struct RunDetailsView {
 pub fn run_details(app: AppHandle, state: State<'_, AppState>, run_id: i64) -> Result<RunDetailsView> {
     let (id, folder) = state.active_folder()?;
     let engagement = state.store().get(&id)?.name;
-    let details = RunDb::open(&folder)?
-        .details(run_id)?
-        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "That run no longer exists."))?;
+    let details = RunDb::open(&folder)?.details(run_id)?.ok_or_else(|| AppError::new(ErrorCode::NotFound, "That run no longer exists."))?;
     Ok(RunDetailsView { details, app_version: app.package_info().version.to_string(), engagement })
 }
 

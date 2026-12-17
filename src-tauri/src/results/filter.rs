@@ -14,9 +14,9 @@
 use super::View;
 use crate::pipeline::orchestrator::fmt_n;
 use ipnet::IpNet;
+use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value;
-use rusqlite::Connection;
 use serde::Serialize;
 use std::net::IpAddr;
 use ts_rs::TS;

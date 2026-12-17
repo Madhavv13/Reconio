@@ -74,11 +74,8 @@ fn decision_corpus() {
 fn parsing_corpus() {
     for c in corpus().parsing {
         let p = preview(&c.in_text, &c.out_text, &[]);
-        let got: Vec<(String, String, String)> = p
-            .rules
-            .iter()
-            .map(|r| (r.kind.as_str().to_string(), r.effect.as_str().to_string(), r.normalized.clone()))
-            .collect();
+        let got: Vec<(String, String, String)> =
+            p.rules.iter().map(|r| (r.kind.as_str().to_string(), r.effect.as_str().to_string(), r.normalized.clone())).collect();
         assert_eq!(got, c.rules, "{}", c.name);
     }
 }

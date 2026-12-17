@@ -51,12 +51,13 @@ impl std::error::Error for AppError {}
 impl From<rusqlite::Error> for AppError {
     fn from(e: rusqlite::Error) -> Self {
         if let rusqlite::Error::SqliteFailure(f, _) = &e
-            && f.code == rusqlite::ErrorCode::ReadOnly {
-                return AppError::new(
-                    ErrorCode::ReadOnly,
-                    "This engagement is open read-only because its database failed an integrity check, so nothing can be changed. See the notice at the top of the window for how to recover.",
-                );
-            }
+            && f.code == rusqlite::ErrorCode::ReadOnly
+        {
+            return AppError::new(
+                ErrorCode::ReadOnly,
+                "This engagement is open read-only because its database failed an integrity check, so nothing can be changed. See the notice at the top of the window for how to recover.",
+            );
+        }
         AppError::new(ErrorCode::Db, format!("Database error: {e}"))
     }
 }

@@ -1,7 +1,7 @@
 //! Engagement commands (ENG-01 to ENG-06).
 
-use super::{no_engagement, reveal, set_title, AppState, Result};
-use crate::engagements::{folder_size, Attestation, Engagement, EngagementDb, Integrity, NewEngagement, Store};
+use super::{AppState, Result, no_engagement, reveal, set_title};
+use crate::engagements::{Attestation, Engagement, EngagementDb, Integrity, NewEngagement, Store, folder_size};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 use ts_rs::TS;
@@ -34,14 +34,7 @@ fn view(store: &Store, engagement: Engagement, edb: &EngagementDb) -> Result<Act
         Err(_) if damaged.is_some() => 0,
         r => r?.len() as u32,
     };
-    Ok(ActiveEngagement {
-        attestation,
-        size_bytes: folder_size(&folder),
-        rule_count,
-        folder: folder.display().to_string(),
-        integrity: damaged,
-        engagement,
-    })
+    Ok(ActiveEngagement { attestation, size_bytes: folder_size(&folder), rule_count, folder: folder.display().to_string(), integrity: damaged, engagement })
 }
 
 fn open(app: &AppHandle, state: &AppState, id: &str) -> Result<ActiveEngagement> {

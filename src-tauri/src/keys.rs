@@ -66,10 +66,7 @@ fn entry(id: &str) -> AppResult<keyring::Entry> {
 }
 
 fn keychain_error(e: keyring::Error) -> AppError {
-    AppError::new(
-        ErrorCode::Io,
-        format!("The OS keychain is not available ({e}). Reconio never stores keys in plain text, so the key was not saved."),
-    )
+    AppError::new(ErrorCode::Io, format!("The OS keychain is not available ({e}). Reconio never stores keys in plain text, so the key was not saved."))
 }
 
 /// The key itself, for building subfinder's provider config at run time (Module 2).
@@ -84,14 +81,7 @@ pub fn get(id: &str) -> AppResult<Option<String>> {
 pub fn list() -> AppResult<Vec<KeyStatus>> {
     SOURCES
         .iter()
-        .map(|s| {
-            Ok(KeyStatus {
-                source: s.id.into(),
-                label: s.label.into(),
-                placeholder: s.placeholder.into(),
-                masked: get(s.id)?.map(|k| mask(&k)),
-            })
-        })
+        .map(|s| Ok(KeyStatus { source: s.id.into(), label: s.label.into(), placeholder: s.placeholder.into(), masked: get(s.id)?.map(|k| mask(&k)) }))
         .collect()
 }
 

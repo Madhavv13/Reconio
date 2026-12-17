@@ -10,7 +10,7 @@ pub mod filter;
 
 use crate::error::{AppError, AppResult, ErrorCode};
 use rusqlite::types::Value;
-use rusqlite::{params_from_iter, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use ts_rs::TS;
@@ -197,8 +197,7 @@ fn sort_expr(view: View, col: SortCol) -> Option<&'static str> {
 fn order_by(view: View, sort: Option<Sort>) -> AppResult<String> {
     let tiebreak = if view == View::Live { "h.url" } else { "s.host" };
     let Some(sort) = sort else { return Ok(format!("ORDER BY {tiebreak}")) };
-    let expr = sort_expr(view, sort.col)
-        .ok_or_else(|| AppError::new(ErrorCode::Invalid, "That column can't be sorted in this view."))?;
+    let expr = sort_expr(view, sort.col).ok_or_else(|| AppError::new(ErrorCode::Invalid, "That column can't be sorted in this view."))?;
     let dir = if sort.desc { "DESC" } else { "ASC" };
     Ok(format!("ORDER BY ({expr}) IS NULL, {expr} {dir}, {tiebreak} {dir}"))
 }
@@ -224,8 +223,7 @@ fn page_params(filter: &[Value], limit: u32, offset: u32) -> Vec<Value> {
 pub fn query(c: &Connection, q: &ResultsQuery) -> AppResult<ResultsPage> {
     let limit = q.limit.clamp(1, MAX_PAGE);
     let order = order_by(q.view, q.sort)?;
-    let f = filter::compile(q.view, &q.filter)
-        .map_err(|e| AppError::new(ErrorCode::Invalid, format!("The filter has an error: {}", e.message)))?;
+    let f = filter::compile(q.view, &q.filter).map_err(|e| AppError::new(ErrorCode::Invalid, format!("The filter has an error: {}", e.message)))?;
     let base = from_of(q.view);
     let from = if f.is_empty() {
         base.to_string()
@@ -275,20 +273,10 @@ fn subdomains(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult
 }
 
 fn resolved(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<ResolvedRow>> {
-    let mut st = c.prepare(&format!(
-        "SELECT s.id, s.host, s.third_party, s.first_seen_at {from} {order} LIMIT ? OFFSET ?"
-    ))?;
+    let mut st = c.prepare(&format!("SELECT s.id, s.host, s.third_party, s.first_seen_at {from} {order} LIMIT ? OFFSET ?"))?;
     let mut rows: Vec<ResolvedRow> = st
         .query_map(params_from_iter(p.iter()), |r| {
-            Ok(ResolvedRow {
-                id: r.get(0)?,
-                host: r.get(1)?,
-                a: vec![],
-                aaaa: vec![],
-                cname: vec![],
-                third_party: r.get(2)?,
-                first_seen_at: r.get(3)?,
-            })
+            Ok(ResolvedRow { id: r.get(0)?, host: r.get(1)?, a: vec![], aaaa: vec![], cname: vec![], third_party: r.get(2)?, first_seen_at: r.get(3)? })
         })?
         .collect::<Result<_, _>>()?;
     if rows.is_empty() {
@@ -399,7 +387,24 @@ pub struct HostDetail {
 
 /// One host's details for the inspector (RES-06).
 pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
-    type Raw = (String, Option<String>, bool, bool, bool, bool, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>, i64, i64, i64, i64);
+    type Raw = (
+        String,
+        Option<String>,
+        bool,
+        bool,
+        bool,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        i64,
+        i64,
+        i64,
+        i64,
+    );
     let raw: Option<Raw> = c
         .query_row(
             &format!(
@@ -412,8 +417,24 @@ pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
             ),
             [id],
             |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?,
-                    r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
+                    r.get(15)?,
+                ))
             },
         )
         .optional()?;
@@ -469,9 +490,7 @@ pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
 /// The URL of one probed service, for "Open in browser". Only http and https are returned, so
 /// nothing else stored in a row can reach the system opener.
 pub fn service_url(c: &Connection, http_id: i64) -> AppResult<String> {
-    let url: Option<String> = c
-        .query_row("SELECT url FROM http_service WHERE id = ?1", [http_id], |r| r.get(0))
-        .optional()?;
+    let url: Option<String> = c.query_row("SELECT url FROM http_service WHERE id = ?1", [http_id], |r| r.get(0)).optional()?;
     let url = url.ok_or_else(|| AppError::new(ErrorCode::NotFound, "This URL is no longer in the engagement."))?;
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) || url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
@@ -493,8 +512,8 @@ pub fn counts(c: &Connection) -> AppResult<ResultCounts> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::store::{HttpRow, RunDb};
     use crate::pipeline::RunState;
+    use crate::pipeline::store::{HttpRow, RunDb};
     use std::net::IpAddr;
 
     fn db() -> (tempfile::TempDir, RunDb) {
@@ -509,9 +528,21 @@ mod tests {
 
     fn http<'a>(host: &'a str, url: &'a str, status: Option<u16>, title: Option<&'a str>, len: Option<i64>) -> HttpRow<'a> {
         HttpRow {
-            host, url, scheme: "https", port: 443, status, title, web_server: Some("nginx"), content_type: None,
-            content_length: len, response_ms: Some(120), tech: &[], ip: Some(ip("203.0.113.5")), cdn: None,
-            location: None, error: if status.is_none() { Some("timeout") } else { None },
+            host,
+            url,
+            scheme: "https",
+            port: 443,
+            status,
+            title,
+            web_server: Some("nginx"),
+            content_type: None,
+            content_length: len,
+            response_ms: Some(120),
+            tech: &[],
+            ip: Some(ip("203.0.113.5")),
+            cdn: None,
+            location: None,
+            error: if status.is_none() { Some("timeout") } else { None },
         }
     }
 
@@ -564,7 +595,10 @@ mod tests {
         let Rows::Resolved(r) = &p.rows else { unreachable!() };
         assert_eq!(p.total, 2);
         assert_eq!(r[1].host, "b.acme.example");
-        assert_eq!((r[1].a.as_slice(), r[1].aaaa.as_slice(), r[1].cname.as_slice()), (&["203.0.113.9".to_string()][..], &["2001:db8::1".to_string()][..], &["b.cdn.example".to_string()][..]));
+        assert_eq!(
+            (r[1].a.as_slice(), r[1].aaaa.as_slice(), r[1].cname.as_slice()),
+            (&["203.0.113.9".to_string()][..], &["2001:db8::1".to_string()][..], &["b.cdn.example".to_string()][..])
+        );
 
         let p = query(c, &q(View::Live, None, 0, 100)).unwrap();
         let Rows::Live(r) = &p.rows else { unreachable!() };
@@ -657,7 +691,10 @@ mod tests {
         c.execute_batch("UPDATE subdomain SET third_party_target = 'b.cdn.example', probe_decision = 'skip', decided_by = 'tester', decided_at = 42, decided_how = 'host' WHERE host = 'b.acme.example';").unwrap();
         let d = host(c, id_of(c, "b.acme.example")).unwrap();
         assert_eq!(d.host, "b.acme.example");
-        assert_eq!((d.a.as_slice(), d.aaaa.as_slice(), d.cname.as_slice()), (&["203.0.113.9".to_string()][..], &["2001:db8::1".to_string()][..], &["b.cdn.example".to_string()][..]));
+        assert_eq!(
+            (d.a.as_slice(), d.aaaa.as_slice(), d.cname.as_slice()),
+            (&["203.0.113.9".to_string()][..], &["2001:db8::1".to_string()][..], &["b.cdn.example".to_string()][..])
+        );
         // Both ports, in URL order, each with its own response.
         let urls: Vec<_> = d.http.iter().map(|h| (h.url.as_str(), h.status)).collect();
         assert_eq!(urls, [(B8080, None), (B, Some(403))]);
@@ -820,7 +857,11 @@ mod tests {
         let p = query(&db.conn, &qf(View::Live, "")).unwrap();
         assert_eq!((p.total, p.unfiltered), (3, 3));
         // Paging and sorting still work under a filter.
-        let p = query(&db.conn, &ResultsQuery { view: View::Live, sort: Some(Sort { col: SortCol::Url, desc: true }), filter: "b.acme".into(), offset: 1, limit: 1 }).unwrap();
+        let p = query(
+            &db.conn,
+            &ResultsQuery { view: View::Live, sort: Some(Sort { col: SortCol::Url, desc: true }), filter: "b.acme".into(), offset: 1, limit: 1 },
+        )
+        .unwrap();
         let Rows::Live(r) = p.rows else { unreachable!() };
         assert_eq!((p.total, r[0].url.as_str()), (2, B8080));
     }

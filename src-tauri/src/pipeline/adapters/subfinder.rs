@@ -1,6 +1,6 @@
 //! subfinder adapter: enumerate stage (§11.2). Input: one root domain on stdin.
 
-use super::{clean_host, object, str_field, str_list, ParseStats};
+use super::{ParseStats, clean_host, object, str_field, str_list};
 use crate::pipeline::profile::Profile;
 use std::path::Path;
 

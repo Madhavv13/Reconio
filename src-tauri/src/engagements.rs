@@ -3,8 +3,8 @@
 use crate::db::{self, APP_MIGRATIONS, ENGAGEMENT_MIGRATIONS};
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::limits;
-use crate::scope::{parse, Effect, Kind, Rule};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::scope::{Effect, Kind, Rule, parse};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use ts_rs::TS;
@@ -94,14 +94,7 @@ impl Store {
     }
 
     fn row(r: &rusqlite::Row) -> rusqlite::Result<Engagement> {
-        Ok(Engagement {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            client: r.get(2)?,
-            notes: r.get(3)?,
-            created_at: r.get(4)?,
-            last_opened_at: r.get(5)?,
-        })
+        Ok(Engagement { id: r.get(0)?, name: r.get(1)?, client: r.get(2)?, notes: r.get(3)?, created_at: r.get(4)?, last_opened_at: r.get(5)? })
     }
 
     const COLS: &'static str = "id, name, client, notes, created_at, last_opened_at";
@@ -177,10 +170,7 @@ impl Store {
         if self.name_taken(&name, Some(id))? {
             return Err(AppError::new(ErrorCode::NameTaken, format!("An engagement called {name} already exists. Choose another name.")));
         }
-        self.app.execute(
-            "UPDATE engagement SET name = ?2, client = ?3, notes = ?4 WHERE id = ?1",
-            params![id, name, clean_opt(client), clean_opt(notes)],
-        )?;
+        self.app.execute("UPDATE engagement SET name = ?2, client = ?3, notes = ?4 WHERE id = ?1", params![id, name, clean_opt(client), clean_opt(notes)])?;
         self.get(id)
     }
 
@@ -290,9 +280,7 @@ pub struct Integrity {
 }
 
 fn count_backups(folder: &Path) -> u32 {
-    std::fs::read_dir(folder.join("backups"))
-        .map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "db")).count() as u32)
-        .unwrap_or(0)
+    std::fs::read_dir(folder.join("backups")).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "db")).count() as u32).unwrap_or(0)
 }
 
 /// One engagement's database. Only one is open for writing at a time (§9.2).
@@ -397,9 +385,8 @@ impl EngagementDb {
         let tx = self.conn.transaction()?;
         let mut added = 0;
         {
-            let mut st = tx.prepare(
-                "INSERT OR IGNORE INTO scope_rule (kind, effect, pattern, normalized, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
+            let mut st =
+                tx.prepare("INSERT OR IGNORE INTO scope_rule (kind, effect, pattern, normalized, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
             let at = db::now();
             for r in rules {
                 added += st.execute(params![r.kind.as_str(), r.effect.as_str(), r.pattern, r.normalized, r.note, at])?;

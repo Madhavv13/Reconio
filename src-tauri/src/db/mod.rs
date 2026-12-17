@@ -71,24 +71,19 @@ pub fn migrate(conn: &mut Connection, migrations: &[&str], backup_dir: Option<&P
     let target = migrations.len();
     let version = user_version(conn)?;
     if version > target {
-        return Err(AppError::new(
-            ErrorCode::Db,
-            format!("This database was written by a newer Reconio (schema v{version}). Update Reconio to open it."),
-        ));
+        return Err(AppError::new(ErrorCode::Db, format!("This database was written by a newer Reconio (schema v{version}). Update Reconio to open it.")));
     }
     if version == target {
         return Ok(());
     }
     let mut saved: Option<PathBuf> = None;
     if version > 0
-        && let Some(dir) = backup_dir {
-            saved = Some(backup(conn, dir, target).map_err(|e| {
-                AppError::new(
-                    ErrorCode::Db,
-                    format!("Reconio could not copy the database before upgrading it ({}). Nothing was changed.", e.message),
-                )
-            })?);
-        }
+        && let Some(dir) = backup_dir
+    {
+        saved = Some(backup(conn, dir, target).map_err(|e| {
+            AppError::new(ErrorCode::Db, format!("Reconio could not copy the database before upgrading it ({}). Nothing was changed.", e.message))
+        })?);
+    }
     // IMMEDIATE takes the write lock now, and the version is read again under it: two connections
     // that start together (the active engagement and a run) must not both apply the same migration.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

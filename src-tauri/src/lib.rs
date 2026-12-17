@@ -16,7 +16,7 @@ pub mod settings;
 pub mod supervisor;
 pub mod tools;
 
-use commands::{engagement, run as run_cmd, scope as scope_cmd, settings as settings_cmd, tools as tool_cmd, AppState};
+use commands::{AppState, engagement, run as run_cmd, scope as scope_cmd, settings as settings_cmd, tools as tool_cmd};
 use std::sync::Mutex;
 use tauri::Manager;
 
@@ -42,10 +42,11 @@ pub fn run() {
             // ENG-08: reopen the last engagement.
             let mut active = None;
             if let Some(id) = store.last_engagement()?
-                && let Ok((e, edb)) = store.open_engagement(&id) {
-                    commands::set_title(app.handle(), Some(&e.name));
-                    active = Some(edb);
-                }
+                && let Ok((e, edb)) = store.open_engagement(&id)
+            {
+                commands::set_title(app.handle(), Some(&e.name));
+                active = Some(edb);
+            }
             app.manage(AppState { store: Mutex::new(store), active: Mutex::new(active), runs: pipeline::RunManager::new() });
             Ok(())
         })

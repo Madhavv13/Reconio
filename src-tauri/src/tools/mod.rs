@@ -47,10 +47,7 @@ pub const TARGET: &str = env!("RECONIO_TARGET");
 
 pub fn pinned(tool: Tool) -> Option<&'static Pinned> {
     static PARSED: OnceLock<HashMap<String, HashMap<String, Pinned>>> = OnceLock::new();
-    PARSED
-        .get_or_init(|| serde_json::from_str(MANIFEST).unwrap_or_default())
-        .get(TARGET)?
-        .get(tool.name())
+    PARSED.get_or_init(|| serde_json::from_str(MANIFEST).unwrap_or_default()).get(TARGET)?.get(tool.name())
 }
 
 /// Where the sidecar for `tool` is. Tauri copies `externalBin` entries next to the app
@@ -64,9 +61,7 @@ pub fn resolve_path(tool: Tool) -> PathBuf {
         }
     }
     // Debug builds and `cargo test` fall back to the fetched sidecar in src-tauri/binaries.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("binaries")
-        .join(format!("{}-{}{}", tool.name(), TARGET, std::env::consts::EXE_SUFFIX))
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries").join(format!("{}-{}{}", tool.name(), TARGET, std::env::consts::EXE_SUFFIX))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]

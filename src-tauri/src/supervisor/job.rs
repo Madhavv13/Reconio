@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 use tokio::process::Child;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 
 pub(super) struct Job(HANDLE);
@@ -41,9 +41,7 @@ impl Job {
     }
 
     pub(super) fn add(&self, child: &Child) -> std::io::Result<()> {
-        let raw = child
-            .raw_handle()
-            .ok_or_else(|| std::io::Error::other("process already exited"))?;
+        let raw = child.raw_handle().ok_or_else(|| std::io::Error::other("process already exited"))?;
         if unsafe { AssignProcessToJobObject(self.0, raw as HANDLE) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -72,7 +70,7 @@ pub(super) fn assign(child: &Child) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::{resolve_path, Tool};
+    use crate::tools::{Tool, resolve_path};
     use std::process::Stdio;
     use std::time::Duration;
 

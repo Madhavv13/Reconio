@@ -4,9 +4,9 @@
 pub mod engagement;
 pub mod results;
 pub mod run;
-pub mod thirdparty;
 pub mod scope;
 pub mod settings;
+pub mod thirdparty;
 pub mod tools;
 
 use crate::engagements::{EngagementDb, Store};
@@ -73,8 +73,7 @@ pub fn set_title(app: &AppHandle, engagement: Option<&str>) {
 /// Shows a file or folder in the OS file manager. Only Rust-derived paths come here: the webview
 /// has no opener permission and names an engagement by id, never a path (§9.2).
 pub fn reveal(path: &std::path::Path) -> Result<()> {
-    tauri_plugin_opener::reveal_item_in_dir(path)
-        .map_err(|e| AppError::new(ErrorCode::Io, format!("Could not open the file manager: {e}")))
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| AppError::new(ErrorCode::Io, format!("Could not open the file manager: {e}")))
 }
 
 pub type Result<T> = AppResult<T>;

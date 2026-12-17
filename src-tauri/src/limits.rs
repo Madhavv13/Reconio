@@ -42,10 +42,7 @@ fn show(n: usize, bytes: bool) -> String {
 }
 
 fn too_large(what: &str, size: usize, max: usize, bytes: bool, advice: &str) -> AppError {
-    AppError::new(
-        ErrorCode::TooLarge,
-        format!("{what} is {}, and the limit is {}. {advice}", show(size, bytes), show(max, bytes)),
-    )
+    AppError::new(ErrorCode::TooLarge, format!("{what} is {}, and the limit is {}. {advice}", show(size, bytes), show(max, bytes)))
 }
 
 /// Text of at most `max` bytes (the size on disk and over IPC).
@@ -66,13 +63,7 @@ pub fn text_chars(what: &str, s: &str, max: usize) -> AppResult<()> {
 pub fn scope_text(in_text: &str, out_text: &str) -> AppResult<()> {
     let total = in_text.len() + out_text.len();
     if total > SCOPE_TEXT_MAX {
-        return Err(too_large(
-            "The scope text",
-            total,
-            SCOPE_TEXT_MAX,
-            true,
-            "Add the rules in several smaller pastes, or remove lines you do not need.",
-        ));
+        return Err(too_large("The scope text", total, SCOPE_TEXT_MAX, true, "Add the rules in several smaller pastes, or remove lines you do not need."));
     }
     Ok(())
 }

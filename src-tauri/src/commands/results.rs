@@ -2,9 +2,9 @@
 //! core builds the SQL.
 
 use super::{AppState, Result};
+use crate::error::{AppError, ErrorCode};
 use crate::pipeline::store::RunDb;
 use crate::results::filter::{self, FilterError};
-use crate::error::{AppError, ErrorCode};
 use crate::results::{self, HostDetail, ResultCounts, ResultsPage, ResultsQuery, View};
 use tauri::State;
 
@@ -42,6 +42,5 @@ pub fn results_host(state: State<'_, AppState>, subdomain_id: i64) -> Result<Hos
 pub fn results_open_url(state: State<'_, AppState>, http_id: i64) -> Result<()> {
     let (_, folder) = state.active_folder()?;
     let url = results::service_url(&RunDb::open(&folder)?.conn, http_id)?;
-    tauri_plugin_opener::open_url(&url, None::<&str>)
-        .map_err(|e| AppError::new(ErrorCode::Io, format!("Could not open the browser: {e}")))
+    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| AppError::new(ErrorCode::Io, format!("Could not open the browser: {e}")))
 }

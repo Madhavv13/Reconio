@@ -3,17 +3,52 @@
 //! `failed: true` with an `error` string. `host` is the hostname and `host_ip` the IP
 //! (checked on 1.12.0, 2026-11-23).
 
-use super::{clean_host, object, str_field, str_list, ParseStats};
+use super::{ParseStats, clean_host, object, str_field, str_list};
 use crate::pipeline::profile::Profile;
 use std::net::IpAddr;
 
 pub const MIN: super::Version = (1, 6, 0);
 pub const MAX: super::Version = (2, 0, 0);
 const KNOWN: &[&str] = &[
-    "timestamp", "port", "url", "input", "location", "title", "scheme", "webserver", "content_type", "method",
-    "host", "host_ip", "path", "time", "a", "aaaa", "cname", "tech", "words", "lines", "status_code",
-    "content_length", "failed", "error", "knowledgebase", "cdn", "cdn_name", "cdn_type", "resolvers", "final_url",
-    "chain_status_codes", "body_preview", "hash", "jarm", "tls", "http2", "pipeline", "vhost", "favicon",
+    "timestamp",
+    "port",
+    "url",
+    "input",
+    "location",
+    "title",
+    "scheme",
+    "webserver",
+    "content_type",
+    "method",
+    "host",
+    "host_ip",
+    "path",
+    "time",
+    "a",
+    "aaaa",
+    "cname",
+    "tech",
+    "words",
+    "lines",
+    "status_code",
+    "content_length",
+    "failed",
+    "error",
+    "knowledgebase",
+    "cdn",
+    "cdn_name",
+    "cdn_type",
+    "resolvers",
+    "final_url",
+    "chain_status_codes",
+    "body_preview",
+    "hash",
+    "jarm",
+    "tls",
+    "http2",
+    "pipeline",
+    "vhost",
+    "favicon",
     // Seen on real hosts with 1.12.0 (2026-11-23): CPE identification of the server software.
     "cpe",
 ];
@@ -24,12 +59,30 @@ pub fn supports(version: &str) -> bool {
 
 pub fn args(p: &Profile) -> Vec<String> {
     vec![
-        "-silent".into(), "-json".into(), "-probe".into(), "-sc".into(), "-title".into(), "-server".into(),
-        "-td".into(), "-ct".into(), "-cl".into(), "-rt".into(), "-ip".into(), "-cdn".into(), "-location".into(),
-        "-ob".into(), "-p".into(), p.ports(), "-r".into(), p.resolvers.join(","),
-        "-t".into(), p.probe.threads.to_string(),
-        "-rl".into(), p.probe.rate.to_string(),
-        "-timeout".into(), p.probe.timeout.to_string(),
+        "-silent".into(),
+        "-json".into(),
+        "-probe".into(),
+        "-sc".into(),
+        "-title".into(),
+        "-server".into(),
+        "-td".into(),
+        "-ct".into(),
+        "-cl".into(),
+        "-rt".into(),
+        "-ip".into(),
+        "-cdn".into(),
+        "-location".into(),
+        "-ob".into(),
+        "-p".into(),
+        p.ports(),
+        "-r".into(),
+        p.resolvers.join(","),
+        "-t".into(),
+        p.probe.threads.to_string(),
+        "-rl".into(),
+        p.probe.rate.to_string(),
+        "-timeout".into(),
+        p.probe.timeout.to_string(),
     ]
 }
 
@@ -149,11 +202,7 @@ pub fn parse(line: &str, stats: &mut ParseStats) -> Option<Response> {
         Some(serde_json::Value::Bool(true)) => Some(str_field(&o, "cdn_name").unwrap_or_else(|| "cdn".into())),
         _ => None,
     };
-    let error = if failed || status.is_none() {
-        Some(error_class(&str_field(&o, "error").unwrap_or_default()).to_string())
-    } else {
-        None
-    };
+    let error = if failed || status.is_none() { Some(error_class(&str_field(&o, "error").unwrap_or_default()).to_string()) } else { None };
     Some(Response {
         input: clean_host(&input),
         host: str_field(&o, "host").map(|h| clean_host(&h)).unwrap_or_else(|| clean_host(&url_host)),

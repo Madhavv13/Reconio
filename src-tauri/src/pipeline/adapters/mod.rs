@@ -96,7 +96,7 @@ mod tests {
     /// The pinned version of every tool must match its adapter (§9.6).
     #[test]
     fn pinned_versions_have_an_adapter() {
-        use crate::tools::{pinned, Tool};
+        use crate::tools::{Tool, pinned};
         assert!(subfinder::supports(&pinned(Tool::Subfinder).unwrap().version));
         assert!(dnsx::supports(&pinned(Tool::Dnsx).unwrap().version));
         assert!(httpx::supports(&pinned(Tool::Httpx).unwrap().version));

@@ -47,11 +47,13 @@ pub fn fatal(context: &str, error: &dyn std::fmt::Display) -> ! {
         let _ = append(&dir.join(FILE), &entry);
     }
     eprintln!("Reconio {context}: {error}");
-    show_message(&format!("{context}.
+    show_message(&format!(
+        "{context}.
 
 {error}
 
-Nothing was deleted. If this keeps happening, keep the data folder as it is and report the problem."));
+Nothing was deleted. If this keeps happening, keep the data folder as it is and report the problem."
+    ));
     std::process::exit(1)
 }
 
@@ -59,7 +61,7 @@ Nothing was deleted. If this keeps happening, keep the data folder as it is and 
 #[cfg(windows)]
 fn show_message(text: &str) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
     // SAFETY: both strings are NUL-terminated and outlive the call; a null owner window is allowed.
     unsafe {
@@ -114,11 +116,7 @@ fn truncate(s: &str) -> String {
 
 /// A thread name is ours (`tokio-runtime-worker`), but it is still passed through the scrubber.
 fn scrub_word(s: &str) -> String {
-    if s.len() <= 40 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':') {
-        s.to_string()
-    } else {
-        "<redacted>".to_string()
-    }
+    if s.len() <= 40 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':') { s.to_string() } else { "<redacted>".to_string() }
 }
 
 /// A source path as the crate sees it (`src/results/filter.rs`). An absolute path, from a

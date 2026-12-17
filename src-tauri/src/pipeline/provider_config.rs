@@ -79,8 +79,7 @@ pub fn write(engagement_folder: &Path, keys: &[(String, String)]) -> std::io::Re
         std::fs::create_dir_all(&dir)?;
     } else {
         // Fail closed: keys are never written where other accounts could read them.
-        super::private::create_dir(&dir)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("could not restrict the temporary folder to your account: {e}")))?;
+        super::private::create_dir(&dir).map_err(|e| std::io::Error::new(e.kind(), format!("could not restrict the temporary folder to your account: {e}")))?;
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
     let t = TempConfig { config: dir.join(format!("sf-{id}.yaml")), provider_config: dir.join(format!("sf-pc-{id}.yaml")) };

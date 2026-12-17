@@ -130,8 +130,8 @@ pub fn compute(preview: &[PreviewRule], all: &[Rule]) -> Vec<Hint> {
 
 #[cfg(test)]
 mod tests {
-    use crate::scope::parse::preview;
     use crate::scope::Effect;
+    use crate::scope::parse::preview;
 
     use super::HintCode;
 
