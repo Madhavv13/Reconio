@@ -10,7 +10,7 @@ pub mod filter;
 
 use crate::error::{AppError, AppResult, ErrorCode};
 use rusqlite::types::Value;
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::{params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use ts_rs::TS;
@@ -416,8 +416,7 @@ pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
                     r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?))
             },
         )
-        .map(Some)
-        .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })?;
+        .optional()?;
     let Some((host, sources, resolved, wildcard, pending, new, tp, target, decision, how, by, at, first_at, last_at, first_run, last_run)) = raw else {
         return Err(AppError::new(ErrorCode::NotFound, "This host is no longer in the engagement. It may have been removed by a scope change."));
     };
@@ -472,8 +471,7 @@ pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
 pub fn service_url(c: &Connection, http_id: i64) -> AppResult<String> {
     let url: Option<String> = c
         .query_row("SELECT url FROM http_service WHERE id = ?1", [http_id], |r| r.get(0))
-        .map(Some)
-        .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })?;
+        .optional()?;
     let url = url.ok_or_else(|| AppError::new(ErrorCode::NotFound, "This URL is no longer in the engagement."))?;
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) || url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {

@@ -146,8 +146,8 @@ const scenarios = [
       await page.getByRole("button", { name: "Remove status.acme.example" }).focus();
       await page.keyboard.press("Enter");
       await page.getByText("status.acme.example removed.").waitFor();
-      await page.waitForTimeout(100);
-      await expect(`${vp.label} delete rule`, focusLost(page).then((x) => !x), "focus fell to the page body after removing a rule");
+      // keepFocus() moves focus in the next frame: wait for it rather than a fixed delay.
+      await expect(`${vp.label} delete rule`, focusMoves(page, () => !!document.activeElement && document.activeElement !== document.body), "focus fell to the page body after removing a rule");
     },
   },
   {

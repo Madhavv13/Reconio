@@ -5,6 +5,7 @@ import { Screen } from "./shell/Screen";
 import { ErrorBoundary } from "./shell/ErrorBoundary";
 import { EngagementProvider, useEngagement } from "./state/engagement";
 import { RunProvider, useRun } from "./state/run";
+import { CommandsProvider, useCommands, type Command } from "./state/commands";
 import { PipelineBar } from "./shell/PipelineBar";
 import { PipelineScreen } from "./screens/pipeline/PipelineScreen";
 import { InterruptedDialog } from "./screens/pipeline/RunBanners";
@@ -67,6 +68,22 @@ function Shell() {
   };
   const engagementId = active?.engagement.id;
   useEffect(() => setPickedRun(null), [engagementId]);
+
+  // NAV-02/NAV-03: moving between screens, from the palette or by shortcut (palette.html).
+  const hasEngagement = !!active;
+  const go = (id: ScreenId) => () => { setPickedRun(null); setScreen(id); };
+  const goTo: Command[] = [
+    { id: "go.live", group: "Go to", label: "Live hosts", keys: "G L", enabled: hasEngagement, run: go("live") },
+    { id: "go.resolved", group: "Go to", label: "Resolved", keys: "G R", enabled: hasEngagement, run: go("resolved") },
+    { id: "go.subdomains", group: "Go to", label: "Subdomains", keys: "G S", enabled: hasEngagement, run: go("subdomains") },
+    { id: "go.dropped", group: "Go to", label: "Dropped by scope", keys: "G D", enabled: hasEngagement, run: go("dropped") },
+    { id: "go.scope", group: "Go to", label: "Scope", keys: "G P", enabled: hasEngagement, run: go("scope") },
+    { id: "go.pipeline", group: "Go to", label: "Pipeline", enabled: hasEngagement, run: go("pipeline") },
+    { id: "go.engagement", group: "Go to", label: "Engagement settings", enabled: hasEngagement, run: go("engagement") },
+    { id: "settings.open", group: "Settings", label: "Open settings", keys: "Ctrl+,", run: go("settings") },
+    { id: "engagement.new", group: "Engagements", label: "New engagement", run: go("new") },
+  ];
+  useCommands(onboarded ? goTo : [], [hasEngagement, onboarded]);
 
   useEffect(() => {
     onboardingDone().then(setOnboarded);
@@ -173,7 +190,9 @@ export default function App() {
   return (
     <EngagementProvider>
       <RunProvider>
-        <Shell />
+        <CommandsProvider>
+          <Shell />
+        </CommandsProvider>
       </RunProvider>
     </EngagementProvider>
   );

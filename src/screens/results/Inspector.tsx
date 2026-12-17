@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AlertCircle, Copy, ExternalLink, List, Network, RefreshCw, Globe, X } from "lucide-react";
 import { asAppError, resultsHost, resultsOpenUrl, type HostDetail, type LiveRow, type ThirdPartyInfo, type View } from "../../ipc";
 import { announce } from "../../ui/a11y";
+import { copyText } from "../../ui/clipboard";
 import { fmt, fmtTime } from "../../ui/format";
 import { StatusChip } from "./StatusChip";
 
@@ -35,15 +36,6 @@ function notProbed(d: HostDetail): string {
   if (d.pending) return "Waiting for its IPs to be checked against scope.";
   if (!d.resolved) return "Not resolved, so not probed.";
   return "No HTTP response recorded yet.";
-}
-
-async function copy(text: string, what: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    announce(`${what} copied.`);
-  } catch {
-    announce(`The ${what.toLowerCase()} could not be copied.`);
-  }
 }
 
 async function open(h: LiveRow) {
@@ -174,9 +166,9 @@ export function Inspector({ id, host, view, focusToken, onClose, onShowIn }: Pro
       </div>
 
       <div className="row wrap">
-        <button type="button" className="btn btn-sm" onClick={() => void copy(host, "Host")}><Copy {...ic} />Copy host</button>
+        <button type="button" className="btn btn-sm" onClick={() => void copyText(host, "Host")}><Copy {...ic} />Copy host</button>
         {urls.length > 0 && (
-          <button type="button" className="btn btn-sm" onClick={() => void copy(urls.join("\n"), urls.length === 1 ? "URL" : `${fmt(urls.length)} URLs`)}>
+          <button type="button" className="btn btn-sm" onClick={() => void copyText(urls.join("\n"), urls.length === 1 ? "URL" : `${fmt(urls.length)} URLs`)}>
             <Copy {...ic} />{urls.length === 1 ? "Copy URL" : "Copy URLs"}
           </button>
         )}

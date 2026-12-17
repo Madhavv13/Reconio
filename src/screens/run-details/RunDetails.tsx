@@ -5,7 +5,7 @@ import { useRun } from "../../state/run";
 import { asAppError, runDetails, type ChunkRow, type RunDetailsView, type Stage } from "../../ipc";
 import { Segmented } from "../../ui/Segmented";
 import { TableWrap } from "../../ui/TableWrap";
-import { announce } from "../../ui/a11y";
+import { copyText } from "../../ui/clipboard";
 import { fmt, fmtTime } from "../../ui/format";
 import { PROFILE_LABEL, STAGE_NAME, fmtDur, useNow } from "../pipeline/parts";
 
@@ -72,12 +72,7 @@ export function RunDetailsScreen({ runId, onRun, onBack }: { runId: number; onRu
 
   const copyAll = async () => {
     const text = d?.details.args.map((a) => a.command).join("\n") ?? "";
-    try {
-      await navigator.clipboard.writeText(text);
-      announce("Arguments copied.");
-    } catch {
-      announce("The arguments could not be copied.");
-    }
+    await copyText(text, "Arguments");
   };
 
   // The run going on may not be in the history list yet; it is still a choice here.

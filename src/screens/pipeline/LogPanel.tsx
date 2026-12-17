@@ -3,6 +3,7 @@ import { ArrowDown, Copy, FileText, Search } from "lucide-react";
 import { runOpenLog, type Level, type LogLine } from "../../ipc";
 import { Segmented } from "../../ui/Segmented";
 import { announce } from "../../ui/a11y";
+import { copyText } from "../../ui/clipboard";
 import { fmt } from "../../ui/format";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
@@ -47,12 +48,7 @@ export function LogPanel({ lines, total, runId }: { lines: LogLine[]; total: num
 
   const copy = async () => {
     const text = visible.map((l) => `${clock(l.t)}  ${l.tool}  ${l.level}  ${l.msg}`).join("\n");
-    try {
-      await navigator.clipboard.writeText(text);
-      announce(`${fmt(visible.length)} log lines copied.`);
-    } catch {
-      announce("The log could not be copied.");
-    }
+    await copyText(text, `${fmt(visible.length)} log lines`);
   };
 
   const openFile = async () => {
