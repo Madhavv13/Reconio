@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import { FolderOpen, Trash2 } from "lucide-react";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Screen } from "../../shell/Screen";
 import { useEngagement } from "../../state/engagement";
-import type { AppError } from "../../ipc";
+import { asAppError, engagementRevealFolder, type AppError } from "../../ipc";
 import { Dialog } from "../../ui/Dialog";
 import { fmtBytes, fmtTime } from "../../ui/format";
 import { announce, keepFocus } from "../../ui/a11y";
@@ -120,7 +119,7 @@ export function EngagementSettings({ onManageThirdParty }: { onManageThirdParty:
                 <dt>Created</dt><dd>{fmtTime(e.created_at)}</dd>
               </dl>
               <div className="row">
-                <button type="button" className="btn btn-sm" onClick={() => revealItemInDir(`${active.folder}/engagement.db`)}><FolderOpen {...ic} />Open folder</button>
+                <button type="button" className="btn btn-sm" onClick={() => { engagementRevealFolder(active.engagement.id).catch((e) => announce(asAppError(e).message)); }}><FolderOpen {...ic} />Open folder</button>
               </div>
             </div>
           </section>

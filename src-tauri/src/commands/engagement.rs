@@ -1,6 +1,6 @@
 //! Engagement commands (ENG-01 to ENG-06).
 
-use super::{no_engagement, set_title, AppState, Result};
+use super::{no_engagement, reveal, set_title, AppState, Result};
 use crate::engagements::{folder_size, Attestation, Engagement, EngagementDb, NewEngagement, Store};
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -111,6 +111,17 @@ pub fn engagement_delete(app: AppHandle, state: State<'_, AppState>, id: String,
         set_title(&app, None);
     }
     Ok(())
+}
+
+/// Shows an engagement's folder in the file manager. The id must name a saved engagement, so the
+/// path is always one Reconio created.
+#[tauri::command]
+pub fn engagement_reveal_folder(state: State<'_, AppState>, id: String) -> Result<()> {
+    let store = state.store();
+    store.get(&id)?;
+    let folder = store.folder(&id);
+    let db = folder.join("engagement.db");
+    reveal(if db.is_file() { &db } else { &folder })
 }
 
 /// The active engagement's id, for commands that need one.

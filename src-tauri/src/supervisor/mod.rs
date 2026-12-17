@@ -190,26 +190,6 @@ pub async fn batch_lines(
     }
 }
 
-/// Runs a tool, streaming stdout and stderr lines to `emit` in batches. Returns the exit code.
-pub async fn stream(
-    path: &Path,
-    args: &[String],
-    emit: impl FnMut(Vec<ToolLine>) + Send + 'static,
-) -> Result<Option<i32>, SupervisorError> {
-    let mut child = spawn(build_command(path, args)?)?;
-    let (tx, rx) = mpsc::channel(4096);
-    let out = child.stdout.take().map(|r| tokio::spawn(pump(r, Stream::Stdout, tx.clone())));
-    let err = child.stderr.take().map(|r| tokio::spawn(pump(r, Stream::Stderr, tx.clone())));
-    drop(tx);
-    let batcher = tokio::spawn(batch_lines(rx, BATCH_INTERVAL, BATCH_MAX, emit));
-    let status = child.wait().await?;
-    for h in [out, err].into_iter().flatten() {
-        let _ = h.await;
-    }
-    let _ = batcher.await;
-    Ok(status.code())
-}
-
 /// How a job ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobEnd {
@@ -340,10 +320,11 @@ mod tests {
     async fn streams_a_real_tool() {
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = lines.clone();
-        let code = stream(&resolve_path(Tool::Subfinder), &s(&["-version"]), move |b| sink.lock().unwrap().extend(b))
+        let (_keep, cancel) = watch::channel(false);
+        let end = run_job(&resolve_path(Tool::Subfinder), &s(&["-version"]), None, cancel, move |b| sink.lock().unwrap().extend(b))
             .await
             .unwrap();
-        assert_eq!(code, Some(0));
+        assert_eq!(end, JobEnd { code: Some(0), cancelled: false });
         let all = lines.lock().unwrap();
         assert!(all.iter().any(|l| l.text.contains("Current Version")), "{all:?}");
         assert!(all.iter().all(|l| !l.text.contains('\u{1b}')), "lines must be free of colour codes");

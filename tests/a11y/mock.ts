@@ -518,7 +518,8 @@ export function handler(cmd: string, a: any = {}): unknown {
     case "data_info":
       return { folder: "C:\\Users\\pentester\\AppData\\Roaming\\Reconio", engagements: st.engagements.map((e) => ({ id: e.id, name: e.name, size_bytes: 196608 })) };
     case "plugin:app|version": return "0.1.0";
-    case "plugin:opener|reveal_item_in_dir": return null;
+    case "data_folder_reveal":
+    case "engagement_reveal_folder": return null;
     case "run_profiles": return PROFILES;
     case "run_current": return st.active === "e-acme" ? run : null;
     case "run_history": return st.active === "e-acme" ? history() : [];

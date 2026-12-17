@@ -1,6 +1,6 @@
 //! Settings, API keys, onboarding and data-folder commands (SET-01 to SET-09, ONB-01).
 
-use super::{AppState, Result};
+use super::{reveal, AppState, Result};
 use crate::engagements::folder_size;
 use crate::keys::{self, KeyStatus};
 use crate::settings::Settings;
@@ -73,4 +73,10 @@ pub fn data_info(state: State<'_, AppState>) -> Result<DataInfo> {
         .map(|e| EngagementStorage { size_bytes: folder_size(&store.folder(&e.id)), id: e.id, name: e.name })
         .collect();
     Ok(DataInfo { folder: store.root().display().to_string(), engagements })
+}
+
+/// SET-07: shows the data folder in the file manager, selecting `app.db` so the folder opens.
+#[tauri::command]
+pub fn data_folder_reveal(state: State<'_, AppState>) -> Result<()> {
+    reveal(&state.store().root().join("app.db"))
 }

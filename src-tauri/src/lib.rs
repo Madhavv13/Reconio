@@ -17,7 +17,10 @@ use tauri::Manager;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
+        // The opener is for Rust only (results_open_url, run_open_log, the reveal commands). The webview
+        // is granted none of its commands (capabilities/default.json), so its link-click script, which
+        // would call them, is left out.
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .setup(|app| {
             let root = db::default_data_dir(app.path().data_dir()?);
             let store = engagements::Store::open(&root)?;
@@ -34,13 +37,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             tool_cmd::tools_status,
-            tool_cmd::tool_version_stream,
             engagement::engagement_list,
             engagement::engagement_active,
             engagement::engagement_create,
             engagement::engagement_open,
             engagement::engagement_update,
             engagement::engagement_delete,
+            engagement::engagement_reveal_folder,
             scope_cmd::scope_list,
             scope_cmd::scope_parse_preview,
             scope_cmd::scope_apply,
@@ -55,6 +58,7 @@ pub fn run() {
             settings_cmd::keys_set,
             settings_cmd::keys_delete,
             settings_cmd::data_info,
+            settings_cmd::data_folder_reveal,
             run_cmd::run_profiles,
             run_cmd::run_start,
             run_cmd::run_stop,
