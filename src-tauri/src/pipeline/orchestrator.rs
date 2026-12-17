@@ -171,6 +171,7 @@ impl Ctx {
         cancel: watch::Receiver<bool>,
     ) -> Ctx {
         let log = RunLog::open(&folder, run_id);
+        log.hide_keys(&keys);
         let mut stages: Vec<_> = Stage::ALL.iter().map(|s| super::StageView::new(*s)).collect();
         stages[Stage::Bruteforce as usize].state = StageState::Skipped;
         if !profile.probe.enabled {

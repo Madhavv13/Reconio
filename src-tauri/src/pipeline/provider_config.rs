@@ -68,6 +68,8 @@ pub fn saved_keys() -> Vec<(String, String)> {
     keys::SOURCES
         .iter()
         .filter_map(|s| keys::get(s.id).ok().flatten().map(|k| (s.id.to_string(), k)))
+        // A key with a control character was not saved by Reconio; it is not put in a YAML file.
+        .filter(|(_, k)| !k.is_empty() && !k.chars().any(char::is_control))
         .collect()
 }
 

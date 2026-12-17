@@ -4,12 +4,16 @@
 //! - always gets `-duc` (no update check) and `-nc` (no colour), §11.2;
 //! - never gets a self-update or proxy flag (RUN-14);
 //! - starts with the proxy environment variables removed, because httpx >= 1.10 follows them;
+//! - runs with its home and config folders pointed at an empty folder of Reconio's own, so a
+//!   config file in the user's profile (`%APPDATA%\httpx\config.yaml`, `~/.config/dnsx/...`),
+//!   which the tools read on their own, cannot add a proxy, a header or an upload;
 //! - is tied to Reconio's lifetime: a Windows Job Object with KILL_ON_JOB_CLOSE, or a process
 //!   group (plus PR_SET_PDEATHSIG on Linux), so no tool outlives Reconio (NFR-R2).
 
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -23,8 +27,53 @@ pub const PROXY_ENV: [&str; 8] = [
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",
 ];
+/// ProjectDiscovery cloud settings. Nothing here is needed, and a key in the environment would make
+/// httpx upload results if a dashboard flag ever slipped in.
+pub const PDCP_ENV: [&str; 2] = ["PDCP_API_KEY", "PDCP_API_SERVER"];
 pub const ALWAYS_ARGS: [&str; 2] = ["-duc", "-nc"];
-pub const FORBIDDEN_ARGS: [&str; 5] = ["-up", "-update", "-proxy", "-http-proxy", "-socks-proxy"];
+/// Flags no run may pass (RUN-14): self-update, proxies, and the ProjectDiscovery cloud (sign-in,
+/// dashboard upload, result databases). Checked in `-flag`, `--flag` and `-flag=value` forms.
+pub const FORBIDDEN_ARGS: [&str; 21] = [
+    "-up", "-update", "-proxy", "-http-proxy", "-socks-proxy",
+    "-auth", "-ac", "-auth-config", "-pd", "-dashboard", "-pdu", "-dashboard-upload",
+    "-aid", "-asset-id",
+    "-rdb", "-result-db", "-rdbc", "-result-db-config", "-rdbt", "-rdbcs", "-result-db-conn",
+];
+
+static TOOL_HOME: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where the tools think their home and config folders are: an empty folder inside Reconio's data
+/// folder. Call once at start-up. Without it, a folder under the system temp folder is used.
+pub fn set_tool_home(dir: &Path) {
+    let _ = TOOL_HOME.set(dir.to_path_buf());
+}
+
+fn tool_home() -> &'static Path {
+    TOOL_HOME.get_or_init(|| std::env::temp_dir().join("reconio-tool-home"))
+}
+
+/// Creates the empty home and the folder subfinder looks for first.
+fn prepare_home(home: &Path) {
+    let _ = std::fs::create_dir_all(home.join("AppData").join("Roaming").join("subfinder"));
+    let _ = std::fs::create_dir_all(home.join("AppData").join("Local"));
+    let _ = std::fs::create_dir_all(home.join(".config"));
+    let _ = std::fs::create_dir_all(home.join(".cache"));
+    let _ = std::fs::create_dir_all(home.join(".local").join("share"));
+}
+
+/// The environment that points a tool's home and config lookups at `home`. Go's
+/// `os.UserConfigDir` and `os.UserHomeDir` read exactly these.
+fn home_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("HOME", home.to_path_buf()),
+        ("USERPROFILE", home.to_path_buf()),
+        ("APPDATA", home.join("AppData").join("Roaming")),
+        ("LOCALAPPDATA", home.join("AppData").join("Local")),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_CACHE_HOME", home.join(".cache")),
+        ("XDG_DATA_HOME", home.join(".local").join("share")),
+    ]
+}
 
 /// Batching for UI events: at most one message every 50 ms or 500 lines (NFR-P4).
 pub const BATCH_INTERVAL: Duration = Duration::from_millis(50);
@@ -86,8 +135,13 @@ pub fn command(path: &Path, args: &[String], piped_stdin: bool) -> Result<Comman
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for var in PROXY_ENV {
+    for var in PROXY_ENV.iter().chain(PDCP_ENV.iter()) {
         cmd.env_remove(var);
+    }
+    let home = tool_home();
+    prepare_home(home);
+    for (k, v) in home_env(home) {
+        cmd.env(k, v);
     }
     #[cfg(windows)]
     {
@@ -275,6 +329,52 @@ mod tests {
             assert!(matches!(final_args(&s(&[bad])), Err(SupervisorError::ForbiddenFlag(_))), "{bad}");
         }
         assert!(final_args(&s(&["-upload-x"])).is_ok());
+    }
+
+    /// Every way to write a forbidden flag is refused: one or two dashes, with a value after `=`, any
+    /// of the long and short names. Go's flag package is case sensitive and has no abbreviations,
+    /// so `-Proxy` and `-prox` are not the flag; they are unknown flags that the tool rejects.
+    #[test]
+    fn forbidden_flags_are_refused_in_every_form() {
+        for name in FORBIDDEN_ARGS {
+            let bare = name.trim_start_matches('-');
+            for form in [format!("-{bare}"), format!("--{bare}"), format!("-{bare}=x"), format!("--{bare}=http://p:1"), format!("-{bare}="), format!("---{bare}")] {
+                assert!(matches!(final_args(&s(&["-silent", &form])), Err(SupervisorError::ForbiddenFlag(_))), "{form}");
+            }
+        }
+        // A flag that only looks similar is allowed.
+        for ok in ["-proxy-ish", "-pdx", "-updates", "-authors", "-rl", "-r", "-config", "-pc", "8.8.8.8,1.1.1.1", "-upload"] {
+            assert!(final_args(&s(&[ok])).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn the_tools_get_an_empty_home_and_no_cloud_settings() {
+        let cmd = build_command(Path::new("tool"), &[]).unwrap();
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect();
+        let home = tool_home().to_string_lossy().into_owned();
+        for var in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] {
+            let v = envs.get(var).cloned().flatten().unwrap_or_else(|| panic!("{var} not set"));
+            assert!(v.starts_with(&home), "{var} = {v}");
+        }
+        for var in PDCP_ENV {
+            assert_eq!(envs.get(var), Some(&None), "{var} must be removed");
+        }
+    }
+
+    /// The tools see the private folder, whatever the user's own profile says.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_child_sees_the_private_home() {
+        let out = output(Path::new("cmd.exe"), &s(&["/C", "echo", "%APPDATA%;%USERPROFILE%;%HTTP_PROXY%;%PDCP_API_KEY%"])).await.unwrap();
+        let home = tool_home().to_string_lossy().into_owned();
+        assert!(out.contains(&format!("{home}\\AppData\\Roaming;{home};")), "{out}");
+        // An unset variable is echoed as written, so neither proxy nor key is set.
+        assert!(out.contains(";%HTTP_PROXY%;%PDCP_API_KEY%"), "{out}");
     }
 
     #[test]

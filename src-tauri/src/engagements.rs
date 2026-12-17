@@ -204,9 +204,12 @@ impl Store {
 
     /// App settings, with defaults for anything not saved yet.
     pub fn settings(&self) -> AppResult<crate::settings::Settings> {
+        // Whatever is stored is checked again: a value that is out of range (an edited database, an
+        // older version) must not reach a tool's arguments. Invalid settings fall back to defaults.
         Ok(self
             .setting("settings")?
-            .and_then(|v| serde_json::from_str(&v).ok())
+            .and_then(|v| serde_json::from_str::<crate::settings::Settings>(&v).ok())
+            .and_then(|mut s| s.validate().ok().map(|_| s))
             .unwrap_or_default())
     }
 

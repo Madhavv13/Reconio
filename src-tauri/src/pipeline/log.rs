@@ -1,6 +1,7 @@
 //! The run log (RUN-10): every line goes to `logs/<run_id>.log` as NDJSON (rotated at 50 MB,
 //! §10.1) and to the UI in batches. Lines never carry API keys: keys only ever reach subfinder
-//! through the temporary provider config file.
+//! through the temporary provider config file, and any saved key that a tool still echoes in its
+//! own output (an error message, a debug line) is replaced before the line is stored or shown.
 
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -51,6 +52,29 @@ struct Sink {
 pub struct RunLog {
     path: PathBuf,
     sink: Mutex<Sink>,
+    /// Saved key values to hide from every line.
+    secrets: Mutex<Vec<String>>,
+}
+
+/// Keys shorter than this are not hidden: they would also match ordinary words in a log line.
+const MIN_SECRET: usize = 6;
+
+/// What replaces a hidden key.
+pub const REDACTED: &str = "••••";
+
+/// The strings to hide for a key: the key, and for `id:secret` pairs each part.
+fn secrets_of(keys: &[(String, String)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, k) in keys {
+        for part in std::iter::once(k.as_str()).chain(k.split(':')) {
+            if part.chars().count() >= MIN_SECRET && !out.iter().any(|o| o == part) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    // Longest first, so a pair is hidden whole before its parts.
+    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    out
 }
 
 impl RunLog {
@@ -59,7 +83,17 @@ impl RunLog {
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(engagement_folder));
         let file = OpenOptions::new().create(true).append(true).open(&path).ok();
         let bytes = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
-        RunLog { path, sink: Mutex::new(Sink { file: file.map(BufWriter::new), bytes, pending: Vec::new() }) }
+        RunLog { path, sink: Mutex::new(Sink { file: file.map(BufWriter::new), bytes, pending: Vec::new() }), secrets: Mutex::new(Vec::new()) }
+    }
+
+    /// Hides these keys in every line from now on.
+    pub fn hide_keys(&self, keys: &[(String, String)]) {
+        *self.secrets.lock().unwrap_or_else(|p| p.into_inner()) = secrets_of(keys);
+    }
+
+    fn redact(&self, msg: String) -> String {
+        let secrets = self.secrets.lock().unwrap_or_else(|p| p.into_inner());
+        secrets.iter().fold(msg, |m, s| if m.contains(s.as_str()) { m.replace(s.as_str(), REDACTED) } else { m })
     }
 
     pub fn path(&self) -> &Path {
@@ -67,7 +101,7 @@ impl RunLog {
     }
 
     pub fn push(&self, tool: &str, level: Level, msg: impl Into<String>) {
-        let line = LogLine { t: now_ms(), tool: tool.to_string(), level, msg: msg.into() };
+        let line = LogLine { t: now_ms(), tool: tool.to_string(), level, msg: self.redact(msg.into()) };
         let mut s = self.sink.lock().unwrap_or_else(|p| p.into_inner());
         if let Ok(json) = serde_json::to_string(&line) {
             if s.bytes + json.len() as u64 > ROTATE_AT {
@@ -126,5 +160,30 @@ mod tests {
         assert!(log.take().is_empty());
         let t = tail(dir.path(), 7, 2);
         assert_eq!(t.iter().map(|l| l.msg.as_str()).collect::<Vec<_>>(), vec!["line 3", "line 4"]);
+    }
+
+    #[test]
+    fn saved_keys_never_reach_the_file_or_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RunLog::open(dir.path(), 1);
+        let keys = vec![
+            ("github".to_string(), "ghp_abcdefghijklmnop3f2a".to_string()),
+            ("censys".to_string(), "idid1234:secretsecret5678".to_string()),
+            ("short".to_string(), "abc".to_string()),
+        ];
+        log.hide_keys(&keys);
+        log.push("subfinder", Level::Warn, "github: 401 for token ghp_abcdefghijklmnop3f2a, retry");
+        log.push("subfinder", Level::Warn, "censys auth idid1234:secretsecret5678 failed; id idid1234 secret secretsecret5678");
+        log.push("subfinder", Level::Info, "abc stays: too short to hide without hiding words");
+        let shown = log.take();
+        let file = std::fs::read_to_string(path(dir.path(), 1)).unwrap();
+        for text in shown.iter().map(|l| l.msg.clone()).chain(std::iter::once(file)) {
+            for k in ["ghp_abcdefghijklmnop3f2a", "idid1234", "secretsecret5678"] {
+                assert!(!text.contains(k), "{k} leaked: {text}");
+            }
+        }
+        assert_eq!(shown[0].msg, "github: 401 for token ••••, retry");
+        assert_eq!(shown[1].msg, "censys auth •••• failed; id •••• secret ••••");
+        assert!(shown[2].msg.starts_with("abc stays"));
     }
 }

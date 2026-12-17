@@ -32,6 +32,8 @@ pub fn run() {
             let root = db::default_data_dir(app.path().data_dir()?);
             std::fs::create_dir_all(&root)?;
             crash::set_dir(&root);
+            // The tools read config files from their home folder; give them an empty one (§9.3).
+            supervisor::set_tool_home(&root.join("toolhome"));
             // Keys from a run that was killed must not stay on disk (§15.1).
             pipeline::provider_config::clean_all(&root);
             // A database that cannot be opened or upgraded stops Reconio before any window shows, so
