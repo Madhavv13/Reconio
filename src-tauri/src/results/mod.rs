@@ -892,7 +892,7 @@ mod tests {
             tx.execute(
                 "INSERT INTO subdomain (host, root_domain, sources, resolved, first_seen_run, last_seen_run, first_seen_at, last_seen_at)
                  VALUES (?1, 'acme.example', '[\"crtsh\"]', 1, ?2, ?2, ?3, ?3)",
-                rusqlite::params![host, run, i],
+                rusqlite::params![host, run, i as i64],
             )
             .unwrap();
             let id = tx.last_insert_rowid();
@@ -904,7 +904,7 @@ mod tests {
             tx.execute(
                 "INSERT INTO http_service (subdomain_id, url, scheme, port, status_code, title, web_server, tech, ip, first_seen_run, last_seen_run, last_seen_at)
                  VALUES (?1, ?2, 'https', 443, ?3, ?4, 'nginx', '[\"Nginx\",\"React\"]', ?5, ?6, ?6, ?7)",
-                rusqlite::params![id, format!("https://{host}"), [200, 301, 403, 404, 500][i % 5], format!("Page {i}"), format!("203.0.{}.{}", (i / 250) % 250, i % 250 + 1), run, i],
+                rusqlite::params![id, format!("https://{host}"), [200, 301, 403, 404, 500][i % 5], format!("Page {i}"), format!("203.0.{}.{}", (i / 250) % 250, i % 250 + 1), run, i as i64],
             )
             .unwrap();
         }
