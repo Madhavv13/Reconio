@@ -83,8 +83,11 @@ fn parsing_corpus() {
     }
 }
 
+/// An LDH label. Labels with `--` in the third and fourth places are left out: RFC 5891 §4.2.3.1
+/// reserves them for encoded labels (`xn--…`), and the normalizer rightly refuses one that does
+/// not decode, such as `xn--0`.
 fn label() -> impl Strategy<Value = String> {
-    "[a-z][a-z0-9-]{0,8}[a-z0-9]".prop_map(|s| s)
+    "[a-z][a-z0-9-]{0,8}[a-z0-9]".prop_filter("reserved for A-labels", |s| s.get(2..4) != Some("--"))
 }
 
 fn hostname() -> impl Strategy<Value = Vec<String>> {
