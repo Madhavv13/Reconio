@@ -6,9 +6,10 @@
 // ?state=seeded  onboarding done, two engagements, acme.example open with scope rules
 // ?run=done      (default) the last run completed; ?run=none no runs yet; ?run=running run 4 is going
 // ?run=interrupted|paused|queued  run 4 in that state
+// ?program=none (default) |set|stale  the engagement's program profile, with run caps when set
 import { emit } from "@tauri-apps/api/event";
 import type { FilterError, LiveRow, ResolvedRow, ResultsQuery, SortCol, SubRow, View } from "../../src/ipc";
-import type { ActiveEngagement, ChunkRow, ThirdPartyView, TpHost, TpPolicy, Decision, DropRow, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
+import type { ActiveEngagement, CapsView, ChunkRow, ProgramIssue, ProgramProfile, ProgramView, ThirdPartyView, TpHost, TpPolicy, Decision, DropRow, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
 import type { Hint } from "../../src/ipc/bindings/Hint";
 import type { Kind } from "../../src/ipc/bindings/Kind";
 
@@ -92,6 +93,61 @@ function initial(): State {
 
 const st = initial();
 
+// ---------- program (ENG-09, ENG-10) ----------
+// ?program=none (default) no program data; ?program=set the Intigriti example, scope copied 18
+// days ago; ?program=stale the same, copied 92 days ago. Runs carry the caps line when set.
+const programParam = new URLSearchParams(location.search).get("program") ?? "none";
+const dayStamp = (daysAgo: number) => {
+  const d = new Date(Date.now() - daysAgo * 86400000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+const NO_PROGRAM: ProgramProfile = { platform: null, url: null, handle: null, scope_copied_at: null, rules: null, rate_cap: null, rate_unit: "second", headers: [], user_agent: null };
+let prog: ProgramProfile =
+  programParam === "none"
+    ? NO_PROGRAM
+    : {
+        platform: "intigriti",
+        url: "https://app.intigriti.com/programs/acme/acme",
+        handle: "pentester",
+        scope_copied_at: dayStamp(programParam === "stale" ? 92 : 18),
+        rules: "Automated tooling: max. 10 requests /sec.\nRequest header: X-Intigriti-Username: {Username}\nNo denial-of-service testing.\nTesting on production only with accounts created for this program.\nDo not access other users' data. Questions: <security@acme.example>",
+        rate_cap: 10,
+        rate_unit: "second",
+        headers: [{ name: "X-Intigriti-Username", value: "{handle}" }],
+        user_agent: null,
+      };
+const CAPS: CapsView | null =
+  programParam === "none"
+    ? null
+    : { line: "httpx 10/s · 1 header", rate: "10/s", rate_note: "10/s (profile 100/s, program cap 10/s). The lower one is used.", headers: [{ name: "X-Intigriti-Username", value: "pentester" }] };
+
+function programView(): ProgramView {
+  const copied = prog.scope_copied_at ? new Date(`${prog.scope_copied_at}T00:00:00`).getTime() : null;
+  const age = copied == null ? null : Math.floor((Date.now() - copied) / 86400000);
+  const parts = [prog.rate_cap != null ? `httpx ${prog.rate_cap}/${prog.rate_unit === "second" ? "s" : "min"}` : "", prog.headers.length ? `${prog.headers.length} header${prog.headers.length === 1 ? "" : "s"}` : ""].filter(Boolean);
+  return {
+    profile: prog,
+    has_data: JSON.stringify(prog) !== JSON.stringify(NO_PROGRAM),
+    scope_age_days: age,
+    scope_stale: age != null && age > 60,
+    limits: parts.length ? parts.join(" · ") : null,
+  };
+}
+
+/** The four problems the scenarios provoke, with the messages Rust gives. */
+function programIssues(p: ProgramProfile): ProgramIssue[] {
+  const out: ProgramIssue[] = [];
+  if (p.url && !/^https?:\/\/[^/\s]/i.test(p.url)) out.push({ field: "url", index: null, message: "The program URL must start with https:// or http://, followed by the host." });
+  if (p.rules && p.rules.length > 50000) out.push({ field: "rules", index: null, message: `The rules are ${p.rules.length.toLocaleString("en-US")} characters. The limit is 50,000. Keep the parts that matter, such as rate limits and required headers, and link the rest in the program URL.` });
+  if (p.rate_cap != null && (p.rate_cap < 1 || p.rate_cap > (p.rate_unit === "second" ? 2000 : 120000))) {
+    out.push({ field: "rate_cap", index: null, message: `The rate cap must be a whole number from 1 to ${p.rate_unit === "second" ? "2,000" : "120,000"} requests per ${p.rate_unit}. Leave it empty for no cap.` });
+  }
+  p.headers.forEach((h, i) => {
+    if (h.name.toLowerCase() === "host") out.push({ field: "header_name", index: i, message: "Host is not allowed. It could send a request meant for one host to another." });
+  });
+  return out;
+}
+
 // ---------- runs ----------
 const runParam = new URLSearchParams(location.search).get("run") ?? "done";
 const stage = (stage: StageView["stage"], o: Partial<StageView>): StageView => ({
@@ -104,7 +160,7 @@ function runView(id: number, state: RunView["state"]): RunView {
   const waiting = state === "paused" || state === "interrupted";
   const t0 = now - (running ? 41 * 60 : 7 * 86400);
   return {
-    engagement_id: "e-acme", run_id: id, state, profile: "default", roots: ["acme.example"],
+    engagement_id: "e-acme", run_id: id, state, profile: "default", roots: ["acme.example"], caps: CAPS,
     started_at: t0, ended_at: state === "interrupted" ? now - 480 : running ? null : t0 + 72 * 60, error: null, wildcard: 34,
     queue_position: state === "queued" ? 1 : null,
     held: state === "completed" || state === "stopped" ? 0 : 7,
@@ -179,6 +235,7 @@ function details(id: number) {
         { stage: "probe", tool: "httpx", command: "httpx -silent -json -probe -sc -title -server -td -ct -cl -rt -ip -cdn -location -ob -p 80,443 -r <resolvers, 8> -t 25 -rl 100 -timeout 10 -duc -nc" },
       ],
       chunks: [chunk("enumerate", 1, 1, "done", 1, 1284, now - 2400), chunk("resolve", 1, 1000, "done", 1, 712, now - 2100), chunk("resolve", 2, 284, "done", 1, 179, now - 2000), ...probe],
+      caps: CAPS,
       profile_json: JSON.stringify({ name: "default", version: 1, enumerate: { tool: "subfinder", all: false, threads: 10, timeout: 30, rate: 0 }, bruteforce: { enabled: false }, resolve: { tool: "dnsx", threads: 50, rate: 300, retry: 2, records: ["a", "aaaa", "cname"] }, probe: { enabled: true, tool: "httpx", threads: 25, rate: 100, timeout: 10, ports: [80, 443], follow_redirects: false }, chunk: { resolve_size: 1000, probe_size: 100, wait_s: 2, parallel: 2 } }, null, 2),
     },
   };
@@ -501,6 +558,15 @@ export function handler(cmd: string, a: any = {}): unknown {
       return d;
     }
     case "scope_import": return { in_text: a.list === "in" ? a.text : "", out_text: a.list === "out" ? a.text : "", skipped: [] };
+    case "program_get": return programView();
+    case "program_check": return programIssues(a.input);
+    case "program_set": {
+      const issues = programIssues(a.input);
+      if (issues.length) return { issues, program: null };
+      prog = { ...a.input, headers: a.input.headers.filter((h: { name: string; value: string }) => h.name || h.value) };
+      return { issues: [], program: programView() };
+    }
+    case "program_open_url": return null;
     case "settings_get": return st.settings;
     case "settings_set": {
       const s = a.settings as Settings;

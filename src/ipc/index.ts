@@ -181,3 +181,22 @@ export type { ThirdPartyInfo } from "./bindings/ThirdPartyInfo";
 export const resultsHost = (subdomainId: number) => call<HostDetail>("results_host", { subdomainId });
 /** Opens a probed URL in the system browser. Rust reads the URL by id and allows only http(s). */
 export const resultsOpenUrl = (httpId: number) => call<void>("results_open_url", { httpId });
+
+// ---------- program rules, caps and headers (ENG-09, ENG-10) ----------
+import type { ProgramProfile } from "./bindings/ProgramProfile";
+import type { ProgramView } from "./bindings/ProgramView";
+import type { ProgramSaved } from "./bindings/ProgramSaved";
+import type { ProgramIssue } from "./bindings/ProgramIssue";
+export type { ProgramProfile, ProgramView, ProgramSaved, ProgramIssue };
+export type { ProgramField } from "./bindings/ProgramField";
+export type { Platform } from "./bindings/Platform";
+export type { RateUnit } from "./bindings/RateUnit";
+export type { Header } from "./bindings/Header";
+export type { CapsView } from "./bindings/CapsView";
+export const programGet = () => call<ProgramView>("program_get");
+/** The problems with a profile, without saving it; empty when it is valid. */
+export const programCheck = (input: ProgramProfile) => call<ProgramIssue[]>("program_check", { input });
+/** Problems come back in `issues` and nothing is saved; otherwise `program` is what was stored. */
+export const programSet = (input: ProgramProfile) => call<ProgramSaved>("program_set", { input });
+/** Opens the stored program page in the system browser. Rust reads the URL and allows only http(s). */
+export const programOpenUrl = () => call<void>("program_open_url");

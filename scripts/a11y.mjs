@@ -575,6 +575,145 @@ const scenarios = [
       await scan(page, vp, "settings-tools-error");
     },
   },
+  {
+    // ENG-09, ENG-10: the optional Program section of New engagement, with problems on three fields.
+    name: "program-new",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} program on new engagement`;
+      await page.locator(".switcher").click();
+      await page.getByRole("menuitem", { name: "New engagement" }).click();
+      await page.getByRole("heading", { level: 1, name: "New engagement" }).waitFor();
+      const toggle = page.getByRole("button", { name: "Program (optional)" });
+      await expect(w, toggle.getAttribute("aria-expanded").then((v) => v === "false"), "the Program section is not collapsed at first");
+      await toggle.click();
+      await expect(w, toggle.getAttribute("aria-expanded").then((v) => v === "true"), "aria-expanded did not change when the section opened");
+      await page.getByLabel("Platform").selectOption("intigriti");
+      await page.getByLabel("Program URL").fill("ftp://app.intigriti.com/programs/acme");
+      await page.getByLabel("Your handle").fill("pentester");
+      await page.getByLabel("Program rules").fill("Automated tooling: max. 10 requests /sec.\nNo denial-of-service testing.");
+      await page.getByLabel("httpx rate cap").fill("10");
+      await page.getByRole("button", { name: "Add header" }).click();
+      await expect(w, focusMoves(page, () => document.activeElement?.getAttribute("aria-label") === "Header 1 name"), "focus did not move to the new header row");
+      await page.getByLabel("Header 1 name").fill("Host");
+      await page.getByLabel("Header 1 value").fill("{handle}");
+      await scan(page, vp, "program-new-filled");
+
+      // Create with problems: nothing is created, the problems sit on their fields, focus goes to the first.
+      await page.getByLabel("Name", { exact: true }).fill("initech.example");
+      await page.getByLabel("In scope", { exact: true }).fill("initech.example");
+      await page.getByRole("checkbox", { name: /I am authorized/ }).check();
+      await page.getByRole("button", { name: "Create engagement" }).click();
+      await page.getByText("The program URL must start with https://").waitFor();
+      await expect(w, focusMoves(page, () => document.activeElement?.id === "e-pu"), "focus did not move to the first invalid field");
+      await expect(w, page.getByLabel("Program URL").getAttribute("aria-invalid").then((v) => v === "true"), "the URL field is not marked aria-invalid");
+      await expect(w, page.getByLabel("Program URL").getAttribute("aria-describedby").then((v) => v === "e-pu-h"), "the URL field is not described by its error");
+      await expect(w, page.getByLabel("Header 1 name").getAttribute("aria-invalid").then((v) => v === "true"), "the Host header is not marked aria-invalid");
+      await expect(w, page.getByRole("alert").count().then((n) => n === 2), "each problem should be one role=alert message");
+      await expect(w, page.getByRole("heading", { level: 1, name: "New engagement" }).count().then((n) => n === 1), "the engagement was created although the program had problems");
+      await scan(page, vp, "program-new-errors");
+
+      // Fixing a field clears its message. Removing the row puts focus on Add header.
+      await page.getByLabel("Program URL").fill("https://app.intigriti.com/programs/acme/acme");
+      await expect(w, page.getByLabel("Program URL").getAttribute("aria-invalid").then((v) => v === null), "a fixed field still shows its error");
+      await page.getByRole("button", { name: "Remove header 1" }).click();
+      await expect(w, activeIs(page, () => document.activeElement?.textContent?.includes("Add header")), "focus did not move to Add header after removing a row");
+      await page.getByRole("button", { name: "Create engagement" }).click();
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+    },
+  },
+  {
+    // ENG-09, ENG-10: the Program panel of Engagement settings.
+    name: "program-settings",
+    state: "seeded",
+    query: "&program=set",
+    async run(page, vp) {
+      const w = `${vp.label} program settings`;
+      await page.getByRole("button", { name: "Engagement settings" }).click();
+      await page.getByRole("heading", { level: 1, name: "Engagement settings" }).waitFor();
+      await page.getByLabel("Program URL").waitFor();
+      await scan(page, vp, "program-settings");
+      await expect(w, page.getByRole("button", { name: "Save program" }).getAttribute("aria-disabled").then((v) => v === "true"), "Save program is available with nothing changed");
+
+      await page.getByLabel("httpx rate cap").fill("5000");
+      await page.getByLabel("Program URL").fill("ftp://app.intigriti.com/programs/acme");
+      await page.getByRole("button", { name: "Add header" }).click();
+      await page.getByLabel("Header 2 name").fill("Host");
+      await page.getByLabel("Header 2 value").fill("acme.example");
+      await page.getByRole("button", { name: "Save program" }).click();
+      await page.getByText("Not saved. Fix the 3 fields marked above.").waitFor();
+      await expect(w, focusMoves(page, () => document.activeElement?.id === "s-pu"), "focus did not move to the first invalid field");
+      await expect(w, page.locator('[aria-invalid="true"]').count().then((n) => n === 3), "three fields should be marked aria-invalid");
+      await scan(page, vp, "program-settings-errors");
+
+      await page.getByLabel("Program URL").fill("https://app.intigriti.com/programs/acme/acme");
+      await page.getByLabel("httpx rate cap").fill("10");
+      await page.getByRole("button", { name: "Remove header 2" }).click();
+      await page.getByLabel("Your handle").fill("pentester-2");
+      const save = page.getByRole("button", { name: "Save program" });
+      await save.click();
+      await page.getByText("Saved.", { exact: true }).waitFor();
+      await expect(w, activeIs(page, () => document.activeElement?.textContent?.includes("Save program")), "focus left Save program after saving");
+      await expect(w, save.getAttribute("aria-disabled").then((v) => v === "true"), "Save program stayed available after saving");
+    },
+  },
+  {
+    // ENG-09: the program card on Scope: rules as plain text, the page link, the stale hint.
+    name: "program-scope",
+    state: "seeded",
+    query: "&program=set",
+    async run(page, vp) {
+      const w = `${vp.label} program card`;
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await page.getByRole("heading", { level: 2, name: "Program", exact: true }).waitFor();
+      await expect(w, page.getByText("It may have changed.").count().then((n) => n === 0), "the stale hint shows for a scope copied 18 days ago");
+      await page.getByText("httpx 10/s · 1 header").waitFor();
+      await scan(page, vp, "program-card");
+      const more = page.getByRole("button", { name: "Show all 5 lines" });
+      await expect(w, more.getAttribute("aria-expanded").then((v) => v === "false"), "Show all is not collapsed at first");
+      await more.click();
+      await page.getByRole("button", { name: "Show fewer" }).waitFor();
+      // Rules are plain text: a tag-like word stays as typed.
+      await page.getByText("<security@acme.example>").waitFor();
+      await scan(page, vp, "program-card-all");
+      await page.getByRole("button", { name: /Open in browser/ }).click();
+      await expect(w, page.getByRole("alert").count().then((n) => n === 0), "opening the program page showed an error");
+    },
+  },
+  {
+    name: "program-scope-stale",
+    state: "seeded",
+    query: "&program=stale",
+    async run(page, vp) {
+      const w = `${vp.label} stale program scope`;
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await page.getByText("Program scope copied 92 days ago. It may have changed.").waitFor();
+      await scan(page, vp, "program-card-stale");
+      await page.getByRole("button", { name: "Update the date" }).click();
+      await page.getByRole("heading", { level: 1, name: "Engagement settings" }).waitFor();
+      await expect(w, focusMoves(page, () => document.activeElement?.id === "s-prog-t"), "focus did not move to the Program panel");
+      await scan(page, vp, "program-settings-from-scope");
+    },
+  },
+  {
+    // ENG-10, RUN-11: the caps line on the pipeline bar and the Program caps panel of run details.
+    name: "program-caps",
+    state: "seeded",
+    query: "&run=running&program=set",
+    async run(page, vp) {
+      const w = `${vp.label} program caps`;
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await page.getByRole("region", { name: "Pipeline" }).getByText("Program caps applied: httpx 10/s · 1 header").waitFor();
+      await scan(page, vp, "program-caps-pipebar");
+      await page.getByRole("button", { name: "Run details" }).click();
+      await page.getByRole("heading", { level: 1, name: "Run details" }).waitFor();
+      await page.getByRole("heading", { level: 2, name: "Program caps" }).waitFor();
+      await expect(w, page.getByText("X-Intigriti-Username: pentester").count().then((n) => n === 1), "the header sent is not listed once");
+      await scan(page, vp, "program-caps-details");
+    },
+  },
 ];
 
 // ---------- run ----------

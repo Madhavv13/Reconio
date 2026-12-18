@@ -115,11 +115,19 @@ pub struct ProgramView {
     pub scope_age_days: Option<i64>,
     /// The scope-copied date is more than `STALE_AFTER_DAYS` old (day 61 on).
     pub scope_stale: bool,
+    /// The rate cap and header count in one line, such as "httpx 10/s · 2 headers".
+    pub limits: Option<String>,
 }
 
 pub fn view(profile: ProgramProfile, now: i64) -> ProgramView {
     let age = profile.scope_copied_at.as_deref().and_then(validate::epoch_days).map(|copied| now.div_euclid(86_400) - copied);
-    ProgramView { has_data: !profile.is_empty(), scope_age_days: age, scope_stale: age.is_some_and(|d| d > STALE_AFTER_DAYS), profile }
+    ProgramView {
+        has_data: !profile.is_empty(),
+        scope_age_days: age,
+        scope_stale: age.is_some_and(|d| d > STALE_AFTER_DAYS),
+        limits: ProgramRules::limits_line(&profile),
+        profile,
+    }
 }
 
 /// The outcome of saving: the problems with the input (nothing was saved), or the saved profile.

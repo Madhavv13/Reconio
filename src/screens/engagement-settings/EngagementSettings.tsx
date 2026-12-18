@@ -7,12 +7,14 @@ import type { AppError } from "../../ipc";
 import { Dialog } from "../../ui/Dialog";
 import { fmtBytes, fmtTime } from "../../ui/format";
 import { announce, keepFocus } from "../../ui/a11y";
+import { ProgramSettings } from "./ProgramSettings";
 import { ThirdPartySettings } from "./ThirdPartySettings";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
-// Engagement settings: details, authorization record (ENG-03), storage, delete (ENG-06).
-export function EngagementSettings({ onManageThirdParty }: { onManageThirdParty: () => void }) {
+// Engagement settings: details, program (ENG-09, ENG-10), authorization record (ENG-03), storage,
+// delete (ENG-06). `focusProgram`: opened from the Scope screen's "Edit program".
+export function EngagementSettings({ onManageThirdParty, focusProgram }: { onManageThirdParty: () => void; focusProgram: boolean }) {
   const { active, update, remove } = useEngagement();
   const e = active?.engagement;
   const [name, setName] = useState("");
@@ -95,6 +97,8 @@ export function EngagementSettings({ onManageThirdParty }: { onManageThirdParty:
             </div>
           </div>
         </section>
+
+        <ProgramSettings focus={focusProgram} />
 
         <div className="cols">
           <section className="panel">

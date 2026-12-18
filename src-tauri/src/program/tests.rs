@@ -380,3 +380,17 @@ fn the_caps_line_matches_the_prd() {
     assert_eq!(headers_only.caps(100).unwrap().line, "1 header");
     assert!(ProgramRules::default().caps(100).is_none());
 }
+
+#[test]
+fn the_scope_card_limits_count_the_user_agent_and_need_no_handle() {
+    let p = ProgramProfile {
+        rate_cap: Some(30),
+        rate_unit: RateUnit::Minute,
+        headers: vec![header("X-Bug-Bounty", "{handle}")],
+        user_agent: Some("ua/{handle}".into()),
+        ..Default::default()
+    };
+    assert_eq!(view(p, 0).limits.as_deref(), Some("httpx 30/min \u{b7} 2 headers"));
+    assert_eq!(view(ProgramProfile { rate_cap: Some(10), ..Default::default() }, 0).limits.as_deref(), Some("httpx 10/s"));
+    assert_eq!(view(ProgramProfile { handle: Some("h".into()), ..Default::default() }, 0).limits, None);
+}

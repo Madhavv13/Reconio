@@ -77,6 +77,14 @@ impl ProgramRules {
         Ok(ProgramRules { rate_cap: p.rate_cap, rate_unit: p.rate_unit, headers })
     }
 
+    /// The caps line for a stored profile, as the Scope card shows it. It counts headers and
+    /// reads no values, so it needs no handle.
+    pub fn limits_line(profile: &ProgramProfile) -> Option<String> {
+        let ua = profile.user_agent.iter().map(|v| Header { name: "User-Agent".into(), value: v.clone() });
+        let headers = ua.chain(profile.headers.iter().cloned()).collect();
+        ProgramRules { rate_cap: profile.rate_cap, rate_unit: profile.rate_unit, headers }.caps(0).map(|c| c.line)
+    }
+
     /// The httpx rate: the lower of the profile's rate and the cap, never higher than the
     /// profile's (ENG-10). A per-minute cap is compared per second, and becomes `-rlm` only when
     /// it is the lower one, so one run never passes two rate flags. 0 means the profile has no limit.

@@ -161,6 +161,28 @@ export function RunDetailsScreen({ runId, onRun, onBack }: { runId: number; onRu
               </div>
             </section>
 
+            {d.details.caps && (
+              <section className="panel" aria-labelledby="rd-caps">
+                <div className="panel-head">
+                  <h2 className="panel-title" id="rd-caps">Program caps</h2>
+                  <span className="meta muted">Taken from the engagement's Program settings when the run started</span>
+                </div>
+                <div className="panel-body stack">
+                  <p className="body-strong">Program caps applied: {d.details.caps.line}</p>
+                  <dl className="kv">
+                    <dt>httpx rate</dt><dd>{d.details.caps.rate_note}</dd>
+                    {d.details.caps.headers.length > 0 && (
+                      <>
+                        <dt>Headers sent</dt>
+                        <dd>{d.details.caps.headers.map((h, i) => <div key={i}>{h.name}: {h.value}</div>)}</dd>
+                      </>
+                    )}
+                  </dl>
+                  <p className="meta faint">Caps and headers change only the probe stage. subfinder and dnsx do not contact the target. They are not part of any export.</p>
+                </div>
+              </section>
+            )}
+
             <div className="cols">
               <section className="panel" aria-labelledby="rd-chunks">
                 <div className="panel-head wrap-head">

@@ -12,4 +12,8 @@ has_data: boolean, scope_age_days: number | null,
 /**
  * The scope-copied date is more than `STALE_AFTER_DAYS` old (day 61 on).
  */
-scope_stale: boolean, };
+scope_stale: boolean, 
+/**
+ * The rate cap and header count in one line, such as "httpx 10/s · 2 headers".
+ */
+limits: string | null, };

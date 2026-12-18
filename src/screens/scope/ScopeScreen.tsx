@@ -3,14 +3,15 @@ import { Check, ClipboardPaste, Plus, Search, Shield, Trash2, Upload } from "luc
 import { Screen } from "../../shell/Screen";
 import { useEngagement } from "../../state/engagement";
 import {
-  scopeDelete, scopeImport, scopeList, scopeTest,
-  type AppError, type Decision, type Effect, type Rule, type ScopeView,
+  programGet, scopeDelete, scopeImport, scopeList, scopeTest,
+  type AppError, type Decision, type Effect, type ProgramView, type Rule, type ScopeView,
 } from "../../ipc";
 import { KIND_LABEL, fmt, fmtTime, plural } from "../../ui/format";
 import { Segmented } from "../../ui/Segmented";
 import { announce, keepFocus } from "../../ui/a11y";
 import { AddRuleDialog } from "./AddRuleDialog";
 import { BulkPasteDialog } from "./BulkPasteDialog";
+import { ProgramCard } from "./ProgramCard";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
@@ -56,10 +57,11 @@ function TestResult({ input, d }: { input: string; d: Decision }) {
 
 type Import = { in: string; out: string; target: Effect; note?: string };
 
-// Scope (SCOPE-01 to SCOPE-03, SCOPE-06, SCOPE-08, SCOPE-09).
-export function ScopeScreen() {
+// Scope (SCOPE-01 to SCOPE-03, SCOPE-06, SCOPE-08, SCOPE-09), with the program card (ENG-09).
+export function ScopeScreen({ onEditProgram }: { onEditProgram: () => void }) {
   const { active, refresh } = useEngagement();
   const [view, setView] = useState<ScopeView | null>(null);
+  const [program, setProgram] = useState<ProgramView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<null | "paste" | "add">(null);
   const [imported, setImported] = useState<Import | undefined>();
@@ -72,7 +74,9 @@ export function ScopeScreen() {
 
   const load = useCallback(async () => {
     try {
-      setView(await scopeList());
+      const [scope, prog] = await Promise.all([scopeList(), programGet()]);
+      setView(scope);
+      setProgram(prog);
       setError(null);
     } catch (e) {
       setError((e as AppError).message);
@@ -164,6 +168,7 @@ export function ScopeScreen() {
             <span><span className="callout-title">A run cannot start with this scope.</span> {view.block.message}</span>
           </div>
         )}
+        {program?.has_data && <ProgramCard view={program} onEdit={onEditProgram} />}
         <div className="cols-side">
           <div className="stack" style={{ gap: "var(--space-6)" }}>
             {view && view.rules.length === 0 ? (

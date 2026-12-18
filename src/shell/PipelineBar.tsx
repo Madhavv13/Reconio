@@ -142,6 +142,7 @@ export function PipelineBar({ onDropped, onThirdParty }: { onDropped: () => void
           {value != null && <span>{Math.round(value * 100)}%</span>}
         </div>
         <Progress label="Current stage progress" value={value} />
+        {view.caps && <span className="meta muted pipe-caps">Program caps applied: {view.caps.line}</span>}
       </div>
       <button type="button" className="btn btn-sm btn-plain" style={{ whiteSpace: "nowrap" }} title="Dropped by scope this run" onClick={onDropped}>
         <Ban {...ic} />

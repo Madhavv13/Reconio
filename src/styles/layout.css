@@ -77,6 +77,16 @@ a{color:inherit;text-decoration:none}
 /* pipeline bar sits centered; stage labels carry counts */
 .pipe-stage .mono{font-size:12px;color:var(--text-2)}
 .pipe-count span{white-space:nowrap}
+/* the caps line (ENG-10) is a third row of the meter, so the meter grows to fit it */
+.pipe-meter{width:auto;min-width:188px}
+.pipe-caps{white-space:nowrap}
+
+/* program section (ENG-09, ENG-10): the form on New engagement, and one header row */
+.program-box{display:grid;gap:var(--space-4);padding:var(--space-4);border:1px solid var(--line-2);border-radius:var(--radius-md);background:var(--ink-1)}
+.hdr-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) auto;grid-template-areas:"name value del";gap:var(--space-2);align-items:start}
+.hdr-row>:nth-child(1){grid-area:name}
+.hdr-row>:nth-child(2){grid-area:value}
+.hdr-row>:nth-child(3){grid-area:del}
 
 /* onboarding: no app shell, one centered column on the window ground */
 .onb{min-height:100%;display:grid;grid-template-rows:auto 1fr;gap:var(--space-6);padding:var(--space-6)}
@@ -139,6 +149,7 @@ button.nav-item,button.menu-item{border:0;background:transparent;width:100%;font
   .set-row{flex-wrap:wrap}
   .onb-top,.steps{flex-wrap:wrap}
   .scope-row{height:auto;min-height:var(--size-row);flex-wrap:wrap;padding-top:6px;padding-bottom:6px}
+  .hdr-row{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name del" "value del"}
   .fn-legend{padding-left:0}
   /* the pipeline bar spans the content and wraps instead of running off both sides */
   .pipebar.float-bottom{left:var(--space-3);right:var(--space-3);transform:none;height:auto;flex-wrap:wrap;row-gap:6px;padding:6px 8px}

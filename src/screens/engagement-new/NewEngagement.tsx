@@ -1,8 +1,12 @@
-import { useState, type ReactNode } from "react";
-import { ArrowLeft } from "lucide-react";
+import { useRef, useState, type ReactNode } from "react";
+import { ArrowLeft, ChevronDown, ChevronRight } from "lucide-react";
 import { useEngagement } from "../../state/engagement";
-import { type AppError } from "../../ipc";
+import { programCheck, programSet, type AppError, type ProgramIssue } from "../../ipc";
+import { announce } from "../../ui/a11y";
+import { localDate, plural } from "../../ui/format";
 import { ScopePreview, applyHintAction, usePreview } from "../scope/preview";
+import { emptyDraft, isUntouched, profileOf } from "../program/draft";
+import { ProgramForm, focusFirstInvalid } from "../program/ProgramForm";
 
 type Props = {
   /** Called after the engagement is created and opened. */
@@ -18,9 +22,9 @@ type Props = {
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
 // New engagement (ENG-01, SCOPE-02, SCOPE-12, ENG-04): name, client, the two scope lists
-// as the program page publishes them, a live preview, and the authorization checkbox.
-// Used by the app (mockup engagement-new.html) and by onboarding step 4
-// (mockup onboarding-4-engagement.html).
+// as the program page publishes them, a live preview, an optional Program section (ENG-09,
+// ENG-10), and the authorization checkbox. Used by the app (mockup engagement-new.html) and by
+// onboarding step 4 (mockup onboarding-4-engagement.html), which has no Program section.
 export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Props) {
   const onboarding = !!onBack;
   const { create } = useEngagement();
@@ -30,13 +34,37 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
   const [authorized, setAuthorized] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<AppError | null>(null);
+  const [today] = useState(localDate);
+  const [programOpen, setProgramOpen] = useState(false);
+  const [program, setProgram] = useState(() => emptyDraft(today));
+  const [programIssues, setProgramIssues] = useState<ProgramIssue[]>([]);
+  // The engagement exists but its program could not be saved: say so instead of leaving.
+  const [programFailed, setProgramFailed] = useState<string | null>(null);
+  const programBox = useRef<HTMLDivElement>(null);
   const preview = usePreview(texts.in, texts.out, true);
 
   const submit = async () => {
     setBusy(true);
     setError(null);
     try {
+      const profile = onboarding || isUntouched(program, today) ? null : profileOf(program);
+      const issues = profile ? await programCheck(profile) : [];
+      if (issues.length) {
+        setProgramIssues(issues);
+        setProgramOpen(true);
+        announce(`Not created. Fix the ${plural(issues.length, "field")} marked under Program.`);
+        focusFirstInvalid(programBox.current);
+        return;
+      }
       await create({ name, client: client || null, notes: null, in_text: texts.in, out_text: texts.out, authorized });
+      if (profile) {
+        try {
+          await programSet(profile);
+        } catch (e) {
+          setProgramFailed((e as AppError).message);
+          return;
+        }
+      }
       onCreated();
     } catch (e) {
       setError(e as AppError);
@@ -105,6 +133,20 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
           />
         )}
 
+        {!onboarding && (
+          <div className="stack" style={{ gap: "var(--space-3)" }}>
+            <div className="row">
+              <button type="button" className="btn btn-plain" aria-expanded={programOpen} aria-controls="e-prog" onClick={() => setProgramOpen(!programOpen)}>
+                {programOpen ? <ChevronDown {...ic} /> : <ChevronRight {...ic} />}Program (optional)
+              </button>
+              <span className="meta muted">Platform, rules, rate cap and headers for this program.</span>
+            </div>
+            <div className="program-box" id="e-prog" ref={programBox} hidden={!programOpen}>
+              <ProgramForm prefix="e" draft={program} onChange={setProgram} issues={programIssues} onIssues={setProgramIssues} />
+            </div>
+          </div>
+        )}
+
         <label className="choice" style={{ alignItems: "flex-start" }}>
           <input type="checkbox" className="check" checked={authorized} onChange={(e) => setAuthorized(e.target.checked)} style={{ marginTop: 2 }} />
           <span>
@@ -114,6 +156,11 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
           </span>
         </label>
 
+        {programFailed && (
+          <div className="callout callout-err" role="alert">
+            <span>The engagement was created, but its program settings were not saved: {programFailed} Add them in Engagement settings, under Program.</span>
+          </div>
+        )}
         {error && !nameError && (
           <div className="callout callout-err" role="alert">
             <span>{error.message}</span>
@@ -125,9 +172,13 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
         {onCancel && <button type="button" className="btn btn-plain" onClick={onCancel}>Cancel</button>}
         <span className="spacer" />
         {footerExtra}
-        <button type="button" className="btn btn-primary" disabled={!ready} onClick={submit}>
-          {busy ? "Creating" : "Create engagement"}
-        </button>
+        {programFailed ? (
+          <button type="button" className="btn btn-primary" onClick={onCreated}>Open engagement</button>
+        ) : (
+          <button type="button" className="btn btn-primary" disabled={!ready} onClick={submit}>
+            {busy ? "Creating" : "Create engagement"}
+          </button>
+        )}
       </div>
     </section>
   );

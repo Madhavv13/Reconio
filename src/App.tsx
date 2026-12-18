@@ -62,6 +62,12 @@ function Shell() {
   const [pickedRun, setPickedRun] = useState<number | null>(null);
   // Third-party hosts opened from Engagement settings → Manage: scroll to the remembered list.
   const [tpRemembered, setTpRemembered] = useState(false);
+  // Engagement settings opened from the Scope screen's "Edit program": show the Program panel.
+  const [programFocus, setProgramFocus] = useState(false);
+  const openProgram = () => {
+    setProgramFocus(true);
+    setScreen("engagement");
+  };
   const openThirdParty = (remembered: boolean) => {
     setTpRemembered(remembered);
     setScreen("third-party");
@@ -71,7 +77,7 @@ function Shell() {
 
   // NAV-02/NAV-03: moving between screens, from the palette or by shortcut (palette.html).
   const hasEngagement = !!active;
-  const go = (id: ScreenId) => () => { setPickedRun(null); setScreen(id); };
+  const go = (id: ScreenId) => () => { setPickedRun(null); setProgramFocus(false); setScreen(id); };
   const goTo: Command[] = [
     { id: "go.live", group: "Go to", label: "Live hosts", keys: "G L", enabled: hasEngagement, run: go("live") },
     { id: "go.resolved", group: "Go to", label: "Resolved", keys: "G R", enabled: hasEngagement, run: go("resolved") },
@@ -157,8 +163,8 @@ function Shell() {
     resolved: () => <ResultsScreen view="resolved" onPipeline={() => setScreen("pipeline")} onView={setScreen} />,
     live: () => <ResultsScreen view="live" onPipeline={() => setScreen("pipeline")} onView={setScreen} />,
     dropped: () => <DroppedScreen runId={pickedRun} onRun={setPickedRun} onEditScope={() => setScreen("scope")} />,
-    scope: () => <ScopeScreen />,
-    engagement: () => <EngagementSettings onManageThirdParty={() => openThirdParty(true)} />,
+    scope: () => <ScopeScreen onEditProgram={openProgram} />,
+    engagement: () => <EngagementSettings onManageThirdParty={() => openThirdParty(true)} focusProgram={programFocus} />,
     settings: () => <Settings />,
   };
 
@@ -169,7 +175,7 @@ function Shell() {
           items={nav}
           bottom={bottom}
           current={NAV_OF[current] ?? current}
-          onSelect={(id) => { setPickedRun(null); setScreen(id as ScreenId); }}
+          onSelect={(id) => { setPickedRun(null); setProgramFocus(false); setScreen(id as ScreenId); }}
           onNewEngagement={() => setScreen("new")}
         />
       </div>
