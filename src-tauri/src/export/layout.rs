@@ -1,8 +1,8 @@
 //! How rows are written in each format (PRD §14). Rows go straight to the writer one at a
 //! time, so a large export never sits in memory whole.
 
-use super::records::Cell;
 use super::Format;
+use super::records::Cell;
 use std::borrow::Cow;
 use std::io::{self, Write};
 

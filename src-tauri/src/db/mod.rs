@@ -7,8 +7,9 @@
 //! ```
 
 use crate::error::{AppError, AppResult, ErrorCode};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const APP_MIGRATIONS: &[&str] = &[include_str!("sql/app_v1.sql")];
@@ -27,44 +28,132 @@ pub fn default_data_dir(os_data_dir: PathBuf) -> PathBuf {
 /// Opens a database with Reconio's settings: WAL and synchronous=NORMAL (NFR-R1), foreign keys on.
 pub fn open(path: &Path) -> AppResult<Connection> {
     let conn = Connection::open(path)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // Switching to WAL while another connection does the same fails at once with "locked", without
+    // waiting on the busy timeout, so wait here.
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(rusqlite::Error::SqliteFailure(f, _)) if f.code == rusqlite::ErrorCode::DatabaseBusy && std::time::Instant::now() < give_up => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => break other?,
+        }
+    }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(conn)
 }
 
-/// Brings a database up to the latest schema. Migrations are forward only and run in one
-/// transaction. An existing database is copied to `backup_dir` first (UPD-04).
-pub fn migrate(conn: &mut Connection, migrations: &[&str], backup_dir: Option<&Path>) -> AppResult<()> {
-    let version: usize = conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? as usize;
-    if version > migrations.len() {
-        return Err(AppError::new(
-            ErrorCode::Db,
-            format!("This database was written by a newer Reconio (schema v{version}). Update Reconio to open it."),
-        ));
+fn user_version(conn: &Connection) -> AppResult<usize> {
+    Ok(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?.max(0) as usize)
+}
+
+/// A copy of the database for UPD-04, in `dir`. The name carries the target version and the time;
+/// a second copy in the same second gets a number, so a retry after a failure is never blocked.
+fn backup(conn: &Connection, dir: &Path, target: usize) -> AppResult<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let stamp = now();
+    let mut file = dir.join(format!("before-v{target}-{stamp}.db"));
+    let mut n = 1;
+    while file.exists() {
+        n += 1;
+        file = dir.join(format!("before-v{target}-{stamp}-{n}.db"));
     }
-    if version == migrations.len() {
+    conn.execute("VACUUM INTO ?1", [file.to_string_lossy()])?;
+    Ok(file)
+}
+
+/// Brings a database up to the latest schema. Migrations are forward only. An existing database is
+/// copied to `backup_dir` first (UPD-04), then every pending migration runs in one transaction:
+/// if any statement fails, the transaction rolls back and the database is exactly as it was
+/// (SQLite DDL is transactional, and so is `user_version`). The error says so.
+pub fn migrate(conn: &mut Connection, migrations: &[&str], backup_dir: Option<&Path>) -> AppResult<()> {
+    let target = migrations.len();
+    let version = user_version(conn)?;
+    if version > target {
+        return Err(AppError::new(ErrorCode::Db, format!("This database was written by a newer Reconio (schema v{version}). Update Reconio to open it.")));
+    }
+    if version == target {
         return Ok(());
     }
-    if version > 0 {
-        if let Some(dir) = backup_dir {
-            std::fs::create_dir_all(dir)?;
-            let file = dir.join(format!("before-v{}-{}.db", migrations.len(), now()));
-            conn.execute("VACUUM INTO ?1", [file.to_string_lossy()])?;
-        }
+    let mut saved: Option<PathBuf> = None;
+    if version > 0
+        && let Some(dir) = backup_dir
+    {
+        saved = Some(backup(conn, dir, target).map_err(|e| {
+            AppError::new(ErrorCode::Db, format!("Reconio could not copy the database before upgrading it ({}). Nothing was changed.", e.message))
+        })?);
     }
-    let tx = conn.transaction()?;
-    for m in &migrations[version..] {
-        tx.execute_batch(m)?;
+    // IMMEDIATE takes the write lock now, and the version is read again under it: two connections
+    // that start together (the active engagement and a run) must not both apply the same migration.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version = user_version(&tx)?;
+    if version >= target {
+        return Ok(());
     }
-    tx.pragma_update(None, "user_version", migrations.len() as i64)?;
+    for (i, m) in migrations.iter().enumerate().skip(version) {
+        tx.execute_batch(m).map_err(|e| {
+            let kept = match &saved {
+                Some(_) => " A copy from before the upgrade is in the backups folder.",
+                None => "",
+            };
+            AppError::new(
+                ErrorCode::Db,
+                format!("Upgrading the database to schema v{} failed ({e}). Reconio undid the upgrade, so your data is unchanged.{kept} Please report this problem.", i + 1),
+            )
+        })?;
+    }
+    tx.pragma_update(None, "user_version", target as i64)?;
     tx.commit()?;
     Ok(())
 }
 
+/// NFR-R3: `PRAGMA quick_check`. None when the database is sound, else the first problem found
+/// (a database too damaged to read counts as unsound).
+pub fn quick_check(path: &Path) -> Option<String> {
+    let result = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|c| {
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        let mut st = c.prepare("PRAGMA quick_check")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    });
+    match result {
+        Ok(rows) if rows.len() == 1 && rows[0] == "ok" => None,
+        Ok(rows) => Some(rows.into_iter().next().unwrap_or_else(|| "no result from the check".into())),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// Engagement folders whose database failed the integrity check. Every connection that Reconio
+/// opens for such a folder is read-only (`open_for`), so nothing can write to a damaged file.
+static READ_ONLY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn read_only_list() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    READ_ONLY.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+pub fn set_read_only(folder: &Path, on: bool) {
+    let mut list = read_only_list();
+    list.retain(|f| f != folder);
+    if on {
+        list.push(folder.to_path_buf());
+    }
+}
+
+pub fn is_read_only(folder: &Path) -> bool {
+    read_only_list().iter().any(|f| f == folder)
+}
+
+/// A read-only connection: no pragmas that write, no migration.
+pub fn open_read_only(path: &Path) -> AppResult<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -88,7 +177,8 @@ mod tests {
         let mut c = open(&dir.path().join("engagement.db")).unwrap();
         migrate(&mut c, &ENGAGEMENT_MIGRATIONS[..2], None).unwrap();
         c.execute("INSERT INTO meta (key, value) VALUES ('engagement_id', 'e1')", []).unwrap();
-        c.execute("INSERT INTO scope_rule (kind, effect, pattern, normalized, created_at) VALUES ('domain', 'in', 'acme.example', 'acme.example', 1)", []).unwrap();
+        c.execute("INSERT INTO scope_rule (kind, effect, pattern, normalized, created_at) VALUES ('domain', 'in', 'acme.example', 'acme.example', 1)", [])
+            .unwrap();
         assert!(c.prepare("SELECT name FROM program_header").is_err(), "v2 has no program_header");
 
         let backups = dir.path().join("backups");
@@ -111,5 +201,121 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path().join("backups")).unwrap().count(), 1);
         let e = migrate(&mut c, &["CREATE TABLE a (x)"], None).unwrap_err();
         assert!(e.message.contains("newer Reconio"));
+    }
+
+    fn version(c: &Connection) -> i64 {
+        c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap()
+    }
+
+    fn has_table(c: &Connection, name: &str) -> bool {
+        c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |r| r.get::<_, i64>(0)).unwrap() == 1
+    }
+
+    /// UPD-04: when migration N+1 fails, the database is exactly as it was before, the error says
+    /// so, and the pre-upgrade copy is there.
+    #[test]
+    fn a_failed_migration_leaves_the_database_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let mut c = open(&dir.path().join("x.db")).unwrap();
+        let v1 = "CREATE TABLE a (x INTEGER); INSERT INTO a VALUES (1), (2)";
+        migrate(&mut c, &[v1], None).unwrap();
+        // v2 changes things first and then fails on its last statement.
+        let v2 = "CREATE TABLE b (y); INSERT INTO a VALUES (3); ALTER TABLE a ADD COLUMN z; INSERT INTO missing VALUES (1)";
+        let e = migrate(&mut c, &[v1, v2], Some(&backups)).unwrap_err();
+        assert!(e.message.contains("schema v2 failed") && e.message.contains("your data is unchanged"), "{}", e.message);
+        assert!(e.message.contains("backups folder"), "{}", e.message);
+
+        assert_eq!(version(&c), 1, "the version did not move");
+        assert!(!has_table(&c, "b"), "the new table was rolled back");
+        let rows: Vec<i64> = c.prepare("SELECT x FROM a ORDER BY x").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, vec![1, 2], "the inserted row and the new column are gone");
+        assert!(c.prepare("SELECT z FROM a").is_err());
+        assert_eq!(quick_check(&dir.path().join("x.db")), None);
+
+        // The copy holds the data as it was, and a second attempt in the same second is not blocked by it.
+        let copies: Vec<_> = std::fs::read_dir(&backups).unwrap().flatten().collect();
+        assert_eq!(copies.len(), 1);
+        let copy = Connection::open(copies[0].path()).unwrap();
+        assert_eq!(copy.query_row("SELECT COUNT(*) FROM a", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert!(migrate(&mut c, &[v1, v2], Some(&backups)).is_err());
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 2);
+
+        // A corrected migration then applies cleanly on the same database.
+        migrate(&mut c, &[v1, "CREATE TABLE b (y); INSERT INTO a VALUES (3)"], Some(&backups)).unwrap();
+        assert_eq!(version(&c), 2);
+        assert!(has_table(&c, "b"));
+    }
+
+    /// Several pending migrations are one step: if the last fails, the first is undone too.
+    #[test]
+    fn several_pending_migrations_apply_all_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = open(&dir.path().join("x.db")).unwrap();
+        migrate(&mut c, &["CREATE TABLE a (x)"], None).unwrap();
+        let e = migrate(&mut c, &["CREATE TABLE a (x)", "CREATE TABLE b (y)", "CREATE TABLE c (z)", "oops"], None).unwrap_err();
+        assert!(e.message.contains("schema v4 failed"), "{}", e.message);
+        assert_eq!(version(&c), 1);
+        assert!(!has_table(&c, "b") && !has_table(&c, "c"));
+
+        // A brand-new database that fails stays empty, and there is no copy to take.
+        let mut fresh = open(&dir.path().join("fresh.db")).unwrap();
+        let e = migrate(&mut fresh, &["CREATE TABLE a (x)", "oops"], Some(&dir.path().join("fresh-backups"))).unwrap_err();
+        assert!(e.message.contains("schema v2 failed") && !e.message.contains("backups folder"), "{}", e.message);
+        assert_eq!(version(&fresh), 0);
+        assert!(!has_table(&fresh, "a"));
+        assert!(!dir.path().join("fresh-backups").exists());
+    }
+
+    /// The active engagement and a run both open the same file at launch; the migration must run once.
+    #[test]
+    fn connections_opening_together_migrate_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.db");
+        let migrations = ["CREATE TABLE a (x)", "CREATE TABLE b (y)"];
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let (path, backups) = (path.clone(), dir.path().join("backups"));
+                std::thread::spawn(move || {
+                    let mut c = open(&path).unwrap();
+                    migrate(&mut c, &migrations, Some(&backups)).unwrap();
+                    version(&c)
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), 2);
+        }
+    }
+
+    #[test]
+    fn quick_check_finds_damage_and_garbage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.db");
+        {
+            let mut c = open(&path).unwrap();
+            migrate(&mut c, &["CREATE TABLE a (x TEXT); CREATE INDEX ia ON a(x)"], None).unwrap();
+            for i in 0..2000 {
+                c.execute("INSERT INTO a VALUES (?1)", [format!("row {i} {}", "x".repeat(40))]).unwrap();
+            }
+        }
+        assert_eq!(quick_check(&path), None);
+        damage(&path);
+        assert!(quick_check(&path).is_some());
+        std::fs::write(&path, b"this is not a database at all").unwrap();
+        assert!(quick_check(&path).is_some());
+        assert!(quick_check(&dir.path().join("missing.db")).is_some());
+    }
+
+    /// Overwrites the middle of the file with junk, as a failing disk or a torn write might.
+    pub(crate) fn damage(path: &Path) {
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let mut bytes = std::fs::read(path).unwrap();
+        assert!(bytes.len() > 3 * 4096, "needs a few pages to damage");
+        for b in bytes.iter_mut().skip(4096).take(2 * 4096) {
+            *b = 0xA5;
+        }
+        std::fs::write(path, bytes).unwrap();
     }
 }

@@ -61,12 +61,15 @@ async fn orphan_child_process() {
         .create(NewEngagement { name: "orphan".into(), client: None, notes: None, in_text: "slow.example".into(), out_text: String::new(), authorized: true })
         .unwrap();
     let tool = PathBuf::from(tool);
-    let tools = ToolSet {
-        paths: [Tool::Subfinder, Tool::Dnsx, Tool::Httpx].into_iter().map(|t| (t, tool.clone())).collect(),
-        versions: HashMap::new(),
-    };
+    let tools = ToolSet { paths: [Tool::Subfinder, Tool::Dnsx, Tool::Httpx].into_iter().map(|t| (t, tool.clone())).collect(), versions: HashMap::new() };
     let m = RunManager::new();
-    let req = StartRequest { engagement_id: e.id.clone(), folder: store.folder(&e.id), settings: Settings::default(), profile: ProfileName::Passive, tools: Some(tools) };
+    let req = StartRequest {
+        engagement_id: e.id.clone(),
+        folder: store.folder(&e.id),
+        settings: Settings::default(),
+        profile: ProfileName::Passive,
+        tools: Some(tools),
+    };
     m.start(req, Arc::new(Quiet)).await.unwrap();
     println!("ORPHAN-CHILD-STARTED");
     tokio::time::sleep(Duration::from_secs(120)).await;

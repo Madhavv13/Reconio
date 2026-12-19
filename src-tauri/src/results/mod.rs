@@ -12,7 +12,7 @@ pub(crate) mod testutil;
 
 use crate::error::{AppError, AppResult, ErrorCode};
 use rusqlite::types::Value;
-use rusqlite::{params_from_iter, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use ts_rs::TS;
@@ -199,8 +199,7 @@ fn sort_expr(view: View, col: SortCol) -> Option<&'static str> {
 fn order_by(view: View, sort: Option<Sort>) -> AppResult<String> {
     let tiebreak = if view == View::Live { "h.url" } else { "s.host" };
     let Some(sort) = sort else { return Ok(format!("ORDER BY {tiebreak}")) };
-    let expr = sort_expr(view, sort.col)
-        .ok_or_else(|| AppError::new(ErrorCode::Invalid, "That column can't be sorted in this view."))?;
+    let expr = sort_expr(view, sort.col).ok_or_else(|| AppError::new(ErrorCode::Invalid, "That column can't be sorted in this view."))?;
     let dir = if sort.desc { "DESC" } else { "ASC" };
     Ok(format!("ORDER BY ({expr}) IS NULL, {expr} {dir}, {tiebreak} {dir}"))
 }
@@ -224,8 +223,7 @@ fn page_params(filter: &[Value], limit: u32, offset: u32) -> Vec<Value> {
 
 /// The view's FROM clause with the filter's condition added, and the compiled filter.
 fn scoped(c: &Connection, view: View, text: &str) -> AppResult<(String, filter::Compiled)> {
-    let f = filter::compile(view, text)
-        .map_err(|e| AppError::new(ErrorCode::Invalid, format!("The filter has an error: {}", e.message)))?;
+    let f = filter::compile(view, text).map_err(|e| AppError::new(ErrorCode::Invalid, format!("The filter has an error: {}", e.message)))?;
     let base = from_of(view);
     if f.is_empty() {
         return Ok((base.to_string(), f));
@@ -458,7 +456,24 @@ pub struct HostDetail {
 
 /// One host's details for the inspector (RES-06).
 pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
-    type Raw = (String, Option<String>, bool, bool, bool, bool, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>, i64, i64, i64, i64);
+    type Raw = (
+        String,
+        Option<String>,
+        bool,
+        bool,
+        bool,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        i64,
+        i64,
+        i64,
+        i64,
+    );
     let raw: Option<Raw> = c
         .query_row(
             &format!(
@@ -471,8 +486,24 @@ pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
             ),
             [id],
             |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?,
-                    r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
+                    r.get(15)?,
+                ))
             },
         )
         .optional()?;
@@ -528,9 +559,7 @@ pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
 /// The URL of one probed service, for "Open in browser". Only http and https are returned, so
 /// nothing else stored in a row can reach the system opener.
 pub fn service_url(c: &Connection, http_id: i64) -> AppResult<String> {
-    let url: Option<String> = c
-        .query_row("SELECT url FROM http_service WHERE id = ?1", [http_id], |r| r.get(0))
-        .optional()?;
+    let url: Option<String> = c.query_row("SELECT url FROM http_service WHERE id = ?1", [http_id], |r| r.get(0)).optional()?;
     let url = url.ok_or_else(|| AppError::new(ErrorCode::NotFound, "This URL is no longer in the engagement."))?;
     if !crate::program::is_http_url(&url) {
         return Err(AppError::new(ErrorCode::Invalid, "Only http and https URLs can be opened in the browser."));
@@ -551,8 +580,8 @@ pub fn counts(c: &Connection) -> AppResult<ResultCounts> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::store::RunDb;
     use crate::pipeline::RunState;
+    use crate::pipeline::store::RunDb;
     use crate::results::testutil::*;
 
     fn q(view: View, sort: Option<(SortCol, bool)>, offset: u32, limit: u32) -> ResultsQuery {
@@ -587,7 +616,10 @@ mod tests {
         let Rows::Resolved(r) = &p.rows else { unreachable!() };
         assert_eq!(p.total, 2);
         assert_eq!(r[1].host, "b.acme.example");
-        assert_eq!((r[1].a.as_slice(), r[1].aaaa.as_slice(), r[1].cname.as_slice()), (&["203.0.113.9".to_string()][..], &["2001:db8::1".to_string()][..], &["b.cdn.example".to_string()][..]));
+        assert_eq!(
+            (r[1].a.as_slice(), r[1].aaaa.as_slice(), r[1].cname.as_slice()),
+            (&["203.0.113.9".to_string()][..], &["2001:db8::1".to_string()][..], &["b.cdn.example".to_string()][..])
+        );
 
         let p = query(c, &q(View::Live, None, 0, 100)).unwrap();
         let Rows::Live(r) = &p.rows else { unreachable!() };
@@ -718,7 +750,10 @@ mod tests {
         c.execute_batch("UPDATE subdomain SET third_party_target = 'b.cdn.example', probe_decision = 'skip', decided_by = 'tester', decided_at = 42, decided_how = 'host' WHERE host = 'b.acme.example';").unwrap();
         let d = host(c, id_of(c, "b.acme.example")).unwrap();
         assert_eq!(d.host, "b.acme.example");
-        assert_eq!((d.a.as_slice(), d.aaaa.as_slice(), d.cname.as_slice()), (&["203.0.113.9".to_string()][..], &["2001:db8::1".to_string()][..], &["b.cdn.example".to_string()][..]));
+        assert_eq!(
+            (d.a.as_slice(), d.aaaa.as_slice(), d.cname.as_slice()),
+            (&["203.0.113.9".to_string()][..], &["2001:db8::1".to_string()][..], &["b.cdn.example".to_string()][..])
+        );
         // Both ports, in URL order, each with its own response.
         let urls: Vec<_> = d.http.iter().map(|h| (h.url.as_str(), h.status)).collect();
         assert_eq!(urls, [(B8080, None), (B, Some(403))]);
@@ -864,7 +899,11 @@ mod tests {
         let p = query(&db.conn, &qf(View::Live, "")).unwrap();
         assert_eq!((p.total, p.unfiltered), (3, 3));
         // Paging and sorting still work under a filter.
-        let p = query(&db.conn, &ResultsQuery { view: View::Live, sort: Some(Sort { col: SortCol::Url, desc: true }), filter: "b.acme".into(), offset: 1, limit: 1 }).unwrap();
+        let p = query(
+            &db.conn,
+            &ResultsQuery { view: View::Live, sort: Some(Sort { col: SortCol::Url, desc: true }), filter: "b.acme".into(), offset: 1, limit: 1 },
+        )
+        .unwrap();
         let Rows::Live(r) = p.rows else { unreachable!() };
         assert_eq!((p.total, r[0].url.as_str()), (2, B8080));
     }
@@ -895,7 +934,7 @@ mod tests {
             tx.execute(
                 "INSERT INTO subdomain (host, root_domain, sources, resolved, first_seen_run, last_seen_run, first_seen_at, last_seen_at)
                  VALUES (?1, 'acme.example', '[\"crtsh\"]', 1, ?2, ?2, ?3, ?3)",
-                rusqlite::params![host, run, i],
+                rusqlite::params![host, run, i as i64],
             )
             .unwrap();
             let id = tx.last_insert_rowid();
@@ -907,7 +946,7 @@ mod tests {
             tx.execute(
                 "INSERT INTO http_service (subdomain_id, url, scheme, port, status_code, title, web_server, tech, ip, first_seen_run, last_seen_run, last_seen_at)
                  VALUES (?1, ?2, 'https', 443, ?3, ?4, 'nginx', '[\"Nginx\",\"React\"]', ?5, ?6, ?6, ?7)",
-                rusqlite::params![id, format!("https://{host}"), [200, 301, 403, 404, 500][i % 5], format!("Page {i}"), format!("203.0.{}.{}", (i / 250) % 250, i % 250 + 1), run, i],
+                rusqlite::params![id, format!("https://{host}"), [200, 301, 403, 404, 500][i % 5], format!("Page {i}"), format!("203.0.{}.{}", (i / 250) % 250, i % 250 + 1), run, i as i64],
             )
             .unwrap();
         }

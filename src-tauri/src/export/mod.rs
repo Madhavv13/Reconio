@@ -33,7 +33,7 @@ use layout::{Layout, Meta};
 use records::Cell;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use sink::{LineSink, CLIPBOARD_MAX_LINES};
+use sink::{CLIPBOARD_MAX_LINES, LineSink};
 use std::collections::BTreeSet;
 use std::io::Write;
 use ts_rs::TS;
@@ -125,7 +125,9 @@ impl Spec {
             return Err(invalid("URL lists come from Live hosts. Choose Live hosts, or pick Host list or Full CSV."));
         }
         if self.preset == Preset::Csv && self.format == Format::Txt {
-            return Err(invalid("A text file holds one value per line, so it can't hold every column. Pick csv, json, jsonl or md, or choose Host list or URL list."));
+            return Err(invalid(
+                "A text file holds one value per line, so it can't hold every column. Pick csv, json, jsonl or md, or choose Host list or URL list.",
+            ));
         }
         Ok(())
     }

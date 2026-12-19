@@ -72,10 +72,7 @@ mod tests {
     use super::*;
 
     fn rules(ins: &[&str], outs: &[&str]) -> Vec<Rule> {
-        ins.iter()
-            .map(|s| Rule::from_input(s, Effect::In).unwrap())
-            .chain(outs.iter().map(|s| Rule::from_input(s, Effect::Out).unwrap()))
-            .collect()
+        ins.iter().map(|s| Rule::from_input(s, Effect::In).unwrap()).chain(outs.iter().map(|s| Rule::from_input(s, Effect::Out).unwrap())).collect()
     }
 
     #[test]

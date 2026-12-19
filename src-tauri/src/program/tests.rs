@@ -1,4 +1,4 @@
-use super::validate::{epoch_days, HEADERS_MAX, RULES_MAX, VALUE_MAX};
+use super::validate::{HEADERS_MAX, RULES_MAX, VALUE_MAX, epoch_days};
 use super::*;
 
 fn header(name: &str, value: &str) -> Header {
@@ -31,8 +31,20 @@ fn db() -> (tempfile::TempDir, Connection) {
 #[test]
 fn every_header_name_the_prd_refuses_is_refused() {
     for name in [
-        "Host", "host", "HOST", "Authorization", "authorization", "Cookie", "COOKIE", "Proxy-Authorization", "Content-Length",
-        "content-length", "Transfer-Encoding", "Proxy-Connection", "proxy-anything", "PROXY-X",
+        "Host",
+        "host",
+        "HOST",
+        "Authorization",
+        "authorization",
+        "Cookie",
+        "COOKIE",
+        "Proxy-Authorization",
+        "Content-Length",
+        "content-length",
+        "Transfer-Encoding",
+        "Proxy-Connection",
+        "proxy-anything",
+        "PROXY-X",
     ] {
         let i = only_issue(&profile(&[(name, "x")]));
         assert_eq!((i.field, i.index), (ProgramField::HeaderName, Some(0)), "{name}");
@@ -154,7 +166,17 @@ fn the_program_url_must_be_http_or_https() {
         assert!(checked(&ProgramProfile { url: Some(ok.into()), ..Default::default() }).is_ok(), "{ok}");
         assert!(is_http_url(ok));
     }
-    for bad in ["ftp://example.com", "file:///C:/Windows/System32/calc.exe", "javascript:alert(1)", "ms-settings:", "https://", "https:///x", "example.com", "https://a b", "https://a.example/\ncalc"] {
+    for bad in [
+        "ftp://example.com",
+        "file:///C:/Windows/System32/calc.exe",
+        "javascript:alert(1)",
+        "ms-settings:",
+        "https://",
+        "https:///x",
+        "example.com",
+        "https://a b",
+        "https://a.example/\ncalc",
+    ] {
         let p = ProgramProfile { url: Some(bad.into()), ..Default::default() };
         assert_eq!(only_issue(&p).field, ProgramField::Url, "{bad:?}");
         assert!(!is_http_url(bad), "{bad:?}");
@@ -192,7 +214,19 @@ fn the_scope_copied_date_must_be_a_real_yyyy_mm_dd_date() {
     for ok in ["2026-11-29", "2028-02-29", "2000-01-01"] {
         assert!(epoch_days(ok).is_some(), "{ok}");
     }
-    for bad in ["2027-02-29", "2026-13-01", "2026-00-10", "2026-04-31", "26-11-29", "2026-1-1", "2026/11/29", "29 Nov 2026", "2026-11-29 ", "2026-11-2x", "\u{ff12}026-11-29"] {
+    for bad in [
+        "2027-02-29",
+        "2026-13-01",
+        "2026-00-10",
+        "2026-04-31",
+        "26-11-29",
+        "2026-1-1",
+        "2026/11/29",
+        "29 Nov 2026",
+        "2026-11-29 ",
+        "2026-11-2x",
+        "\u{ff12}026-11-29",
+    ] {
         assert!(epoch_days(bad).is_none(), "{bad:?}");
     }
     assert_eq!(epoch_days("1970-01-01"), Some(0));
@@ -248,7 +282,13 @@ fn a_profile_round_trips_through_the_database() {
     let less = ProgramProfile { platform: Some(Platform::Pentest), headers: vec![header("X-C", "3")], ..Default::default() };
     set(&mut c, &less).unwrap();
     assert_eq!(load(&c).unwrap(), less);
-    let keys: i64 = c.query_row("SELECT COUNT(*) FROM meta WHERE key LIKE 'program_%' OR key IN ('scope_copied_at', 'probe_rate_cap', 'probe_rate_unit', 'user_agent')", [], |r| r.get(0)).unwrap();
+    let keys: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key LIKE 'program_%' OR key IN ('scope_copied_at', 'probe_rate_cap', 'probe_rate_unit', 'user_agent')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(keys, 1, "only program_platform is left");
     set(&mut c, &ProgramProfile::default()).unwrap();
     assert!(load(&c).unwrap().is_empty());
@@ -269,7 +309,8 @@ fn an_invalid_profile_is_not_saved() {
 fn the_profile_lives_in_the_engagement_database() {
     // ENG-06: the database file is the only place, so deleting the engagement deletes it.
     let (_d, c) = db();
-    let tables: Vec<String> = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let tables: Vec<String> =
+        c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     assert!(tables.contains(&"program_header".to_string()));
 }
 

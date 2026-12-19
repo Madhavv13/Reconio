@@ -49,7 +49,7 @@ impl Wildcards {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::adapters::{dnsx, ParseStats};
+    use crate::pipeline::adapters::{ParseStats, dnsx};
 
     #[test]
     fn detects_wildcard_answers_from_recorded_output() {

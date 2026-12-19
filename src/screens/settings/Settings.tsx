@@ -1,10 +1,9 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { FolderOpen, Gauge, Info, Key, Lock, RefreshCw, Server, Wrench, Folder, type LucideIcon } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import icon from "../../assets/reconio-app-icon.svg";
 import { Screen } from "../../shell/Screen";
-import { dataInfo, settingsGet, settingsSet, type AppError, type DataInfo, type Settings as S } from "../../ipc";
+import { asAppError, dataFolderReveal, dataInfo, settingsGet, settingsSet, type AppError, type DataInfo, type Settings as S } from "../../ipc";
 import { Segmented } from "../../ui/Segmented";
 import { fmtBytes } from "../../ui/format";
 import { announce } from "../../ui/a11y";
@@ -174,7 +173,7 @@ function DataSection() {
           <span className="field-label">Data folder</span>
           <div className="row">
             <div className="well grow" style={{ wordBreak: "break-all" }}>{d?.folder}</div>
-            <button type="button" className="btn btn-plain btn-icon" aria-label="Open data folder" title="Open folder" onClick={() => d && revealItemInDir(`${d.folder}/app.db`)}><FolderOpen {...ic} /></button>
+            <button type="button" className="btn btn-plain btn-icon" aria-label="Open data folder" title="Open folder" onClick={() => { dataFolderReveal().catch((e) => announce(asAppError(e).message)); }}><FolderOpen {...ic} /></button>
           </div>
           <span className="field-hint">Every engagement has its own folder and database here.</span>
         </div>

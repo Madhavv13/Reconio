@@ -1,11 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
+  "description": "The main window may listen to Reconio's events, read the app version and zoom. Nothing else: app commands are Reconio's own, and files, folders, URLs and tools are opened by Rust only (PRD 9.2).",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "core:webview:allow-set-webview-zoom",
-    "opener:default"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:app:allow-version",
+    "core:webview:allow-set-webview-zoom"
   ]
 }

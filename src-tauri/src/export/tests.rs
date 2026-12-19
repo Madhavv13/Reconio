@@ -162,7 +162,9 @@ fn full_csv_of_subdomains_and_resolved() {
         out(c, View::Resolved, Preset::Csv, Format::Jsonl),
         lines(&[
             &format!(r#"{{"host":"a.acme.example","a":["203.0.113.5"],"aaaa":[],"cname":[],"third_party":null,"first_seen":"{t}"}}"#),
-            &format!(r#"{{"host":"b.acme.example","a":["203.0.113.9"],"aaaa":["2001:db8::1"],"cname":["b.cdn.example"],"third_party":"Shopify","first_seen":"{t}"}}"#),
+            &format!(
+                r#"{{"host":"b.acme.example","a":["203.0.113.9"],"aaaa":["2001:db8::1"],"cname":["b.cdn.example"],"third_party":"Shopify","first_seen":"{t}"}}"#
+            ),
         ])
     );
 }
@@ -193,7 +195,12 @@ fn invalid_combinations_are_refused_with_a_reason() {
         (View::Subdomains, Preset::Csv, Format::Txt, "one value per line"),
     ] {
         let s = spec(view, "", preset, format);
-        for e in [write(c, &s, &ctx(), &mut Vec::new()).unwrap_err(), preview(c, &s, &ctx()).unwrap_err(), clipboard(c, &s, &ctx()).unwrap_err(), ensure_rows(c, &s).unwrap_err()] {
+        for e in [
+            write(c, &s, &ctx(), &mut Vec::new()).unwrap_err(),
+            preview(c, &s, &ctx()).unwrap_err(),
+            clipboard(c, &s, &ctx()).unwrap_err(),
+            ensure_rows(c, &s).unwrap_err(),
+        ] {
             assert!(matches!(e.code, ErrorCode::Invalid), "{s:?}");
             assert!(e.message.contains(says), "{}", e.message);
         }
@@ -307,7 +314,10 @@ fn hidden_by_scope_and_undecided_hosts_are_never_exported() {
     assert_eq!(out(c, View::Live, Preset::Urls, Format::Txt), lines(&[A]));
     assert_eq!(out(c, View::Subdomains, Preset::Hosts, Format::Txt), lines(&["a.acme.example", "w.dev.acme.example"]));
     // The export counts what it writes, not what the view's total says.
-    assert_eq!(ensure_rows(c, &spec(View::Live, "host:b.acme.example", Preset::Urls, Format::Txt)).unwrap_err().message, "Nothing to export. The view and its filter have no rows.");
+    assert_eq!(
+        ensure_rows(c, &spec(View::Live, "host:b.acme.example", Preset::Urls, Format::Txt)).unwrap_err().message,
+        "Nothing to export. The view and its filter have no rows."
+    );
 }
 
 #[test]
@@ -608,8 +618,11 @@ fn export_100k_rows() {
         )
         .unwrap();
         let id = tx.last_insert_rowid();
-        for (kind, value) in [("A", format!("203.0.{}.{}", (i / 250) % 250, i % 250 + 1)), ("AAAA", format!("2001:db8::{i:x}")), ("CNAME", format!("h{i}.cdn.example"))] {
-            tx.execute("INSERT INTO dns_record (subdomain_id, type, value, last_seen_run) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![id, kind, value, run_id]).unwrap();
+        for (kind, value) in
+            [("A", format!("203.0.{}.{}", (i / 250) % 250, i % 250 + 1)), ("AAAA", format!("2001:db8::{i:x}")), ("CNAME", format!("h{i}.cdn.example"))]
+        {
+            tx.execute("INSERT INTO dns_record (subdomain_id, type, value, last_seen_run) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![id, kind, value, run_id])
+                .unwrap();
         }
         tx.execute(
             "INSERT INTO http_service (subdomain_id, url, scheme, port, status_code, title, web_server, tech, ip, content_length, response_ms, first_seen_run, last_seen_run, last_seen_at)

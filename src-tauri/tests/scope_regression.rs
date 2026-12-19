@@ -74,11 +74,8 @@ fn decision_corpus() {
 fn parsing_corpus() {
     for c in corpus().parsing {
         let p = preview(&c.in_text, &c.out_text, &[]);
-        let got: Vec<(String, String, String)> = p
-            .rules
-            .iter()
-            .map(|r| (r.kind.as_str().to_string(), r.effect.as_str().to_string(), r.normalized.clone()))
-            .collect();
+        let got: Vec<(String, String, String)> =
+            p.rules.iter().map(|r| (r.kind.as_str().to_string(), r.effect.as_str().to_string(), r.normalized.clone())).collect();
         assert_eq!(got, c.rules, "{}", c.name);
     }
 }
@@ -102,7 +99,7 @@ proptest! {
         let cut = cut.min(labels.len() - 2);
         let base = labels[cut..].join(".");
         for pattern in [host.clone(), format!("*.{base}")] {
-            let m = build(&[pattern.clone()], &[pattern.clone()]);
+            let m = build(std::slice::from_ref(&pattern), std::slice::from_ref(&pattern));
             prop_assert_eq!(m.decide_host(&host).verdict, Verdict::Out, "{}", pattern);
         }
     }

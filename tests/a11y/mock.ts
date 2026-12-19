@@ -23,7 +23,7 @@ const settings: Settings = {
   },
   resolvers: ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"],
   performance: { runs_at_once: 2, chunks_per_stage: 2, density: "comfortable", keep_running_in_background: false, notify_when_run_ends: true },
-  privacy: { check_for_updates: true, send_crash_reports: false, send_usage_statistics: false },
+  privacy: { check_for_updates: false, send_crash_reports: false, send_usage_statistics: false },
 };
 
 const SOURCES = [
@@ -279,7 +279,8 @@ const PROFILES: ProfileView[] = [
   { name: "thorough", label: "Thorough", hint: "All passive sources and a wider port list. Slower and louder.", kv: [["Sources", "All (-all)"], ["Bruteforce", "Off, not available yet"], ["Ports", "80,443,8080,8443,8000,8888,3000,5000,9443"], ["dnsx", "50 threads, 300/s"], ["httpx", "25 threads, 100/s, 10 s timeout"], ["Redirects", "Recorded, never followed"]] },
 ];
 
-const mask = (k: string) => `${k.slice(0, 4)}${"•".repeat(12)}${k.slice(-4)}`;
+// Mirrors keys::mask: the last four characters of a long key, nothing of a short one.
+const mask = (k: string) => `${/^[A-Za-z]{2,5}_/.exec(k)?.[0] ?? ""}${"•".repeat(8)}${k.length >= 16 ? k.slice(-4) : ""}`;
 const roots = (rules: Rule[]) =>
   [...new Set(rules.filter((r) => r.effect === "in" && (r.kind === "domain" || r.kind === "wildcard")).map((r) => r.normalized.replace(/^\*\./, "")))]
     .filter((r, _, all) => !all.some((o) => o !== r && r.endsWith(`.${o}`)))
@@ -294,6 +295,10 @@ function activeView(): ActiveEngagement | null {
     folder: `C:\\Users\\pentester\\AppData\\Roaming\\Reconio\\engagements\\${e.id}`,
     size_bytes: 196608,
     rule_count: st.rules[e.id]?.length ?? 0,
+    // ?integrity=damaged: the engagement failed its integrity check and is open read-only (NFR-R3).
+    integrity: new URLSearchParams(location.search).get("integrity") === "damaged"
+      ? { detail: "Tree 4 page 11 cell 3: invalid page number 902", backups: 1 }
+      : null,
   };
 }
 
@@ -620,7 +625,8 @@ export function handler(cmd: string, a: any = {}): unknown {
     case "data_info":
       return { folder: "C:\\Users\\pentester\\AppData\\Roaming\\Reconio", engagements: st.engagements.map((e) => ({ id: e.id, name: e.name, size_bytes: 196608 })) };
     case "plugin:app|version": return "0.1.0";
-    case "plugin:opener|reveal_item_in_dir": return null;
+    case "data_folder_reveal":
+    case "engagement_reveal_folder": return null;
     case "run_profiles": return PROFILES;
     case "run_current": return st.active === "e-acme" ? run : null;
     case "run_history": return st.active === "e-acme" ? history() : [];

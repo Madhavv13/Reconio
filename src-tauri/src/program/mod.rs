@@ -9,11 +9,11 @@ mod rules;
 mod validate;
 
 pub use rules::{CapsView, ProgramRules, Rate};
-pub use validate::{checked, is_http_url, ProgramField, ProgramIssue};
+pub use validate::{ProgramField, ProgramIssue, checked, is_http_url};
 
 use crate::db;
 use crate::error::{AppError, AppResult, ErrorCode};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -142,9 +142,7 @@ const SCALARS: [&str; 8] =
     ["program_platform", "program_url", "program_handle", "scope_copied_at", "program_rules", "probe_rate_cap", "probe_rate_unit", "user_agent"];
 
 pub fn load(c: &Connection) -> AppResult<ProgramProfile> {
-    let get = |key: &str| -> AppResult<Option<String>> {
-        Ok(c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
-    };
+    let get = |key: &str| -> AppResult<Option<String>> { Ok(c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?) };
     let mut st = c.prepare("SELECT name, value FROM program_header ORDER BY position, id")?;
     let headers = st.query_map([], |r| Ok(Header { name: r.get(0)?, value: r.get(1)? }))?.collect::<Result<Vec<_>, _>>()?;
     Ok(ProgramProfile {

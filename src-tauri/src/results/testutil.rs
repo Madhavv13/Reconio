@@ -1,7 +1,7 @@
 //! Seeded engagement databases for the tests of `results` and `export`.
 
-use crate::pipeline::store::{HttpRow, RunDb};
 use crate::pipeline::RunState;
+use crate::pipeline::store::{HttpRow, RunDb};
 use std::net::IpAddr;
 
 pub const A: &str = "https://a.acme.example";
@@ -20,9 +20,21 @@ pub fn ip(s: &str) -> IpAddr {
 
 fn http<'a>(host: &'a str, url: &'a str, status: Option<u16>, title: Option<&'a str>, len: Option<i64>) -> HttpRow<'a> {
     HttpRow {
-        host, url, scheme: "https", port: 443, status, title, web_server: Some("nginx"), content_type: None,
-        content_length: len, response_ms: Some(120), tech: &[], ip: Some(ip("203.0.113.5")), cdn: None,
-        location: None, error: if status.is_none() { Some("timeout") } else { None },
+        host,
+        url,
+        scheme: "https",
+        port: 443,
+        status,
+        title,
+        web_server: Some("nginx"),
+        content_type: None,
+        content_length: len,
+        response_ms: Some(120),
+        tech: &[],
+        ip: Some(ip("203.0.113.5")),
+        cdn: None,
+        location: None,
+        error: if status.is_none() { Some("timeout") } else { None },
     }
 }
 

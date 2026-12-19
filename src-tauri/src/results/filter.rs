@@ -14,9 +14,9 @@
 use super::View;
 use crate::pipeline::orchestrator::fmt_n;
 use ipnet::IpNet;
+use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value;
-use rusqlite::Connection;
 use serde::Serialize;
 use std::net::IpAddr;
 use ts_rs::TS;
@@ -174,22 +174,24 @@ pub fn compile(view: View, input: &str) -> Result<Compiled, FilterError> {
     let parts: Vec<String> = terms
         .iter()
         .map(|t| {
-            let ors: Vec<String> = t.vals.iter().map(|v| frag(view, t.field, v, &mut params)).collect();
-            let any = if ors.len() == 1 { ors.into_iter().next().unwrap() } else { ors.join(" OR ") };
+            let ors = t.vals.iter().map(|v| frag(view, t.field, v, &mut params)).collect::<Result<Vec<String>, _>>()?;
+            let any = ors.join(" OR ");
             // A negated term keeps rows where the field is empty: NOT NULL would drop them.
-            if t.neg { format!("NOT COALESCE(({any}), 0)") } else { format!("({any})") }
+            Ok(if t.neg { format!("NOT COALESCE(({any}), 0)") } else { format!("({any})") })
         })
-        .collect();
+        .collect::<Result<_, FilterError>>()?;
     Ok(Compiled { sql: parts.join(" AND "), params })
 }
 
 // ---------- parsing ----------
 
 fn parse(view: View, input: &str) -> Result<Vec<Term>, FilterError> {
-    let s: Vec<char> = input.chars().collect();
-    if s.len() > MAX_LEN {
-        return Err(err(MAX_LEN, s.len() - MAX_LEN, format!("A filter can be at most {} characters long.", fmt_n(MAX_LEN as u64))));
+    // Count before collecting, so a huge string from the webview is never copied.
+    let n = input.chars().count();
+    if n > MAX_LEN {
+        return Err(err(MAX_LEN, n - MAX_LEN, format!("A filter can be at most {} characters long.", fmt_n(MAX_LEN as u64))));
     }
+    let s: Vec<char> = input.chars().collect();
     let mut terms = Vec::new();
     let mut i = 0;
     while i < s.len() {
@@ -413,10 +415,10 @@ pub(crate) const LATEST_DONE: &str = "(SELECT MAX(r.id) FROM run r WHERE r.state
 
 /// The SQL for one value of a term. Every value goes into `p`; the returned text is fixed per
 /// (view, field, kind of value).
-fn frag(view: View, field: Option<Field>, v: &Val, p: &mut Vec<Value>) -> String {
+fn frag(view: View, field: Option<Field>, v: &Val, p: &mut Vec<Value>) -> Result<String, FilterError> {
     let live = view == View::Live;
     let mut push = |x: Value| p.push(x);
-    match (field, v) {
+    Ok(match (field, v) {
         (None, Val::Contains(t)) => {
             push(contains(t));
             if live {
@@ -510,9 +512,10 @@ fn frag(view: View, field: Option<Field>, v: &Val, p: &mut Vec<Value>) -> String
             push(Value::Text(x.clone()));
             "lower(s.third_party) = ?".into()
         }
-        // `value` only builds the pairs above.
-        (f, v) => unreachable!("no SQL for {f:?} {v:?}"),
-    }
+        // `value` only builds the pairs above; a new pair without SQL is a bug that must show as a
+        // filter error, never as a panic (the release build aborts on panic).
+        _ => return Err(err(0, 0, "This filter can't be run. Try a different one.")),
+    })
 }
 
 /// `ip_in(ip, net)`: true when the address is inside the network. Both are text; anything that

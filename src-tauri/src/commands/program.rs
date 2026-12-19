@@ -1,6 +1,6 @@
 //! Program commands (ENG-09, ENG-10): the program profile, caps and headers of the open engagement.
 
-use super::{no_engagement, AppState, Result};
+use super::{AppState, Result, no_engagement};
 use crate::db;
 use crate::error::{AppError, ErrorCode};
 use crate::program::{self, ProgramIssue, ProgramProfile, ProgramSaved, ProgramView};
@@ -38,6 +38,5 @@ pub fn program_open_url(state: State<'_, AppState>) -> Result<()> {
         let edb = active.as_ref().ok_or_else(no_engagement)?;
         program::page_url(&edb.program()?)?
     };
-    tauri_plugin_opener::open_url(&url, None::<&str>)
-        .map_err(|e| AppError::new(ErrorCode::Io, format!("Could not open the browser: {e}")))
+    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| AppError::new(ErrorCode::Io, format!("Could not open the browser: {e}")))
 }

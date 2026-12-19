@@ -12,7 +12,7 @@ use reconio_lib::pipeline::{Profile, ProfileName};
 use reconio_lib::program::{Header, ProgramProfile, ProgramRules, RateUnit};
 use reconio_lib::settings::Settings;
 use reconio_lib::supervisor::run_job;
-use reconio_lib::tools::{resolve_path, Tool};
+use reconio_lib::tools::{Tool, resolve_path};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -70,11 +70,8 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Request>>) {
     if !lines.next().is_some_and(|l| l.ends_with("HTTP/1.1") || l.ends_with("HTTP/1.0")) {
         return;
     }
-    let headers: Request = lines
-        .take_while(|l| !l.is_empty())
-        .filter_map(|l| l.split_once(':'))
-        .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
-        .collect();
+    let headers: Request =
+        lines.take_while(|l| !l.is_empty()).filter_map(|l| l.split_once(':')).map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
     seen.lock().unwrap().push(headers);
     let body = "<html><head><title>fixture</title></head><body>ok</body></html>";
     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -163,15 +160,23 @@ async fn a_per_minute_cap_slows_the_probes() {
     let p = profile(&server.ports, &program);
     let args = httpx::args(&p);
     assert!(args.iter().any(|a| a == "-rlm") && !args.iter().any(|a| a == "-rl"), "{args:?}");
-    let took = probe(&p, "127.0.0.1
-").await;
+    let took = probe(
+        &p,
+        "127.0.0.1
+",
+    )
+    .await;
     println!("{} requests in {took:?}", server.requests().len());
     assert_eq!(server.requests().len(), 3, "every port was probed");
     assert!(took >= Duration::from_secs(5), "2 a minute cannot send 3 requests at once, but they took {took:?}");
 
     let free = Fixture::start(3);
-    let quick = probe(&profile(&free.ports, &ProgramProfile::default()), "127.0.0.1
-").await;
+    let quick = probe(
+        &profile(&free.ports, &ProgramProfile::default()),
+        "127.0.0.1
+",
+    )
+    .await;
     assert_eq!(free.requests().len(), 3);
     assert!(quick < Duration::from_secs(15), "uncapped probes took {quick:?}");
 }

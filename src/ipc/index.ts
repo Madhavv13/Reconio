@@ -4,8 +4,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { Tool } from "./bindings/Tool";
 import type { ToolStatus } from "./bindings/ToolStatus";
-import type { ToolLinesEvent } from "./bindings/ToolLinesEvent";
-import type { ToolExitEvent } from "./bindings/ToolExitEvent";
 import type { AppError } from "./bindings/AppError";
 import type { Engagement } from "./bindings/Engagement";
 import type { ActiveEngagement } from "./bindings/ActiveEngagement";
@@ -17,7 +15,7 @@ import type { Decision } from "./bindings/Decision";
 import type { Effect } from "./bindings/Effect";
 import type { ImportResult } from "./bindings/ImportResult";
 
-export type { Tool, ToolStatus, ToolLinesEvent, ToolExitEvent, AppError, Engagement, ActiveEngagement, NewEngagement };
+export type { Tool, ToolStatus, AppError, Engagement, ActiveEngagement, NewEngagement };
 export type { Preview, ScopeView, ApplyResult, Decision, Effect, ImportResult };
 export type { ToolState } from "./bindings/ToolState";
 export type { ToolLine } from "./bindings/ToolLine";
@@ -46,11 +44,6 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 // ---------- tools (Module 0) ----------
 export const TOOLS: Tool[] = ["subfinder", "dnsx", "httpx"];
 export const toolsStatus = () => call<ToolStatus[]>("tools_status");
-export const toolVersionStream = (tool: Tool) => call<string>("tool_version_stream", { tool });
-export const onToolLines = (cb: (e: ToolLinesEvent) => void): Promise<UnlistenFn> =>
-  listen<ToolLinesEvent>("tool:lines", (e) => cb(e.payload));
-export const onToolExit = (cb: (e: ToolExitEvent) => void): Promise<UnlistenFn> =>
-  listen<ToolExitEvent>("tool:exit", (e) => cb(e.payload));
 
 // ---------- engagements (ENG) ----------
 export const engagementList = () => call<Engagement[]>("engagement_list");
@@ -60,6 +53,8 @@ export const engagementOpen = (id: string) => call<ActiveEngagement>("engagement
 export const engagementUpdate = (id: string, name: string, client: string | null, notes: string | null) =>
   call<Engagement>("engagement_update", { id, name, client, notes });
 export const engagementDelete = (id: string, typedName: string) => call<void>("engagement_delete", { id, typedName });
+/** Shows an engagement's folder in the file manager. Rust derives the path from the id. */
+export const engagementRevealFolder = (id: string) => call<void>("engagement_reveal_folder", { id });
 
 // ---------- scope (SCOPE) ----------
 export const scopeList = () => call<ScopeView>("scope_list");
@@ -88,6 +83,8 @@ export const keysList = () => call<KeyStatus[]>("keys_list");
 export const keysSet = (source: string, value: string) => call<KeyStatus>("keys_set", { source, value });
 export const keysDelete = (source: string) => call<void>("keys_delete", { source });
 export const dataInfo = () => call<DataInfo>("data_info");
+/** Shows the data folder in the file manager. Rust picks the path; the webview cannot name one. */
+export const dataFolderReveal = () => call<void>("data_folder_reveal");
 
 // ---------- runs (RUN) ----------
 import type { RunView } from "./bindings/RunView";

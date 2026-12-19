@@ -4,12 +4,12 @@
 //! flagged host is held before the probe stage (policy Ask), probed or skipped, and a remembered
 //! decision applies first. Third-party checks never change the scope decision.
 
-use super::store::RunDb;
 use super::Stage;
+use super::store::RunDb;
 use crate::db;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::scope::{Effect, Matcher};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -152,10 +152,10 @@ impl TpConfig {
         if let Some(d) = self.hosts.get(host) {
             return (Some(*d), "remembered_host");
         }
-        if provider != UNKNOWN {
-            if let Some(d) = self.providers.get(provider) {
-                return (Some(*d), "remembered_provider");
-            }
+        if provider != UNKNOWN
+            && let Some(d) = self.providers.get(provider)
+        {
+            return (Some(*d), "remembered_provider");
         }
         match self.policy.policy {
             Policy::Ask => (None, "policy"),
@@ -233,9 +233,7 @@ pub struct ProviderChoice {
 
 impl RunDb {
     pub fn tp_policy(&self) -> AppResult<TpPolicy> {
-        let get = |k: &str| -> AppResult<Option<String>> {
-            Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get(0)).optional()?)
-        };
+        let get = |k: &str| -> AppResult<Option<String>> { Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get(0)).optional()?) };
         Ok(TpPolicy {
             policy: get("third_party_policy")?.map(|v| Policy::parse(&v)).unwrap_or(Policy::Ask),
             cdn_as_third_party: get("cdn_as_third_party")?.as_deref() == Some("1"),
@@ -244,17 +242,12 @@ impl RunDb {
 
     pub fn set_tp_policy(&self, p: TpPolicy) -> AppResult<()> {
         self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('third_party_policy', ?1)", [p.policy.as_str()])?;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('cdn_as_third_party', ?1)",
-            [if p.cdn_as_third_party { "1" } else { "0" }],
-        )?;
+        self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('cdn_as_third_party', ?1)", [if p.cdn_as_third_party { "1" } else { "0" }])?;
         Ok(())
     }
 
     pub fn remembered(&self) -> AppResult<Vec<Remembered>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, match_kind, value, decision, decided_by, decided_at FROM third_party_decision ORDER BY decided_at DESC",
-        )?;
+        let mut st = self.conn.prepare("SELECT id, match_kind, value, decision, decided_by, decided_at FROM third_party_decision ORDER BY decided_at DESC")?;
         let rows = st
             .query_map([], |r| {
                 let d: String = r.get(3)?;
@@ -315,11 +308,7 @@ impl RunDb {
     }
 
     pub fn held_count(&self, run: i64) -> AppResult<u32> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM subdomain WHERE last_seen_run = ?1 AND probe_decision = 'held'",
-            [run],
-            |r| r.get(0),
-        )?;
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM subdomain WHERE last_seen_run = ?1 AND probe_decision = 'held'", [run], |r| r.get(0))?;
         Ok(n.max(0) as u32)
     }
 
@@ -331,20 +320,14 @@ impl RunDb {
             return Ok(ThirdPartyView { run_id: None, policy, held: 0, groups: Vec::new(), remembered });
         };
         let m = Matcher::new(&self.rules()?);
-        let probed: HashSet<String> = self
-            .chunks(run, Stage::Probe)?
-            .into_iter()
-            .filter(|(_, st, _)| st == "done")
-            .flat_map(|(_, _, i)| i)
-            .collect();
+        let probed: HashSet<String> = self.chunks(run, Stage::Probe)?.into_iter().filter(|(_, st, _)| st == "done").flat_map(|(_, _, i)| i).collect();
         let mut st = self.conn.prepare(
             "SELECT s.id, s.host, s.third_party, s.third_party_target, s.probe_decision, s.decided_how, s.decided_by, s.decided_at
              FROM subdomain s WHERE s.last_seen_run = ?1 AND s.third_party IS NOT NULL ORDER BY s.third_party, s.host",
         )?;
         type Raw = (i64, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>);
-        let rows: Vec<Raw> = st
-            .query_map([run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
-            .collect::<Result<_, _>>()?;
+        let rows: Vec<Raw> =
+            st.query_map([run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?.collect::<Result<_, _>>()?;
         let mut rec = self.conn.prepare_cached("SELECT type, value FROM dns_record WHERE subdomain_id = ?1 ORDER BY rowid")?;
         let mut groups: BTreeMap<String, TpGroup> = BTreeMap::new();
         let mut held = 0;
@@ -397,14 +380,12 @@ impl RunDb {
             for h in list {
                 decided.insert(h, (p.decision, "provider"));
             }
-            if remember {
-                if p.provider != UNKNOWN {
-                    tx.execute(
+            if remember && p.provider != UNKNOWN {
+                tx.execute(
                         "INSERT INTO third_party_decision (match_kind, value, decision, decided_by, decided_at) VALUES ('provider', ?1, ?2, ?3, ?4)
                          ON CONFLICT (match_kind, value) DO UPDATE SET decision = excluded.decision, decided_by = excluded.decided_by, decided_at = excluded.decided_at",
                         params![p.provider, p.decision.as_str(), by, now],
                     )?;
-                }
             }
         }
         for h in hosts {

@@ -7,6 +7,7 @@ pub mod details;
 pub mod log;
 pub mod manager;
 pub mod orchestrator;
+pub mod private;
 pub mod profile;
 pub mod provider_config;
 pub mod resume;

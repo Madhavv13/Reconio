@@ -29,6 +29,8 @@ jobs:
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -37,11 +39,34 @@ jobs:
       - name: Install packages
         run: npm ci
 
+      # Dependency audits. Both fail the build on a known advisory; the
+      # npm one looks at shipped (non-dev) packages only.
+      - name: Audit npm packages
+        run: npm audit --omit=dev --audit-level=high
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Rust crates
+        working-directory: src-tauri
+        run: cargo audit
+
+      - name: Rust formatting
+        working-directory: src-tauri
+        run: cargo fmt --check
+
       - name: Fetch and verify pinned tools
         run: npm run fetch-tools
 
       - name: Type-check and build the UI
         run: npm run build
+
+      # After the UI build and the tool fetch: compiling the app needs
+      # dist/ and the bundled tools to exist.
+      - name: Rust lints
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Rust tests
         run: npm run test:rust

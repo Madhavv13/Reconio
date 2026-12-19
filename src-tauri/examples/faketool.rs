@@ -69,12 +69,21 @@ fn main() {
         for h in &input {
             let ip = ip_for(h);
             if h.starts_with("redir.") {
-                let _ = writeln!(out, r#"{{"port":"443","url":"https://{h}:443","input":"{h}","location":"https://login.partner.example/","scheme":"https","host":"{h}","host_ip":"{ip}","status_code":301,"time":"12ms","failed":false}}"#);
+                let _ = writeln!(
+                    out,
+                    r#"{{"port":"443","url":"https://{h}:443","input":"{h}","location":"https://login.partner.example/","scheme":"https","host":"{h}","host_ip":"{ip}","status_code":301,"time":"12ms","failed":false}}"#
+                );
                 continue;
             }
-            let _ = writeln!(out, r#"{{"port":"443","url":"https://{h}:443","input":"{h}","title":"Fake {h}","scheme":"https","webserver":"nginx","host":"{h}","host_ip":"{ip}","tech":["Nginx"],"status_code":200,"content_length":10,"time":"20.5ms","failed":false}}"#);
+            let _ = writeln!(
+                out,
+                r#"{{"port":"443","url":"https://{h}:443","input":"{h}","title":"Fake {h}","scheme":"https","webserver":"nginx","host":"{h}","host_ip":"{ip}","tech":["Nginx"],"status_code":200,"content_length":10,"time":"20.5ms","failed":false}}"#
+            );
             if h.starts_with("api.") {
-                let _ = writeln!(out, r#"{{"url":"http://{h}:80","input":"{h}","status_code":0,"failed":true,"error":"context deadline exceeded (Client.Timeout)"}}"#);
+                let _ = writeln!(
+                    out,
+                    r#"{{"url":"http://{h}:80","input":"{h}","status_code":0,"failed":true,"error":"context deadline exceeded (Client.Timeout)"}}"#
+                );
             }
         }
     } else {

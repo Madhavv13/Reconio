@@ -9,19 +9,15 @@ use std::path::Path;
 const MAX_NAME: usize = 80;
 /// Names Windows won't create, with or without an extension.
 const RESERVED: [&str; 22] = [
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
-    "lpt6", "lpt7", "lpt8", "lpt9",
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7",
+    "lpt8", "lpt9",
 ];
 
 /// An engagement name made safe for a file name on Windows, macOS and Linux: path separators,
 /// reserved characters and control characters become `-`, and a name Windows reserves gets a
 /// leading `_`.
 pub fn sanitize(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c })
-        .take(MAX_NAME)
-        .collect();
+    let cleaned: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c }).take(MAX_NAME).collect();
     let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
     if cleaned.is_empty() {
         return "engagement".into();

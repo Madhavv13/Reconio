@@ -2,13 +2,13 @@
 //! it names an action and the core builds the arguments itself (§9.2).
 
 pub mod engagement;
-pub mod program;
 pub mod export;
+pub mod program;
 pub mod results;
 pub mod run;
-pub mod thirdparty;
 pub mod scope;
 pub mod settings;
+pub mod thirdparty;
 pub mod tools;
 
 use crate::engagements::{EngagementDb, Store};
@@ -32,6 +32,15 @@ impl AppState {
     pub fn active(&self) -> MutexGuard<'_, Option<EngagementDb>> {
         self.active.lock().unwrap_or_else(|p| p.into_inner())
     }
+    /// Like `active_folder`, for a command that changes data: refused while the engagement is
+    /// open read-only after a failed integrity check (NFR-R3).
+    pub fn writable_folder(&self) -> AppResult<(String, std::path::PathBuf)> {
+        let found = self.active_folder()?;
+        if self.active().as_ref().is_some_and(|e| e.integrity().is_some()) {
+            return Err(read_only());
+        }
+        Ok(found)
+    }
     /// The open engagement's id and folder.
     pub fn active_folder(&self) -> AppResult<(String, std::path::PathBuf)> {
         let store = self.store();
@@ -45,6 +54,13 @@ pub fn no_engagement() -> AppError {
     AppError::new(ErrorCode::NoEngagement, "Open or create an engagement first.")
 }
 
+pub fn read_only() -> AppError {
+    AppError::new(
+        ErrorCode::ReadOnly,
+        "This engagement is open read-only because its database failed an integrity check. Results can be viewed, but nothing can be changed. See the notice at the top of the window.",
+    )
+}
+
 /// ENG-02: the window title is `<engagement> — Reconio`.
 pub fn set_title(app: &AppHandle, engagement: Option<&str>) {
     if let Some(w) = app.get_webview_window("main") {
@@ -54,6 +70,12 @@ pub fn set_title(app: &AppHandle, engagement: Option<&str>) {
         };
         let _ = w.set_title(&title);
     }
+}
+
+/// Shows a file or folder in the OS file manager. Only Rust-derived paths come here: the webview
+/// has no opener permission and names an engagement by id, never a path (§9.2).
+pub fn reveal(path: &std::path::Path) -> Result<()> {
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| AppError::new(ErrorCode::Io, format!("Could not open the file manager: {e}")))
 }
 
 pub type Result<T> = AppResult<T>;

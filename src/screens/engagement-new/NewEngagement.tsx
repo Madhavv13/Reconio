@@ -41,7 +41,7 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
   // The engagement exists but its program could not be saved: say so instead of leaving.
   const [programFailed, setProgramFailed] = useState<string | null>(null);
   const programBox = useRef<HTMLDivElement>(null);
-  const preview = usePreview(texts.in, texts.out, true);
+  const preview = usePreview(texts.in, texts.out, true, setError);
 
   const submit = async () => {
     setBusy(true);

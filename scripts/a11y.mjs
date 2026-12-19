@@ -662,6 +662,36 @@ const scenarios = [
     },
   },
   {
+    // NFR-R3: a database that failed its integrity check after an unclean exit opens read-only.
+    name: "integrity",
+    state: "seeded",
+    query: "&integrity=damaged",
+    async run(page, vp) {
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      const notice = page.getByRole("region", { name: /read-only because its database may be damaged/ });
+      await notice.waitFor();
+      await expect(`${vp.label} integrity`, notice.getByText("backups", { exact: true }).count().then((n) => n > 0), "the notice does not name the backups folder");
+      await scan(page, vp, "integrity-pipeline");
+      // It stays on the other engagement screens, below the same landmarks.
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Live hosts/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await notice.waitFor();
+      await scan(page, vp, "integrity-live");
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await notice.waitFor();
+      // The button works from the keyboard and focus stays on it.
+      const open = notice.getByRole("button", { name: "Open engagement folder" });
+      await open.focus();
+      await page.keyboard.press("Enter");
+      await expect(`${vp.label} integrity`, activeIs(page, () => document.activeElement?.textContent?.includes("Open engagement folder")), "focus left the Open engagement folder button");
+      // Settings is not about the engagement, so the notice is not there.
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await expect(`${vp.label} integrity`, notice.count().then((n) => n === 0), "the notice shows on Settings");
+    },
+  },
+  {
     name: "settings",
     state: "seeded",
     async run(page, vp) {

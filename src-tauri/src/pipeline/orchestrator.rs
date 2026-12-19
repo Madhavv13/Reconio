@@ -11,7 +11,7 @@
 //! Results are committed as they stream in, batch by batch (NFR-R1). Pause and Stop end the tool
 //! processes at once; their chunks go back to pending and Resume runs only those (RUN-05, RUN-06).
 
-use super::adapters::{dnsx, httpx, subfinder, ParseStats};
+use super::adapters::{ParseStats, dnsx, httpx, subfinder};
 use super::log::{Level, RunLog};
 use super::provider_config::{self, TempConfig};
 use super::resume::{self, Loaded, Plan};
@@ -30,8 +30,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender, WeakUnboundedSender};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 pub const ATTEMPTS: u32 = 3;
@@ -127,7 +127,7 @@ pub fn fmt_n(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -171,6 +171,7 @@ impl Ctx {
         cancel: watch::Receiver<bool>,
     ) -> Ctx {
         let log = RunLog::open(&folder, run_id);
+        log.hide_keys(&keys);
         let mut stages: Vec<_> = Stage::ALL.iter().map(|s| super::StageView::new(*s)).collect();
         stages[Stage::Bruteforce as usize].state = StageState::Skipped;
         if !profile.probe.enabled {
@@ -236,10 +237,10 @@ impl Ctx {
     pub fn release(&self, hosts: Vec<String>) {
         let tx = if self.profile.probe.enabled { upgrade(&self.probe_tx) } else { None };
         for h in hosts {
-            if let Some(tx) = &tx {
-                if lock(&self.probed).insert(h.clone()) {
-                    let _ = tx.send(h);
-                }
+            if let Some(tx) = &tx
+                && lock(&self.probed).insert(h.clone())
+            {
+                let _ = tx.send(h);
             }
         }
         self.dirty.store(true, Ordering::Relaxed);
@@ -414,9 +415,8 @@ impl Ctx {
     /// Runs a failed chunk again while the run goes on. Its output joins the stages that are
     /// still open; anything that reaches a stage already finished is picked up by the final pass.
     pub fn retry_chunk(self: &Arc<Self>, stage: Stage, seq: u32) -> AppResult<()> {
-        let (state, inputs) = lock(&self.db)
-            .chunk_by_seq(self.run_id, stage, seq)?
-            .ok_or_else(|| AppError::new(ErrorCode::NotFound, "That chunk does not exist."))?;
+        let (state, inputs) =
+            lock(&self.db).chunk_by_seq(self.run_id, stage, seq)?.ok_or_else(|| AppError::new(ErrorCode::NotFound, "That chunk does not exist."))?;
         if state != "failed" {
             return Err(AppError::new(ErrorCode::Invalid, "Only a failed chunk can be retried."));
         }
@@ -674,10 +674,11 @@ async fn enumerate_root(ctx: Arc<Ctx>, seq: Option<u32>, root: String, to_resolv
         };
         let passed = lock(&ctx.seen).len() - before;
         let _ = lock(&ctx.db).set_chunk_out(ctx.run_id, Stage::Enumerate, seq, found as u32);
-        ctx.say("subfinder", Level::Ok, format!(
-            "Found {} subdomains for {root} in {}, {} passed check 2",
-            fmt_n(found), fmt_dur(db::now() - started), fmt_n(passed as u64)
-        ));
+        ctx.say(
+            "subfinder",
+            Level::Ok,
+            format!("Found {} subdomains for {root} in {}, {} passed check 2", fmt_n(found), fmt_dur(db::now() - started), fmt_n(passed as u64)),
+        );
     }
 }
 
@@ -751,7 +752,11 @@ async fn detect_wildcards(ctx: &Arc<Ctx>) {
         }
     }
     for (root, ips) in w.roots() {
-        ctx.say("dnsx", Level::Info, format!("Wildcard DNS detected for *.{root} ({} addresses). Hosts that answer only with them are marked wildcard and not probed.", ips.len()));
+        ctx.say(
+            "dnsx",
+            Level::Info,
+            format!("Wildcard DNS detected for *.{root} ({} addresses). Hosts that answer only with them are marked wildcard and not probed.", ips.len()),
+        );
     }
 }
 
@@ -779,10 +784,10 @@ fn accept_answers(ctx: &Ctx, answers: Vec<dnsx::Answer>, to_probe: &Option<Unbou
             let d = ctx.matcher.decide(Some(&a.host), &ips);
             if d.verdict != Verdict::In {
                 let value = match (d.reason, d.rule.as_ref()) {
-                    (Reason::IpOutRule, Some(rule)) => {
-                        let ip = ips.iter().find(|ip| rule_contains(rule, ip)).unwrap_or(&ips[0]);
-                        format!("{} → {ip}", a.host)
-                    }
+                    (Reason::IpOutRule, Some(rule)) => match ips.iter().find(|ip| rule_contains(rule, ip)).or(ips.first()) {
+                        Some(ip) => format!("{} → {ip}", a.host),
+                        None => a.host.clone(),
+                    },
                     _ => a.host.clone(),
                 };
                 if ctx.drop_item(c, Stage::Resolve, &value, &d) {
@@ -827,10 +832,10 @@ fn accept_answers(ctx: &Ctx, answers: Vec<dnsx::Answer>, to_probe: &Option<Unbou
                     None => {}
                 }
             }
-            if let Some(tx) = to_probe {
-                if lock(&ctx.probed).insert(a.host.clone()) {
-                    let _ = tx.send(a.host);
-                }
+            if let Some(tx) = to_probe
+                && lock(&ctx.probed).insert(a.host.clone())
+            {
+                let _ = tx.send(a.host);
             }
         }
         Ok(())
@@ -847,10 +852,11 @@ async fn resolve_chunk(ctx: Arc<Ctx>, seq: Option<u32>, inputs: Vec<String>, to_
     if seq.is_none() {
         ctx.stage(Stage::Resolve, |s| s.in_count += inputs.len() as u32);
     }
-    ctx.say("dnsx", Level::Info, format!(
-        "Resolve chunk started, {} hosts, {} threads, {}/s",
-        fmt_n(inputs.len() as u64), ctx.profile.resolve.threads, ctx.profile.resolve.rate
-    ));
+    ctx.say(
+        "dnsx",
+        Level::Info,
+        format!("Resolve chunk started, {} hosts, {} threads, {}/s", fmt_n(inputs.len() as u64), ctx.profile.resolve.threads, ctx.profile.resolve.rate),
+    );
     let (end, seq) = exec_chunk(&ctx, Stage::Resolve, seq, &inputs, &stats, || {
         let args = dnsx::args(&ctx.profile);
         let (c, tp, s, ss, ta) = (ctx.clone(), to_probe.clone(), st.clone(), stats.clone(), tally.clone());
@@ -903,13 +909,27 @@ async fn resolve_chunk(ctx: Arc<Ctx>, seq: Option<u32>, inputs: Vec<String>, to_
     let n: u32 = held.values().sum();
     if n > 0 {
         let who = held.iter().map(|(p, c)| format!("{p} {c}")).collect::<Vec<_>>().join(", ");
-        ctx.say("reconio", Level::Warn, format!(
-            "{} host{} point to a third party and {} held for review before probing: {who}",
-            fmt_n(n as u64), if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" }
-        ));
+        ctx.say(
+            "reconio",
+            Level::Warn,
+            format!(
+                "{} host{} point to a third party and {} held for review before probing: {who}",
+                fmt_n(n as u64),
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "is" } else { "are" }
+            ),
+        );
     }
     if skipped > 0 {
-        ctx.say("reconio", Level::Info, format!("{} third-party host{} skipped by a remembered decision or the engagement policy", fmt_n(skipped as u64), if skipped == 1 { "" } else { "s" }));
+        ctx.say(
+            "reconio",
+            Level::Info,
+            format!(
+                "{} third-party host{} skipped by a remembered decision or the engagement policy",
+                fmt_n(skipped as u64),
+                if skipped == 1 { "" } else { "s" }
+            ),
+        );
     }
 }
 
@@ -1008,16 +1028,16 @@ fn accept_responses(ctx: &Ctx, rs: Vec<httpx::Response>, st: &Mutex<ProbeChunk>,
                 let server = r.web_server.as_deref().map(|s| format!(" {s}")).unwrap_or_default();
                 lines.push(format!("{} {}{title}{server}", r.url, r.status.unwrap_or(0)));
             }
-            if let Some(target) = r.location.as_deref().and_then(httpx::location_host) {
-                if target != r.input {
-                    let d = ctx.matcher.decide_host(&target);
-                    if d.verdict == Verdict::Out {
-                        if ctx.drop_item(c, Stage::Probe, &format!("{target} (redirect from {})", r.url), &d) {
-                            lock(tally).add(&d);
-                        }
-                    } else if !lock(&ctx.seen).contains(&target) {
-                        lock(st).redirects.push(target);
+            if let Some(target) = r.location.as_deref().and_then(httpx::location_host)
+                && target != r.input
+            {
+                let d = ctx.matcher.decide_host(&target);
+                if d.verdict == Verdict::Out {
+                    if ctx.drop_item(c, Stage::Probe, &format!("{target} (redirect from {})", r.url), &d) {
+                        lock(tally).add(&d);
                     }
+                } else if !lock(&ctx.seen).contains(&target) {
+                    lock(st).redirects.push(target);
                 }
             }
         }
@@ -1073,8 +1093,20 @@ async fn probe_chunk(ctx: Arc<Ctx>, seq: Option<u32>, inputs: Vec<String>) -> Ve
                     continue;
                 }
                 let row = HttpRow {
-                    host: &host, url: &r.url, scheme: &r.scheme, port: r.port, status: None, title: None, web_server: None,
-                    content_type: None, content_length: None, response_ms: None, tech: &[], ip: None, cdn: None, location: None,
+                    host: &host,
+                    url: &r.url,
+                    scheme: &r.scheme,
+                    port: r.port,
+                    status: None,
+                    title: None,
+                    web_server: None,
+                    content_type: None,
+                    content_length: None,
+                    response_ms: None,
+                    tech: &[],
+                    ip: None,
+                    cdn: None,
+                    location: None,
                     error: Some(&class),
                 };
                 if RunDb::upsert_http(c, ctx.run_id, &row)? && lock(&ctx.live).insert(r.url.clone()) {
@@ -1175,7 +1207,11 @@ async fn pipeline(ctx: &Arc<Ctx>, plan: Plan) {
     if fresh.is_empty() || ctx.cancelled() {
         return;
     }
-    ctx.say("reconio", Level::Info, format!("{} redirect target{} in scope: resolving and probing them", fmt_n(fresh.len() as u64), if fresh.len() == 1 { " is" } else { "s are" }));
+    ctx.say(
+        "reconio",
+        Level::Info,
+        format!("{} redirect target{} in scope: resolving and probing them", fmt_n(fresh.len() as u64), if fresh.len() == 1 { " is" } else { "s are" }),
+    );
     let (rtx, rrx) = unbounded_channel();
     let (ptx, prx) = unbounded_channel();
     ctx.write("redirect targets", |c| {
@@ -1243,13 +1279,17 @@ pub async fn run(ctx: Arc<Ctx>, plan: Plan) -> RunState {
     if resumed {
         let left = plan.chunk_count();
         let hosts = plan.resolve_hosts.len() + plan.probe_hosts.len();
-        ctx.say("reconio", Level::Info, format!(
-            "Run {} resumed: {} unfinished chunk{}{}. It does not start over.",
-            ctx.run_id,
-            fmt_n(left as u64),
-            if left == 1 { "" } else { "s" },
-            if hosts > 0 { format!(" and {} hosts not yet sent to their next stage", fmt_n(hosts as u64)) } else { String::new() }
-        ));
+        ctx.say(
+            "reconio",
+            Level::Info,
+            format!(
+                "Run {} resumed: {} unfinished chunk{}{}. It does not start over.",
+                ctx.run_id,
+                fmt_n(left as u64),
+                if left == 1 { "" } else { "s" },
+                if hosts > 0 { format!(" and {} hosts not yet sent to their next stage", fmt_n(hosts as u64)) } else { String::new() }
+            ),
+        );
     } else {
         ctx.say(
             "reconio",
@@ -1275,7 +1315,7 @@ pub async fn run(ctx: Arc<Ctx>, plan: Plan) -> RunState {
                 }
                 c.flush_log();
                 n += 1;
-                if n % 10 == 0 && c.dirty.swap(false, Ordering::Relaxed) {
+                if n.is_multiple_of(10) && c.dirty.swap(false, Ordering::Relaxed) {
                     c.publish();
                 }
             }

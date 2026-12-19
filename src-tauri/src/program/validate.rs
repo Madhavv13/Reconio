@@ -110,7 +110,10 @@ pub fn is_http_url(url: &str) -> bool {
 fn check_url(p: &ProgramProfile, out: &mut Vec<ProgramIssue>) {
     let Some(url) = &p.url else { return };
     if url.chars().count() > URL_MAX {
-        out.push(issue(ProgramField::Url, format!("The program URL is longer than {} characters. Use the address of the program page.", fmt_n(URL_MAX as u64))));
+        out.push(issue(
+            ProgramField::Url,
+            format!("The program URL is longer than {} characters. Use the address of the program page.", fmt_n(URL_MAX as u64)),
+        ));
     } else if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         out.push(issue(ProgramField::Url, "The program URL cannot contain spaces or line breaks."));
     } else if !is_http_url(url) {
@@ -158,7 +161,10 @@ fn check_cap(p: &ProgramProfile, out: &mut Vec<ProgramIssue>) {
         RateUnit::Minute => (RATE_MAX * 60, "minute"),
     };
     if cap == 0 || cap > max {
-        out.push(issue(ProgramField::RateCap, format!("The rate cap must be a whole number from 1 to {} requests per {unit}. Leave it empty for no cap.", fmt_n(max as u64))));
+        out.push(issue(
+            ProgramField::RateCap,
+            format!("The rate cap must be a whole number from 1 to {} requests per {unit}. Leave it empty for no cap.", fmt_n(max as u64)),
+        ));
     }
 }
 
@@ -185,7 +191,10 @@ fn check_headers(p: &ProgramProfile, out: &mut Vec<ProgramIssue>) {
         } else if h.name.chars().count() > NAME_MAX {
             Some(format!("The header name is longer than {NAME_MAX} characters."))
         } else if !is_token(&h.name) {
-            Some(format!("\"{}\" is not a valid header name. Use letters, digits and these symbols only: ! # $ % & ' * + - . ^ _ ` | ~ (no spaces or colon).", h.name))
+            Some(format!(
+                "\"{}\" is not a valid header name. Use letters, digits and these symbols only: ! # $ % & ' * + - . ^ _ ` | ~ (no spaces or colon).",
+                h.name
+            ))
         } else if h.name.starts_with('-') {
             Some("A header name cannot start with a hyphen.".to_string())
         } else if let Some((_, why)) = REFUSED.iter().find(|(n, _)| *n == lower) {

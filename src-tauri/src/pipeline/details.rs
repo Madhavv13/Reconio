@@ -140,33 +140,40 @@ impl RunDb {
             )?;
             let rows = st.query_map([run], |r| {
                 Ok((
-                    r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, Option<i64>>(6)?, r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
                 ))
             })?;
             for row in rows {
                 let (stage, seq, hosts, state, attempts, out, finished_at, error) = row?;
                 if let Some(stage) = Stage::parse(&stage) {
                     chunks.push(ChunkRow {
-                        stage, seq: seq as u32, hosts: hosts.max(0) as u32, state, attempts: attempts.max(0) as u32,
-                        out_count: out.max(0) as u32, finished_at, error,
+                        stage,
+                        seq: seq as u32,
+                        hosts: hosts.max(0) as u32,
+                        state,
+                        attempts: attempts.max(0) as u32,
+                        out_count: out.max(0) as u32,
+                        finished_at,
+                        error,
                     });
                 }
             }
         }
         let profile = self.profile_json(run)?;
         let caps = Profile::caps_of(&profile);
-        let profile_json = serde_json::from_str::<serde_json::Value>(&profile)
-            .and_then(|v| serde_json::to_string_pretty(&v))
-            .unwrap_or(profile);
+        let profile_json = serde_json::from_str::<serde_json::Value>(&profile).and_then(|v| serde_json::to_string_pretty(&v)).unwrap_or(profile);
         Ok(Some(RunDetails { run: summary, tools, args, chunks, profile_json, caps }))
     }
 
     pub fn set_chunk_out(&self, run: i64, stage: Stage, seq: u32, n: u32) -> AppResult<()> {
-        self.conn.execute(
-            "UPDATE run_chunk SET out_count = ?4 WHERE run_id = ?1 AND stage = ?2 AND seq = ?3",
-            params![run, stage.as_str(), seq, n],
-        )?;
+        self.conn.execute("UPDATE run_chunk SET out_count = ?4 WHERE run_id = ?1 AND stage = ?2 AND seq = ?3", params![run, stage.as_str(), seq, n])?;
         Ok(())
     }
 
@@ -187,7 +194,15 @@ impl RunDb {
         )?;
         let rows = st
             .query_map(params![run, s, limit, offset], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, bool>(5)?, r.get::<_, i64>(6)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
             })?
             .filter_map(|x| x.ok())
             .filter_map(|(id, value, stage, reason, rule, removed, at)| {
@@ -195,11 +210,8 @@ impl RunDb {
                 Some(DropRow { id, reason: reason_text(stage, &reason, &value), value, stage, check: stage.check(), rule, rule_removed: removed, at })
             })
             .collect();
-        let total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM scope_drop WHERE run_id = ?1 AND (?2 IS NULL OR stage = ?2)",
-            params![run, s],
-            |r| r.get(0),
-        )?;
+        let total: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM scope_drop WHERE run_id = ?1 AND (?2 IS NULL OR stage = ?2)", params![run, s], |r| r.get(0))?;
         let mut by_stage = Vec::new();
         let mut st = self.conn.prepare("SELECT stage, COUNT(*) FROM scope_drop WHERE run_id = ?1 GROUP BY stage")?;
         for row in st.query_map([run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
@@ -220,6 +232,9 @@ mod tests {
     fn reasons_read_as_words() {
         assert_eq!(reason_text(Stage::Enumerate, "out_rule", "a.legacy.acme.example"), "Hostname matches an out-of-scope rule");
         assert_eq!(reason_text(Stage::Resolve, "ip_out_rule", "x → 203.0.113.201"), "Resolved IP matches an out-of-scope rule");
-        assert_eq!(reason_text(Stage::Probe, "no_in_scope_match", "login.partner.example (redirect from https://a)"), "Redirect target matches no in-scope rule");
+        assert_eq!(
+            reason_text(Stage::Probe, "no_in_scope_match", "login.partner.example (redirect from https://a)"),
+            "Redirect target matches no in-scope rule"
+        );
     }
 }

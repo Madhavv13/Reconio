@@ -155,10 +155,7 @@ impl Profile {
             ProfileName::Passive => ("subfinder and dnsx only. No HTTP request is sent to the target.", "Default (no -all)"),
             ProfileName::Thorough => ("All passive sources and a wider port list. Slower and louder.", "All (-all)"),
         };
-        let mut kv = vec![
-            ("Sources".to_string(), sources.to_string()),
-            ("Bruteforce".to_string(), "Off, not available yet".to_string()),
-        ];
+        let mut kv = vec![("Sources".to_string(), sources.to_string()), ("Bruteforce".to_string(), "Off, not available yet".to_string())];
         if self.probe.enabled {
             kv.push(("Ports".into(), self.ports()));
         } else {

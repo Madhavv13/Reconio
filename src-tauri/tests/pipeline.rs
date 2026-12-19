@@ -2,10 +2,10 @@
 //! checks between stages (SCOPE-04, SCOPE-05, SCOPE-10), and Stop (RUN-05).
 
 use reconio_lib::engagements::{NewEngagement, Store};
+use reconio_lib::error::ErrorCode;
 use reconio_lib::pipeline::log::LogLine;
 use reconio_lib::pipeline::manager::StartRequest;
 use reconio_lib::pipeline::orchestrator::ToolSet;
-use reconio_lib::error::ErrorCode;
 use reconio_lib::pipeline::{Events, ProfileName, RunManager, RunState, RunView, Stage};
 use reconio_lib::program::{self, Header, ProgramProfile, RateUnit};
 use reconio_lib::settings::Settings;
@@ -138,7 +138,10 @@ async fn full_run_applies_every_scope_check() {
     // The root itself is resolved and probed.
     assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url = 'https://acme.example'"), 1);
     // Full CNAME chain stored.
-    assert_eq!(count(&c, "SELECT COUNT(*) FROM dns_record d JOIN subdomain s ON s.id = d.subdomain_id WHERE s.host = 'shop.acme.example' AND d.type = 'CNAME'"), 2);
+    assert_eq!(
+        count(&c, "SELECT COUNT(*) FROM dns_record d JOIN subdomain s ON s.id = d.subdomain_id WHERE s.host = 'shop.acme.example' AND d.type = 'CNAME'"),
+        2
+    );
     // Check 4: the redirect to an out-of-scope host is recorded as a drop, never followed.
     assert_eq!(count(&c, "SELECT COUNT(*) FROM scope_drop WHERE stage = 'probe' AND value LIKE 'login.partner.example%'"), 1);
     assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url LIKE '%partner%'"), 0);
@@ -230,7 +233,8 @@ async fn a_failing_chunk_is_retried_then_listed_and_the_run_goes_on() {
 async fn a_run_cannot_start_without_a_root_domain() {
     let eng = engagement("203.0.113.0/24", "");
     let m = RunManager::new();
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
+    let req =
+        StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
     let e = m.start(req, Arc::new(Collect::default())).await.unwrap_err();
     assert!(e.message.contains("No root domain"), "{}", e.message);
 }
@@ -254,7 +258,8 @@ async fn a_run_is_blocked_when_a_program_header_needs_a_handle() {
     let eng = engagement("acme.example", "");
     set_program(&eng, &ProgramProfile { headers: vec![header("X-Bug-Bounty", "{handle}")], ..Default::default() });
     let m = RunManager::new();
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
+    let req =
+        StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
     let e = m.start(req, Arc::new(Collect::default())).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::RunBlocked);
     assert!(e.message.contains("X-Bug-Bounty") && e.message.contains("handle"), "{}", e.message);
@@ -346,7 +351,13 @@ async fn pause_and_resume_lose_and_duplicate_nothing() {
     let eng = engagement("*.big.example", "");
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: one_at_a_time(), profile: ProfileName::Default, tools: Some(tools()) };
+    let req = StartRequest {
+        engagement_id: eng.id.clone(),
+        folder: eng.folder.clone(),
+        settings: one_at_a_time(),
+        profile: ProfileName::Default,
+        tools: Some(tools()),
+    };
     m.start(req, ev.clone()).await.unwrap();
     wait_for(&ev, Duration::from_secs(30), |v| v.stage(Stage::Probe).chunks_done >= 1).await;
     let v = m.pause(&eng.id).unwrap();
@@ -358,7 +369,13 @@ async fn pause_and_resume_lose_and_duplicate_nothing() {
     let run: i64 = c.query_row("SELECT id FROM run", [], |r| r.get(0)).unwrap();
 
     // A new run cannot start while this one is paused.
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: one_at_a_time(), profile: ProfileName::Default, tools: Some(tools()) };
+    let req = StartRequest {
+        engagement_id: eng.id.clone(),
+        folder: eng.folder.clone(),
+        settings: one_at_a_time(),
+        profile: ProfileName::Default,
+        tools: Some(tools()),
+    };
     assert!(m.start(req, ev.clone()).await.unwrap_err().message.contains("paused"));
 
     m.resume(eng.id.clone(), eng.folder.clone(), one_at_a_time(), Some(tools()), run, ev.clone()).await.unwrap();
@@ -380,7 +397,13 @@ async fn a_crashed_run_is_interrupted_and_resumes() {
     let eng = engagement("*.big.example", "");
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: one_at_a_time(), profile: ProfileName::Default, tools: Some(tools()) };
+    let req = StartRequest {
+        engagement_id: eng.id.clone(),
+        folder: eng.folder.clone(),
+        settings: one_at_a_time(),
+        profile: ProfileName::Default,
+        tools: Some(tools()),
+    };
     m.start(req, ev.clone()).await.unwrap();
     wait_for(&ev, Duration::from_secs(30), |v| v.stage(Stage::Probe).chunks_done >= 1).await;
     m.pause(&eng.id).unwrap();
@@ -409,7 +432,8 @@ async fn retry_and_skip_a_failed_chunk() {
     let eng = engagement("fail.example\n*.acme.example", "");
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Passive, tools: Some(tools()) };
+    let req =
+        StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Passive, tools: Some(tools()) };
     m.start(req, ev.clone()).await.unwrap();
     wait_done(&m, &eng.id, Duration::from_secs(30)).await;
     let c = db(&eng);
@@ -439,7 +463,13 @@ async fn runs_beyond_the_limit_wait_in_a_queue() {
     let b = engagement("*.acme.example", "");
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
-    let req = |e: &Eng| StartRequest { engagement_id: e.id.clone(), folder: e.folder.clone(), settings: one_at_a_time(), profile: ProfileName::Passive, tools: Some(tools()) };
+    let req = |e: &Eng| StartRequest {
+        engagement_id: e.id.clone(),
+        folder: e.folder.clone(),
+        settings: one_at_a_time(),
+        profile: ProfileName::Passive,
+        tools: Some(tools()),
+    };
     let va = m.start(req(&a), ev.clone()).await.unwrap();
     assert_eq!(va.state, RunState::Running);
     let vb = m.start(req(&b), ev.clone()).await.unwrap();
@@ -481,7 +511,16 @@ async fn third_party_hosts_are_held_until_the_user_chooses() {
     // Probe for the provider, remembered: the finished run reopens and probes only that host.
     let live_before = count(&c, "SELECT COUNT(*) FROM http_service");
     let probe = m
-        .decide(eng.id.clone(), eng.folder.clone(), settings(), Some(tools()), vec![], vec![ProviderChoice { provider: "Shopify".into(), decision: Decision::Probe }], true, ev.clone())
+        .decide(
+            eng.id.clone(),
+            eng.folder.clone(),
+            settings(),
+            Some(tools()),
+            vec![],
+            vec![ProviderChoice { provider: "Shopify".into(), decision: Decision::Probe }],
+            true,
+            ev.clone(),
+        )
         .await
         .unwrap();
     assert_eq!(probe, vec!["shop.acme.example"]);
@@ -489,14 +528,21 @@ async fn third_party_hosts_are_held_until_the_user_chooses() {
     assert_eq!(state_of(&c), "completed");
     assert_eq!(count(&c, "SELECT COUNT(*) FROM run"), 1, "probed as part of the same run");
     assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service"), live_before + 1);
-    assert_eq!(count(&c, "SELECT COUNT(*) FROM third_party_decision WHERE match_kind = 'provider' AND value = 'Shopify' AND decision = 'probe' AND decided_by <> ''"), 1);
+    assert_eq!(
+        count(&c, "SELECT COUNT(*) FROM third_party_decision WHERE match_kind = 'provider' AND value = 'Shopify' AND decision = 'probe' AND decided_by <> ''"),
+        1
+    );
 
     // Next run: the remembered decision applies without asking.
     let ev2 = Arc::new(Collect::default());
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
+    let req =
+        StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
     m.start(req, ev2.clone()).await.unwrap();
     wait_done(&m, &eng.id, Duration::from_secs(30)).await;
-    assert_eq!(count(&c, "SELECT COUNT(*) FROM subdomain WHERE host = 'shop.acme.example' AND probe_decision = 'probe' AND decided_how = 'remembered_provider'"), 1);
+    assert_eq!(
+        count(&c, "SELECT COUNT(*) FROM subdomain WHERE host = 'shop.acme.example' AND probe_decision = 'probe' AND decided_how = 'remembered_provider'"),
+        1
+    );
     assert_eq!(ev2.states.lock().unwrap().last().unwrap().held, 0);
 }
 

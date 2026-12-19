@@ -17,7 +17,10 @@ use ts_rs::TS;
 #[serde(tag = "outcome", rename_all = "snake_case")]
 #[ts(export, rename = "ExportSaved")]
 pub enum Saved {
-    Saved { path: String, records: u32 },
+    Saved {
+        path: String,
+        records: u32,
+    },
     /// The user closed the save dialog.
     Cancelled,
 }
@@ -36,9 +39,7 @@ fn job(state: &State<'_, AppState>) -> Result<Job> {
 
 /// Runs blocking work (database reads, file writes, the save dialog) off the UI thread.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| AppError::new(ErrorCode::Io, format!("The export stopped unexpectedly: {e}")))?
+    tokio::task::spawn_blocking(work).await.map_err(|e| AppError::new(ErrorCode::Io, format!("The export stopped unexpectedly: {e}")))?
 }
 
 /// EXP-03: the first 50 lines of an export and how many lines it has.
@@ -69,11 +70,8 @@ pub async fn export_write(app: AppHandle, state: State<'_, AppState>, spec: Spec
         let db = RunDb::open(&job.folder)?;
         // Check before asking for a file: an export that can't be written shouldn't open a dialog.
         export::ensure_rows(&db.conn, &spec)?;
-        let mut dialog = app
-            .dialog()
-            .file()
-            .set_file_name(export::default_name(&job.ctx.engagement, &spec))
-            .add_filter(spec.format.label(), &[spec.format.ext()]);
+        let mut dialog =
+            app.dialog().file().set_file_name(export::default_name(&job.ctx.engagement, &spec)).add_filter(spec.format.label(), &[spec.format.ext()]);
         if let Some(window) = app.get_webview_window("main") {
             dialog = dialog.set_parent(&window);
         }

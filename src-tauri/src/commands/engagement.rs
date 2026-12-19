@@ -1,7 +1,7 @@
 //! Engagement commands (ENG-01 to ENG-06).
 
-use super::{no_engagement, set_title, AppState, Result};
-use crate::engagements::{folder_size, Attestation, Engagement, EngagementDb, NewEngagement, Store};
+use super::{AppState, Result, no_engagement, reveal, set_title};
+use crate::engagements::{Attestation, Engagement, EngagementDb, Integrity, NewEngagement, Store, folder_size};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 use ts_rs::TS;
@@ -17,17 +17,24 @@ pub struct ActiveEngagement {
     pub size_bytes: u64,
     /// Number of scope rules, for the sidebar count.
     pub rule_count: u32,
+    /// Set when the database failed its integrity check after an unclean exit and is open
+    /// read-only (NFR-R3). The UI shows a notice on every engagement screen.
+    pub integrity: Option<Integrity>,
 }
 
 fn view(store: &Store, engagement: Engagement, edb: &EngagementDb) -> Result<ActiveEngagement> {
     let folder = store.folder(&engagement.id);
-    Ok(ActiveEngagement {
-        attestation: edb.attestation()?,
-        size_bytes: folder_size(&folder),
-        rule_count: edb.scope_list()?.len() as u32,
-        folder: folder.display().to_string(),
-        engagement,
-    })
+    let damaged = edb.integrity().cloned();
+    // A damaged database may not answer these; the notice is what the user needs then.
+    let attestation = match edb.attestation() {
+        Err(_) if damaged.is_some() => None,
+        r => r?,
+    };
+    let rule_count = match edb.scope_list() {
+        Err(_) if damaged.is_some() => 0,
+        r => r?.len() as u32,
+    };
+    Ok(ActiveEngagement { attestation, size_bytes: folder_size(&folder), rule_count, folder: folder.display().to_string(), integrity: damaged, engagement })
 }
 
 fn open(app: &AppHandle, state: &AppState, id: &str) -> Result<ActiveEngagement> {
@@ -111,6 +118,17 @@ pub fn engagement_delete(app: AppHandle, state: State<'_, AppState>, id: String,
         set_title(&app, None);
     }
     Ok(())
+}
+
+/// Shows an engagement's folder in the file manager. The id must name a saved engagement, so the
+/// path is always one Reconio created.
+#[tauri::command]
+pub fn engagement_reveal_folder(state: State<'_, AppState>, id: String) -> Result<()> {
+    let store = state.store();
+    store.get(&id)?;
+    let folder = store.folder(&id);
+    let db = folder.join("engagement.db");
+    reveal(if db.is_file() { &db } else { &folder })
 }
 
 /// The active engagement's id, for commands that need one.
