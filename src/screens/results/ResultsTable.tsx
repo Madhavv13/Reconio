@@ -1,77 +1,69 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { AlertCircle, ArrowDown, ArrowUp, RefreshCw, SearchX, type LucideIcon } from "lucide-react";
-import { asAppError, resultsQuery, type Sort, type SortCol, type View } from "../../ipc";
+import type { Sort } from "../../ipc";
 import { announce } from "../../ui/a11y";
+import { fmt } from "../../ui/format";
+import { ColumnResizer } from "./ColumnResizer";
+import { colName, type Col } from "./columns";
+import type { Placed } from "./useColumnLayout";
+import type { Paged } from "./usePagedRows";
+import type { RowSelection } from "./useSelection";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
-/** Rows fetched per request. The view asks only for the pages it shows (RES-03). */
-const PAGE = 200;
 /** A row's height before it is measured: --size-row plus its border. */
 const ROW_H = 37;
-
-export type Col<R> = {
-  id: string;
-  /** Text in the header. An empty string becomes a header only screen readers hear. */
-  header: string;
-  /** Sortable in SQL by this column. */
-  sort?: SortCol;
-  /** Right-aligned mono numbers. */
-  num?: boolean;
-  /** Mono data (hosts, URLs, addresses, times). */
-  data?: boolean;
-  cell: (row: R) => ReactNode;
-  /** Full text on hover when a cell may be cut off. */
-  title?: (row: R) => string | undefined;
-};
+/** The checkbox column, as wide as the design system's .check-col. */
+const CHECK_W = 44;
 
 type Empty = { icon: LucideIcon; title: string; text: string; action?: ReactNode };
 
-export type Totals = { total: number; unfiltered: number };
-
 type Props<R> = {
-  view: View;
-  cols: Col<R>[];
+  /** The columns to show, in order, with their widths (RES-02). */
+  cols: Placed<Col<R>>[];
+  pager: Paged<R>;
+  sort: Sort | null;
+  onSort: (s: Sort | null) => void;
   /** A valid filter in the §13 language (RES-04); empty for none. */
   filter: string;
   /** The Screen's scroll area: the table virtualizes against it. */
   scroller: HTMLDivElement | null;
-  /** Called with the view's totals each time a page arrives. */
-  onTotals: (t: Totals) => void;
   /** Shown in the no-match state when a filter leaves no rows. */
   onClearFilter: () => void;
   empty: Empty;
-  /** The host a row belongs to: every row of one host is selected together (all its ports). */
+  /** The host a row belongs to: every row of one host is open together in the inspector (all its ports). */
   rowKey: (row: R) => number;
-  /** The host open in the inspector, if any (RES-06). */
+  /** What the row's checkbox is called. */
+  rowName: (row: R) => string;
+  /** The host open in the inspector, if any (RES-06). It is not the same as the checked rows. */
   selected: number | null;
   /** A row was chosen: by pointer, by an arrow key while the inspector is open, or by Enter
    *  (which also moves focus into the inspector). */
   onSelect: (row: R, how: "pointer" | "arrow" | "enter") => void;
   /** Escape on a row closes the inspector. */
   onClose: () => void;
+  /** The checked rows (RES-08). */
+  selection: RowSelection;
+  /** A column was dragged or keyed to a new width; null puts it back to its own width. */
+  onResize: (id: string, px: number | null) => void;
+  /** Changes when focus should move to the first row ("show new rows"). */
+  focusToken: number;
+  /** The row that has focus, or null: Ctrl+O opens it. */
+  onCursor: (row: R | null) => void;
 };
 
-// A results view (RES-01, RES-02, RES-03): rows come from Rust a page at a time, only the rows on
-// screen are in the DOM, and sorting runs in SQL. aria-rowcount and aria-rowindex give screen
-// readers each row's place in the whole view, not just in the rows that are rendered.
-export function ResultsTable<R extends { id: number }>({ view, cols, filter, scroller, onTotals, onClearFilter, empty, rowKey, selected, onSelect, onClose }: Props<R>) {
-  const [sort, setSort] = useState<Sort | null>(null);
-  const [total, setTotal] = useState<number | null>(null);
-  const [unfiltered, setUnfiltered] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [, setTick] = useState(0);
-  const pages = useRef(new Map<number, R[]>());
-  const loading = useRef(new Set<number>());
-  // Bumped on every sort or filter change: an answer for an older order or filter is dropped.
-  const gen = useRef(0);
-  // After a sort or filter change the old rows stay on screen until the new first page
-  // arrives, so typing a filter doesn't flash the table empty.
-  const [stale, setStale] = useState(false);
-  const staleRef = useRef(false);
-  const totalsCb = useRef(onTotals);
-  totalsCb.current = onTotals;
+// A results view (RES-01, RES-02, RES-03, RES-08): rows come from Rust a page at a time, only the
+// rows on screen are in the DOM, and sorting runs in SQL. aria-rowcount and aria-rowindex give
+// screen readers each row's place in the whole view, not just in the rows that are rendered.
+//
+// It stays a table with one tab stop on its rows rather than role="grid" (NFR-A2): a grid asks for
+// cell-by-cell arrow navigation and puts a screen reader into forms mode, which would cost its
+// users the table reading commands they use on these results.
+export function ResultsTable<R extends { id: number }>({
+  cols, pager, sort, onSort, filter, scroller, onClearFilter, empty, rowKey, rowName, selected, onSelect, onClose, selection, onResize, focusToken, onCursor,
+}: Props<R>) {
+  const { total, unfiltered, error, stale, rowAt } = pager;
   const body = useRef<HTMLTableSectionElement>(null);
   const [margin, setMargin] = useState(0);
   const scrollerRef = useRef(scroller);
@@ -79,51 +71,24 @@ export function ResultsTable<R extends { id: number }>({ view, cols, filter, scr
   // Roving focus: one row is in the Tab order; the arrow keys move it (2.1.1).
   const [focusIdx, setFocusIdx] = useState(0);
   const wantFocus = useRef<number | null>(null);
+  const cursorCb = useRef(onCursor);
+  cursorCb.current = onCursor;
+  const help = useId();
+  const all = useRef<HTMLInputElement>(null);
 
-  const load = useCallback(
-    (page: number, fresh = false) => {
-      if (!fresh && (staleRef.current || pages.current.has(page))) return;
-      if (loading.current.has(page)) return;
-      loading.current.add(page);
-      const g = gen.current;
-      resultsQuery({ view, sort, filter, offset: page * PAGE, limit: PAGE })
-        .then((p) => {
-          if (g !== gen.current) return;
-          if (staleRef.current) {
-            pages.current.clear();
-            staleRef.current = false;
-            setStale(false);
-          }
-          pages.current.set(page, p.rows.rows as unknown as R[]);
-          setTotal(p.total);
-          setUnfiltered(p.unfiltered);
-          setError(null);
-          setTick((t) => t + 1);
-          totalsCb.current({ total: p.total, unfiltered: p.unfiltered });
-        })
-        .catch((e) => {
-          if (g !== gen.current) return;
-          setError(asAppError(e).message);
-          staleRef.current = false;
-          setStale(false);
-        })
-        .finally(() => g === gen.current && loading.current.delete(page));
-    },
-    [view, sort, filter],
-  );
-
-  // A new order or filter starts again from the top.
+  // A restart (new order, filter or snapshot) goes back to the top.
   useEffect(() => {
-    gen.current += 1;
-    loading.current.clear();
-    if (pages.current.size) {
-      staleRef.current = true;
-      setStale(true);
-    }
     scrollerRef.current?.scrollTo({ top: 0 });
     setFocusIdx(0);
-    load(0, true);
-  }, [load]);
+    cursorCb.current(null);
+  }, [pager.epoch]);
+
+  useEffect(() => {
+    if (focusToken > 0) {
+      wantFocus.current = 0;
+      setFocusIdx(0);
+    }
+  }, [focusToken]);
 
   // Where the rows start inside the scroll area: under the top space and the header row.
   useLayoutEffect(() => {
@@ -150,16 +115,14 @@ export function ResultsTable<R extends { id: number }>({ view, cols, filter, scr
   const last = items[items.length - 1]?.index ?? 0;
 
   useEffect(() => {
-    if (!total) return;
-    for (let p = Math.floor(first / PAGE); p <= Math.floor(last / PAGE); p++) load(p);
-  }, [first, last, total, load]);
+    if (total) pager.ensure(first, last);
+  }, [first, last, total, stale, pager.ensure]);
 
-  const rowAt = (i: number): R | undefined => pages.current.get(Math.floor(i / PAGE))?.[i % PAGE];
-
-  // After an arrow key, focus follows to the new row once it is rendered.
+  // After an arrow key, focus follows to the new row once it is rendered. Rows from the order
+  // before a restart don't count: they are about to be replaced.
   useEffect(() => {
     const n = wantFocus.current;
-    if (n == null) return;
+    if (n == null || stale) return;
     const tr = body.current?.querySelector<HTMLTableRowElement>(`tr[data-index="${n}"][data-key]`);
     if (tr) {
       wantFocus.current = null;
@@ -167,55 +130,104 @@ export function ResultsTable<R extends { id: number }>({ view, cols, filter, scr
     }
   });
 
+  // The header checkbox shows a dash when only some rows are checked. Only a script can set that.
+  useEffect(() => {
+    if (all.current) all.current.indeterminate = selection.count > 0 && !selection.all;
+  });
+
+  const move = (to: number) => {
+    setFocusIdx(to);
+    wantFocus.current = to;
+    v.scrollToIndex(to, { align: "auto" });
+  };
+
   const onRowKey = (e: KeyboardEvent<HTMLTableRowElement>, i: number, r: R) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      selection.selectAll();
+      return;
+    }
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       const next = Math.max(0, Math.min((total ?? 1) - 1, i + (e.key === "ArrowDown" ? 1 : -1)));
       if (next === i) return;
-      setFocusIdx(next);
-      wantFocus.current = next;
-      v.scrollToIndex(next, { align: "auto" });
       const nr = rowAt(next);
-      if (selected != null && nr) onSelect(nr, "arrow");
-    } else if (e.key === "Enter" || e.key === " ") {
+      // Shift and an arrow key check the row left and the row reached: a range, one step at a time.
+      if (e.shiftKey && nr) selection.check([r.id, nr.id]);
+      move(next);
+      if (selected != null && nr && !e.shiftKey) onSelect(nr, "arrow");
+    } else if (e.key === " ") {
+      // Space checks the row, as in a list box with several choices; Enter opens it. On the row's
+      // own checkbox (after a click) the checkbox does it, and doing it twice would undo it.
+      if (e.target !== e.currentTarget) return;
+      e.preventDefault();
+      selection.toggle(r.id);
+    } else if (e.key === "Enter") {
       e.preventDefault();
       onSelect(r, "enter");
-    } else if (e.key === "Escape" && selected != null) {
-      e.preventDefault();
-      onClose();
+    } else if (e.key === "Escape") {
+      if (selected != null) {
+        e.preventDefault();
+        onClose();
+      } else if (selection.count > 0) {
+        e.preventDefault();
+        selection.clear();
+      }
     }
+  };
+
+  const onRowClick = (e: MouseEvent, r: R) => {
+    // Ctrl or Cmd and a click checks the row without opening it, as in a file list.
+    if (e.ctrlKey || e.metaKey) selection.toggle(r.id);
+    else onSelect(r, "pointer");
   };
 
   const sortBy = (c: Col<R>) => {
     if (!c.sort) return;
     // Ascending, then descending, then the view's natural order.
     const next: Sort | null = sort?.col !== c.sort ? { col: c.sort, desc: false } : !sort.desc ? { col: c.sort, desc: true } : null;
-    setSort(next);
+    onSort(next);
     announce(next ? `Sorted by ${c.header}, ${next.desc ? "descending" : "ascending"}.` : "Sort cleared.");
   };
 
-  const span = cols.length;
+  // Columns plus the checkbox column and the filler that takes the width the columns leave.
+  const span = cols.length + 2;
+  const minWidth = CHECK_W + cols.reduce((n, p) => n + p.width, 0);
   const head = (
     <thead>
       <tr aria-rowindex={1}>
-        {cols.map((c) => {
+        <th className="check-col">
+          <input
+            ref={all}
+            type="checkbox"
+            className="check"
+            aria-label={total ? `Select all ${fmt(total)} ${total === 1 ? "row" : "rows"}` : "Select all rows"}
+            checked={selection.all}
+            disabled={!total}
+            onChange={() => (selection.all ? selection.clear() : selection.selectAll())}
+          />
+        </th>
+        {cols.map((p) => {
+          const c = p.col;
           const on = c.sort && sort?.col === c.sort;
           return (
-            <th key={c.id} className={c.num ? "num" : undefined} aria-sort={on ? (sort!.desc ? "descending" : "ascending") : undefined}>
+            <th key={c.id} className={["rz", c.num && "num"].filter(Boolean).join(" ")} aria-sort={on ? (sort!.desc ? "descending" : "ascending") : undefined}>
               {c.header === "" ? (
                 <span className="sr-only">Notes</span>
               ) : c.sort ? (
                 <button type="button" className="th-sort" onClick={() => sortBy(c)}>
-                  {c.header}
+                  <span className="th-label">{c.header}</span>
                   {on && (sort!.desc ? <ArrowDown {...ic} /> : <ArrowUp {...ic} />)}
                 </button>
               ) : (
                 c.header
               )}
+              <ColumnResizer name={colName(c)} width={p.width} onResize={(px) => onResize(c.id, px)} onReset={() => onResize(c.id, null)} />
             </th>
           );
         })}
+        <th className="fill" aria-hidden="true" />
       </tr>
     </thead>
   );
@@ -229,7 +241,7 @@ export function ResultsTable<R extends { id: number }>({ view, cols, filter, scr
             <AlertCircle {...ic} />
             <div className="state-title">Results could not be loaded</div>
             <div className="state-text">{error}</div>
-            <button type="button" className="btn" onClick={() => { setError(null); gen.current += 1; pages.current.clear(); loading.current.clear(); load(0, true); }}>
+            <button type="button" className="btn" onClick={pager.retry}>
               <RefreshCw {...ic} />Retry
             </button>
           </div>
@@ -239,7 +251,9 @@ export function ResultsTable<R extends { id: number }>({ view, cols, filter, scr
   } else if (total === null) {
     rows = Array.from({ length: 16 }, (_, i) => (
       <tr key={i} aria-hidden="true">
-        {cols.map((c, j) => <td key={c.id}><div className="skeleton" style={{ height: 10, width: `${30 + ((i * 13 + j * 29) % 60)}%` }} /></td>)}
+        <td className="check-col"><div className="skeleton" style={{ width: 16, height: 16 }} /></td>
+        {cols.map((p, j) => <td key={p.col.id}><div className="skeleton" style={{ height: 10, width: `${30 + ((i * 13 + j * 29) % 60)}%` }} /></td>)}
+        <td className="fill" />
       </tr>
     ));
   } else if (total === 0 && filter && unfiltered) {
@@ -282,24 +296,51 @@ export function ResultsTable<R extends { id: number }>({ view, cols, filter, scr
         {items.map((it) => {
           const r = rowAt(it.index);
           const key = r ? rowKey(r) : undefined;
+          const checked = r ? selection.has(r.id) : false;
           return (
             <tr
               key={r ? r.id : `p${it.index}`}
               data-index={it.index}
               data-key={key}
+              data-checked={checked || undefined}
               ref={v.measureElement}
               aria-rowindex={it.index + 2}
               aria-selected={r ? key === selected : undefined}
               tabIndex={r ? (it.index === tabIdx ? 0 : -1) : undefined}
-              onFocus={r ? () => setFocusIdx(it.index) : undefined}
-              onClick={r ? () => onSelect(r, "pointer") : undefined}
+              onFocus={
+                r
+                  ? () => {
+                      setFocusIdx(it.index);
+                      cursorCb.current(r);
+                    }
+                  : undefined
+              }
+              onClick={r ? (e) => onRowClick(e, r) : undefined}
               onKeyDown={r ? (e) => onRowKey(e, it.index, r) : undefined}
             >
-              {cols.map((c, j) => {
+              <td className="check-col">
+                {r ? (
+                  // Not a Tab stop: Space on the row does the same, and 40 rows of stops would bury the table.
+                  <input
+                    type="checkbox"
+                    className="check"
+                    tabIndex={-1}
+                    aria-label={`Select ${rowName(r)}`}
+                    checked={checked}
+                    onChange={() => selection.toggle(r.id)}
+                    onClick={(e) => e.stopPropagation()}
+                  />
+                ) : (
+                  <div className="skeleton" style={{ width: 16, height: 16 }} />
+                )}
+              </td>
+              {cols.map((p, j) => {
+                const c = p.col;
                 const cls = [c.num && "num", c.data && "data", c.id === "host" && "host"].filter(Boolean).join(" ") || undefined;
                 if (!r) return <td key={c.id}><div className="skeleton" style={{ height: 10, width: `${30 + ((it.index * 13 + j * 29) % 60)}%` }} /></td>;
                 return <td key={c.id} className={cls} title={c.title?.(r)}>{c.cell(r)}</td>;
               })}
+              <td className="fill" />
             </tr>
           );
         })}
@@ -315,7 +356,15 @@ export function ResultsTable<R extends { id: number }>({ view, cols, filter, scr
           <div className="callout callout-err" role="alert"><span>{error}</span></div>
         </div>
       )}
-      <table className="dt selectable" aria-rowcount={total != null && total > 0 ? total + 1 : undefined} aria-busy={stale || undefined}>
+      <p className="sr-only" id={help}>
+        Up and Down move between rows. Enter opens a row in the inspector. Space checks a row. Shift with Up or Down checks rows as you move. Control and A checks every row.
+      </p>
+      <table className="dt selectable fixed" style={{ minWidth }} aria-describedby={help} aria-rowcount={total != null && total > 0 ? total + 1 : undefined} aria-busy={stale || undefined}>
+        <colgroup>
+          <col style={{ width: CHECK_W }} />
+          {cols.map((p) => <col key={p.col.id} style={{ width: p.width }} />)}
+          <col />
+        </colgroup>
         {head}
         <tbody ref={body}>{rows}</tbody>
       </table>

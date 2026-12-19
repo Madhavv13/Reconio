@@ -344,6 +344,8 @@ const TECH = [["Nginx"], ["Nginx", "React"], ["Cloudflare"], ["Apache", "PHP"], 
 const STATUS = [200, 200, 200, 200, 200, 301, 302, 401, 403, 404, 500, 503, null];
 const TP: Record<string, string> = { shop: "Shopify", help: "Zendesk", careers: "unknown" };
 type Res = { subs: SubRow[]; resolved: ResolvedRow[]; live: LiveRow[] };
+/** RES-07: every sixth host was first seen in the latest completed run. The inspector's host detail agrees. */
+const isNew = (i: number) => (i + 1) % 6 === 0;
 const RES: Res = (() => {
   const out: Res = { subs: [], resolved: [], live: [] };
   for (let i = 0; i < 1284; i++) {
@@ -355,14 +357,14 @@ const RES: Res = (() => {
     const seen = now - 86400 * 3 + i * 41;
     out.subs.push({
       id: i + 1, host, sources: SRC.filter((_, k) => (i + k) % 3 === 0 || k === i % 5), resolved, wildcard,
-      pending: !resolved && i % 53 === 1, third_party: third, first_seen_at: seen, last_seen_at: seen + 3600,
+      pending: !resolved && i % 53 === 1, third_party: third, first_seen_at: seen, last_seen_at: seen + 3600, new: isNew(i),
     });
     if (!resolved || wildcard) continue;
     const ip = `203.0.113.${(i * 7) % 250 + 1}`;
     out.resolved.push({
       id: i + 1, host, a: [ip], aaaa: i % 5 === 0 ? [`2001:db8::${i.toString(16)}`] : [],
       cname: third === "Shopify" ? ["acme-shop.myshopify.com", "shops.myshopify.com"] : third === "Zendesk" ? ["acme.zendesk.com"] : i % 9 === 0 ? [`${label}.cdn.example`] : [],
-      third_party: third, first_seen_at: seen,
+      third_party: third, first_seen_at: seen, new: isNew(i),
     });
     if (i % 3 === 2) continue;
     const status = STATUS[i % STATUS.length];
@@ -372,14 +374,14 @@ const RES: Res = (() => {
       tech: status == null ? [] : TECH[i % TECH.length], server: status == null ? null : i % 4 === 0 ? "cloudflare" : "nginx",
       ip, length: status == null ? null : 900 + ((i * 131) % 40000), time_ms: status == null ? null : 40 + ((i * 17) % 900),
       error: status == null ? "timeout" : null, cdn: i % 4 === 0 && status != null ? "cloudflare" : null, location: status === 301 || status === 302 ? `https://www.acme.example/${label}` : null,
-      content_type: status == null ? null : "text/html; charset=utf-8",
+      content_type: status == null ? null : "text/html; charset=utf-8", new: isNew(i),
     });
     // Some hosts answer on a second port too: the inspector lists every response.
     if (i % 11 === 0 && status != null) {
       out.live.push({
         id: 100000 + i, subdomain_id: i + 1, host, url: `https://${host}:8443`, status: 401, title: "Admin console",
         tech: ["Grafana:9.5.2", "Go"], server: null, ip, length: 1210, time_ms: 88, error: null, cdn: null, location: null,
-        content_type: "text/html",
+        content_type: "text/html", new: isNew(i),
       });
     }
   }
@@ -463,22 +465,88 @@ function keeps(r: any, t: Term): boolean {
   return t.neg ? !any : any;
 }
 
-function resultsPage(q: ResultsQuery) {
+// RES-10: ?grow=1 makes a run add rows while the test goes on: 900 at first, then 8 a second. Rows
+// come in the order of their host's id, so a snapshot is "every row up to this id", as in Rust.
+const grow = new URLSearchParams(location.search).get("grow") === "1";
+const startedAt = Date.now();
+const newest = () => (grow ? Math.min(RES.subs.length, 900 + Math.floor((Date.now() - startedAt) / 125)) : RES.subs.length);
+const seqOf = (r: { id: number; subdomain_id?: number }) => r.subdomain_id ?? r.id;
+
+/** The rows of a view at a snapshot, filtered and in order. */
+function matching(view: View, filter: string, sort: ResultsQuery["sort"], snapshot: number) {
   const has = st.active === "e-acme" && runParam !== "none";
-  const everything: any[] = !has ? [] : q.view === "subdomains" ? RES.subs : q.view === "resolved" ? RES.resolved : RES.live;
-  const terms = mockFilter(q.view, q.filter ?? "");
+  const everything: any[] = !has ? [] : (view === "subdomains" ? RES.subs : view === "resolved" ? RES.resolved : RES.live).filter((r) => seqOf(r) <= snapshot);
+  const terms = mockFilter(view, filter ?? "");
   if (!Array.isArray(terms)) fail(`The filter has an error: ${terms.message}`);
   const all = everything.filter((r) => terms.every((t) => keeps(r, t)));
-  const tie = (r: any) => (q.view === "live" ? r.url : r.host);
+  const tie = (r: any) => (view === "live" ? r.url : r.host);
   const rows = [...all].sort((x, y) => {
-    if (q.sort) {
-      const a = sortKey(q.sort.col, x), b = sortKey(q.sort.col, y);
+    if (sort) {
+      const a = sortKey(sort.col, x), b = sortKey(sort.col, y);
       if (a == null || b == null) { if (a !== b) return a == null ? 1 : -1; }
-      else if (a !== b) return (a < b ? -1 : 1) * (q.sort.desc ? -1 : 1);
+      else if (a !== b) return (a < b ? -1 : 1) * (sort.desc ? -1 : 1);
     }
-    return (tie(x) < tie(y) ? -1 : 1) * (q.sort?.desc ? -1 : 1);
+    return (tie(x) < tie(y) ? -1 : 1) * (sort?.desc ? -1 : 1);
   });
-  return { total: rows.length, unfiltered: everything.length, rows: { view: q.view, rows: rows.slice(q.offset, q.offset + Math.max(1, Math.min(q.limit, 1000))) } };
+  return { rows, unfiltered: everything.length };
+}
+
+function resultsPage(q: ResultsQuery) {
+  const snapshot = q.as_of ?? newest();
+  const { rows, unfiltered } = matching(q.view, q.filter, q.sort, snapshot);
+  return { total: rows.length, unfiltered, snapshot, rows: { view: q.view, rows: rows.slice(q.offset, q.offset + Math.max(1, Math.min(q.limit, 1000))) } };
+}
+
+// RES-08: the text Rust builds for the clipboard, from the same rows the table pages through.
+const ipKey = (ip: string) => (ip.includes(":") ? `1${ip}` : `0${ip.split(".").map((n) => n.padStart(3, "0")).join(".")}`);
+function resultsCopy(a: { view: View; filter: string; what: "hosts" | "urls" | "ips"; selection: { kind: "all" | "ids" | "except"; ids?: number[] }; asOf: number | null }) {
+  if (a.what === "urls" && a.view !== "live") fail(`URLs can't be copied from ${a.view}.`);
+  if (a.what === "ips" && a.view === "subdomains") fail("IPs can't be copied from subdomains.");
+  const ids = new Set(a.selection.ids ?? []);
+  const rows = matching(a.view, a.filter, null, a.asOf ?? newest()).rows.filter((r) => a.selection.kind === "all" || (a.selection.kind === "ids") === ids.has(r.id));
+  const values = rows.flatMap((r) => (a.what === "hosts" ? [r.host] : a.what === "urls" ? [r.url] : a.view === "live" ? (r.ip ? [r.ip] : []) : [...r.a, ...r.aaaa]));
+  const lines = [...new Set<string>(values)];
+  lines.sort(a.what === "ips" ? (x, y) => (ipKey(x) < ipKey(y) ? -1 : 1) : undefined);
+  return { text: lines.join("\n"), count: lines.length };
+}
+
+// RES-05: saved filters, per view. The same checks as results/saved.rs.
+type Saved = { id: number; view: View; name: string; query: string };
+const SAVED: Saved[] = [];
+let nextSaved = 1;
+function savedSave(a: { view: View; name: string; query: string }) {
+  const name = a.name.trim(), query = a.query.trim();
+  if (!name) fail("Enter a name for the filter.");
+  if ([...name].length > 80) fail("Use at most 80 characters for the name.");
+  if (!query) fail("Type a filter first. An empty filter has nothing to save.");
+  const t = mockFilter(a.view, query);
+  if (!Array.isArray(t)) fail(`The filter has an error: ${t.message}`);
+  if (SAVED.some((x) => x.view === a.view && x.name.toLowerCase() === name.toLowerCase())) throw { code: "name_taken", message: `A saved filter called ${name} already exists. Choose another name.` };
+  const f = { id: nextSaved++, view: a.view, name, query };
+  SAVED.push(f);
+  return { id: f.id, name, query };
+}
+
+// RES-02: column layouts, per view. The same checks as results/layout.rs.
+const COLUMNS: Record<View, string[]> = {
+  subdomains: ["host", "sources", "resolved", "first", "last", "notes"],
+  resolved: ["host", "a", "aaaa", "cname", "records", "first", "notes"],
+  live: ["host", "status", "title", "tech", "server", "ip", "length", "time", "notes"],
+};
+type Layout = { columns: { id: string; hidden: boolean; width: number | null }[] };
+const LAYOUTS: Partial<Record<View, Layout>> = {};
+function layoutSet(view: View, layout: Layout): Layout {
+  const known = COLUMNS[view];
+  const seen = new Set<string>();
+  const columns = layout.columns.map((c) => {
+    if (!known.includes(c.id)) fail(`This view has no column called ${c.id}.`);
+    if (seen.has(c.id)) fail(`The column ${c.id} is listed twice.`);
+    if (c.hidden && c.id === known[0]) fail("The host column can't be hidden.");
+    seen.add(c.id);
+    return { ...c, width: c.width == null ? null : Math.min(800, Math.max(60, c.width)) };
+  });
+  for (const id of known) if (!seen.has(id)) columns.push({ id, hidden: false, width: null });
+  return (LAYOUTS[view] = { columns });
 }
 
 /** RES-06: everything the mock knows about one host. */
@@ -488,7 +556,7 @@ function hostDetail(id: number) {
   const r = RES.resolved.find((x) => x.id === id);
   const target = r?.cname[r.cname.length - 1] ?? null;
   return {
-    id, host: s.host, sources: s.sources, resolved: s.resolved, wildcard: s.wildcard, pending: s.pending, new: id % 6 === 0,
+    id, host: s.host, sources: s.sources, resolved: s.resolved, wildcard: s.wildcard, pending: s.pending, new: isNew(id - 1),
     a: r?.a ?? [], aaaa: r?.aaaa ?? [], cname: r?.cname ?? [],
     http: RES.live.filter((x) => x.subdomain_id === id).sort((x, y) => (x.url < y.url ? -1 : 1)),
     third_party: s.third_party
@@ -614,6 +682,17 @@ export function handler(cmd: string, a: any = {}): unknown {
     case "results_query": return resultsPage(a.query);
     case "results_host": return hostDetail(a.subdomainId);
     case "results_open_url": return null;
+    case "results_copy": return resultsCopy(a);
+    case "saved_filter_list": return SAVED.filter((f) => f.view === a.view).sort((x, y) => x.name.toLowerCase().localeCompare(y.name.toLowerCase())).map(({ id, name, query }) => ({ id, name, query }));
+    case "saved_filter_save": return savedSave(a);
+    case "saved_filter_delete": {
+      const i = SAVED.findIndex((f) => f.id === a.id);
+      if (i < 0) throw { code: "not_found", message: "That saved filter no longer exists." };
+      SAVED.splice(i, 1);
+      return null;
+    }
+    case "ui_layout_get": return LAYOUTS[a.view as View] ?? { columns: COLUMNS[a.view as View].map((id) => ({ id, hidden: false, width: null })) };
+    case "ui_layout_set": return layoutSet(a.view, a.layout);
     case "filter_parse": {
       const t = mockFilter(a.view, a.query);
       return Array.isArray(t) ? null : t;

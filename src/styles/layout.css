@@ -27,20 +27,58 @@ a{color:inherit;text-decoration:none}
 
 /* table views */
 .table-view{--sticky-top:var(--top)}
-.table-view .dt td.host{max-width:360px}
 .inline-state td{padding:0!important;height:auto!important;white-space:normal;max-width:none}
 /* a sortable column header: the whole header text is the button (aria-sort sits on the th) */
-.th-sort{display:inline-flex;align-items:center;gap:4px;height:100%;padding:0;border:0;background:transparent;font:inherit;color:inherit;cursor:pointer}
+.th-sort{display:inline-flex;align-items:center;gap:4px;height:100%;min-width:24px;max-width:100%;padding:0;border:0;background:transparent;font:inherit;color:inherit;cursor:pointer}
+.th-label{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .th-sort:hover,th[aria-sort] .th-sort{color:var(--text-1)}
 .th-sort .ic{width:14px;height:14px}
 .dt th.num .th-sort{flex-direction:row-reverse}
 .new-rows{position:absolute;z-index:9;top:calc(var(--top) + 36px + var(--space-2));left:50%;transform:translateX(-50%)}
-.with-sheet .new-rows{left:calc((100% - var(--size-inspector) - var(--space-3)) / 2)}
+/* the table's scroll area carries .with-sheet, and the button follows it */
+.with-sheet ~ .new-rows{left:calc((100% - var(--size-inspector) - var(--space-3)) / 2)}
+
+/* resizable, reorderable columns (RES-02): widths come from the <col> elements, and the filler
+   column takes whatever width the others leave */
+.dt.fixed{table-layout:fixed;width:100%}
+.dt.fixed td{max-width:none}
+.dt th.rz{padding-right:var(--space-6)}
+.dt th.fill,.dt td.fill{padding:0}
+.dt th.check-col,.dt td.check-col{padding-left:var(--space-4);padding-right:0}
+.col-resize{position:absolute;top:0;right:0;width:24px;height:100%;cursor:col-resize;touch-action:none}
+.col-resize::after{content:"";position:absolute;top:25%;right:0;bottom:25%;width:2px;border-radius:1px;background:var(--line-3)}
+.col-resize:hover::after,.col-resize:focus-visible::after{background:var(--accent)}
+.col-resize:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+/* checked rows (RES-08) are tinted lightly; the row open in the inspector keeps its stronger tint */
+.dt tbody tr[data-checked]:not([aria-selected="true"]) td{background:var(--tint-press)}
+/* a header checkbox with only some rows checked shows a dash */
+.check:indeterminate{background:var(--accent) url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%231A0B03' stroke-width='2.2' stroke-linecap='round'><path d='M4 8h8'/></svg>") center/12px no-repeat;border-color:var(--accent)}
+
+/* panels opened from bar buttons (Saved filters, Columns, Copy): see src/ui/Popover.tsx */
+.popover-wrap{position:relative}
+/* a blur inside the bar's own blur would only see the bar, so the panel is opaque, as the kit's reduced-transparency fallback is */
+.popover{position:absolute;z-index:30;top:calc(100% + 6px);right:0;overflow:auto;max-width:calc(100vw - var(--space-4));background:var(--ink-4)}
+/* the panel hangs below the bar, over the inspector, which sits one layer higher than the bar */
+.bar.float-top:has(.popover){z-index:12}
+.popover-note{padding:6px 10px}
+.col-list,.saved-list{display:grid;gap:2px;margin:0;padding:0;list-style:none}
+.col-item{display:flex;align-items:center;gap:2px;min-height:32px;padding-left:10px;border-radius:var(--radius-sm)}
+.col-item:hover{background:var(--tint-hover)}
+.col-name{flex:1;min-width:0;font:500 13px/1 var(--font-sans);color:var(--text-1)}
+.saved-item{display:flex;align-items:center;gap:2px}
+.saved-apply{flex:1;min-width:0;height:auto;min-height:32px;padding-top:6px;padding-bottom:6px;flex-direction:column;align-items:flex-start;gap:2px}
+.saved-name{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-1)}
+.saved-query{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--text-2)}
+.saved-code{display:block;padding:var(--space-2) var(--space-3);border-radius:var(--radius-sm);background:var(--field);border:1px solid var(--line-2);font-size:13px;overflow-wrap:anywhere;white-space:pre-wrap}
+.sel-info{white-space:nowrap}
 
 /* the floating bar's query field grows */
 .bar .search{flex:1 1 160px;min-width:0;max-width:560px}
 /* a results filter: the search landmark holds the field and the status chips */
-.filter-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);flex:2 1 240px;min-width:0;row-gap:6px}
+.filter-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);flex:2 1 480px;min-width:0;row-gap:6px}
+/* with rows checked the bar also holds Copy, Clear and the count: in a middle-width window the
+   status chips give way (the filter text does the same job) rather than wrap out of the bar */
+@media (min-width:761px) and (max-width:1300px){.bar:has(.sel-info) .filter-tools .chips{display:none}}
 /* the kit draws the focus ring on the .search pill (:focus-within); .rc :focus-visible would add a second on the input */
 .search input:focus-visible{outline:none}
 /* a filter error sticks under the bar, over the table header, while the last valid rows stay */
@@ -120,7 +158,7 @@ a{color:inherit;text-decoration:none}
 button.nav-item,button.menu-item{border:0;background:transparent;width:100%;font:inherit;font-weight:500;text-align:left}
 /* the current engagement in the switcher menu (the kit marks it with aria-selected, which a
    menu item may not carry; menuitemradio uses aria-checked) */
-.menu-item[aria-checked="true"]{background:var(--tint-press);color:var(--text-1)}
+.menu-item[aria-checked="true"],.menu-item[aria-current="true"]{background:var(--tint-press);color:var(--text-1)}
 
 /* ---------- Accessibility: WCAG 2.2 AA, applied to desktop software through WCAG2ICT ---------- */
 
@@ -169,13 +207,15 @@ button.nav-item,button.menu-item{border:0;background:transparent;width:100%;font
   .sidebar .switcher-wrap{flex:1 1 220px}
   button.nav-item{width:auto}
   .content{display:flex;flex-direction:column;--top:0px}
-  .bar.float-top{position:relative;inset:auto;order:-1;flex:none;margin:var(--space-3);height:auto;min-height:var(--size-toolbar);flex-wrap:wrap;padding:6px 8px 6px 14px}
+  .bar.float-top{position:relative;inset:auto;order:-2;flex:none;margin:var(--space-3);height:auto;min-height:var(--size-toolbar);flex-wrap:wrap;padding:6px 8px 6px 14px}
   .scroll{position:relative;inset:auto;flex:1;min-height:0}
+  /* the "new rows" button sits between the bar and the table instead of floating over the rows */
+  .new-rows,.with-sheet ~ .new-rows{position:relative;inset:auto;transform:none;order:-1;flex:none;align-self:center;margin:0 0 var(--space-2)}
   .top-space{display:none}
   /* like the top bar, the pipeline bar stops floating: it sits below the content */
   .pipebar.float-bottom{position:relative;inset:auto;order:1;flex:none;margin:0 var(--space-3) var(--space-3)}
   .content{--bottom:var(--space-3)}
   /* too little room for both: the inspector replaces the table (list, then detail) until it closes */
-  .table-view.with-sheet{display:none}
+  .table-view.with-sheet,.table-view.with-sheet ~ .new-rows{display:none}
   .sheet.float-right{position:relative;inset:auto;order:0;flex:1;min-height:0;width:auto;margin:0 var(--space-3) var(--space-3)}
 }

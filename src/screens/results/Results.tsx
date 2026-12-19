@@ -1,105 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Globe, List, Network, Play } from "lucide-react";
+import { ArrowDown, Play } from "lucide-react";
 import { Screen } from "../../shell/Screen";
-import type { FilterError, LiveRow, ResolvedRow, SubRow, View } from "../../ipc";
+import type { FilterError, SavedFilter, Sort, View } from "../../ipc";
 import { useEngagement } from "../../state/engagement";
-import { announce } from "../../ui/a11y";
-import { fmt, fmtTime } from "../../ui/format";
+import { useCommands, type Command } from "../../state/commands";
+import { useRun } from "../../state/run";
+import { announce, keepFocus } from "../../ui/a11y";
+import { fmt } from "../../ui/format";
+import { ColumnsMenu } from "./ColumnsMenu";
+import { DEFS, type Col } from "./columns";
 import { FilterBar, FilterErrorNote } from "./FilterBar";
 import { Inspector } from "./Inspector";
-import { ResultsTable, type Col, type Totals } from "./ResultsTable";
-import { StatusChip } from "./StatusChip";
+import { ResultsTable } from "./ResultsTable";
+import { SaveFilterDialog, SavedFiltersMenu } from "./SavedFilters";
+import { COPY_KEYS, SelectionBar } from "./SelectionBar";
 import { presetFilter, useFilter } from "./useFilter";
+import { useColumnLayout } from "./useColumnLayout";
+import { useNewRows } from "./useNewRows";
+import { usePagedRows, type Totals } from "./usePagedRows";
+import { useResultActions } from "./useResultActions";
+import { useSavedFilters } from "./useSavedFilters";
+import { useSelection } from "./useSelection";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
-const None = ({ text = "None" }: { text?: string }) => <span className="faint">{text}</span>;
-
-/** A list cut to its first values plus "+N more": the full list is in the inspector (RES-06). */
-function Summary({ items, empty = "None", tags = false, max = 2 }: { items: string[]; empty?: string; tags?: boolean; max?: number }) {
-  if (!items.length) return <None text={empty} />;
-  const shown = items.slice(0, max);
-  const more = items.length - shown.length;
-  return (
-    <span className="cell-sum">
-      {tags ? shown.map((x) => <span key={x} className="tag">{x}</span>) : <span className="cell-sum-text">{shown.join(", ")}</span>}
-      {more > 0 && <span className="tag">+{fmt(more)} more</span>}
-    </span>
-  );
-}
-
-const providerTag = (p: string | null) => (p ? <span className="tag">{p === "unknown" ? "Third party" : p}</span> : null);
-
-const SUB_COLS: Col<SubRow>[] = [
-  { id: "host", header: "Host", sort: "host", data: true, cell: (r) => r.host, title: (r) => r.host },
-  { id: "sources", header: "Sources", sort: "sources", cell: (r) => <Summary items={r.sources} tags />, title: (r) => r.sources.join(", ") || undefined },
-  { id: "resolved", header: "Resolved", sort: "resolved", cell: (r) => (r.resolved ? "Yes" : <None text="No" />) },
-  { id: "first", header: "First seen", sort: "first_seen", data: true, cell: (r) => fmtTime(r.first_seen_at) },
-  { id: "last", header: "Last seen", sort: "last_seen", data: true, cell: (r) => fmtTime(r.last_seen_at) },
-  {
-    id: "notes", header: "",
-    cell: (r) => (
-      <span className="row" style={{ gap: 4 }}>
-        {r.wildcard && <span className="tag">Wildcard</span>}
-        {r.pending && <span className="tag">Pending scope</span>}
-        {providerTag(r.third_party)}
-      </span>
-    ),
-  },
-];
-
-const RES_COLS: Col<ResolvedRow>[] = [
-  { id: "host", header: "Host", sort: "host", data: true, cell: (r) => r.host, title: (r) => r.host },
-  { id: "a", header: "A", sort: "a", data: true, cell: (r) => <Summary items={r.a} />, title: (r) => r.a.join(", ") || undefined },
-  { id: "aaaa", header: "AAAA", sort: "aaaa", data: true, cell: (r) => <Summary items={r.aaaa} />, title: (r) => r.aaaa.join(", ") || undefined },
-  { id: "cname", header: "CNAME", sort: "cname", data: true, cell: (r) => <Summary items={r.cname} max={1} />, title: (r) => r.cname.join(" → ") || undefined },
-  { id: "records", header: "Records", sort: "records", num: true, cell: (r) => fmt(r.a.length + r.aaaa.length + r.cname.length) },
-  { id: "first", header: "First seen", sort: "first_seen", data: true, cell: (r) => fmtTime(r.first_seen_at) },
-  { id: "notes", header: "", cell: (r) => providerTag(r.third_party) },
-];
-
-const LIVE_COLS: Col<LiveRow>[] = [
-  { id: "host", header: "URL", sort: "url", data: true, cell: (r) => r.url, title: (r) => r.url },
-  { id: "status", header: "Status", sort: "status", cell: (r) => <StatusChip status={r.status} error={r.error} /> },
-  { id: "title", header: "Title", sort: "title", cell: (r) => r.title || <None text={r.status == null ? "No response" : "No title"} />, title: (r) => r.title ?? undefined },
-  { id: "tech", header: "Technologies", sort: "tech", cell: (r) => <Summary items={r.tech} empty="None found" />, title: (r) => r.tech.join(", ") || undefined },
-  { id: "server", header: "Server", sort: "server", data: true, cell: (r) => r.server || <None /> },
-  { id: "ip", header: "IP", sort: "ip", data: true, cell: (r) => r.ip || <None /> },
-  { id: "length", header: "Length", sort: "length", num: true, cell: (r) => (r.length != null ? fmt(r.length) : "–") },
-  { id: "time", header: "Time", sort: "time", num: true, cell: (r) => (r.time_ms != null ? `${fmt(r.time_ms)} ms` : "–") },
-  { id: "notes", header: "", cell: (r) => (r.cdn ? <span className="tag">CDN, {r.cdn}</span> : null) },
-];
-
-type Def = {
-  title: string;
-  view: View;
-  cols: Col<never>[];
-  /** The subdomain a row belongs to: the inspector shows one host. */
-  key: (r: never) => number;
-  /** Placeholders from the mockups (subdomains.html, resolved.html, live-hosts.html). */
-  placeholder: string;
-  empty: { icon: typeof Globe; title: string; text: string };
-};
-
-const DEFS: Record<View, Def> = {
-  subdomains: {
-    title: "Subdomains", view: "subdomains", cols: SUB_COLS as Col<never>[], key: (r: SubRow) => r.id,
-    placeholder: "Filter, for example source:crtsh host:*.api.acme.example",
-    empty: { icon: List, title: "No subdomains yet", text: "Run the pipeline to enumerate subdomains for the root domains in scope." },
-  },
-  resolved: {
-    title: "Resolved", view: "resolved", cols: RES_COLS as Col<never>[], key: (r: ResolvedRow) => r.id,
-    placeholder: "Filter, for example ip:203.0.113.0/24 cname:cloudfront",
-    empty: { icon: Network, title: "No resolved hosts yet", text: "Subdomains with DNS records appear here once the resolve stage runs. Wildcard answers are hidden." },
-  },
-  live: {
-    title: "Live hosts", view: "live", cols: LIVE_COLS as Col<never>[], key: (r: LiveRow) => r.subdomain_id,
-    placeholder: "Filter, for example status:2xx tech:nginx -title:\"default page\"",
-    empty: { icon: Globe, title: "No live hosts yet", text: "Live hosts appear here as soon as the probe stage gets its first response. Run the pipeline to start." },
-  },
-};
-
 const rowsWord = (n: number) => (n === 1 ? "row" : "rows");
+
+/** A run in these states is adding rows. */
+const ADDING = ["running", "pausing", "stopping"];
 
 // RES-01: the three results views (subdomains.html, resolved.html, live-hosts.html).
 export function ResultsScreen({ view, onPipeline, onView }: { view: View; onPipeline: () => void; onView: (v: View) => void }) {
@@ -116,7 +44,9 @@ const NARROW = "(max-width: 760px)";
 
 function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: string; onPipeline: () => void; onView: (v: View) => void }) {
   const d = DEFS[view];
+  const run = useRun().view;
   // RES-06: the host open in the inspector, by subdomain id, so new rows never move it (RES-10).
+  // It is a different thing from the checked rows (RES-08), which are kept by row id.
   const [sel, setSel] = useState<{ id: number; host: string } | null>(null);
   const [focusSheet, setFocusSheet] = useState(0);
   const rowKey = d.key as (r: Row) => number;
@@ -153,6 +83,7 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
 
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const [totals, setTotals] = useState<Totals | null>(null);
+  const [sort, setSort] = useState<Sort | null>(null);
   const f = useFilter(view, scope);
   const input = useRef<HTMLInputElement>(null);
   // Set when Enter, Escape, a chip or Clear applies a filter: the next totals are read out.
@@ -183,6 +114,7 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
   };
 
   const clear = () => void f.apply("").then((e) => onApplied(e, ""));
+  const apply = (s: SavedFilter) => void f.apply(s.query).then((e) => onApplied(e, s.query));
 
   // "/" jumps to the filter, as the kbd hint in the field says.
   useEffect(() => {
@@ -198,27 +130,109 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
     return () => document.removeEventListener("keydown", onKey);
   }, []);
 
+  // ---------- rows, checked rows, columns (RES-02, RES-03, RES-08) ----------
+  const pager = usePagedRows<Row>(view, sort, f.active, onTotals);
+  const selection = useSelection(pager.total);
+  const layout = useColumnLayout(view, d.cols as Col<Row>[]);
+  const actions = useResultActions({ view, filter: f.active, snapshot: pager.snapshot, selection });
+  // The row that last had focus: Ctrl+O opens its URL.
+  const [cursor, setCursor] = useState<{ id: number; name: string } | null>(null);
+  const [focusFirst, setFocusFirst] = useState(0);
+
+  // Rows checked under another filter are not the rows the count and the copy describe.
+  const clearChecked = selection.clear;
+  useEffect(() => clearChecked(), [f.active, clearChecked]);
+  const said = useRef(0);
+  useEffect(() => {
+    if (said.current === selection.count) return;
+    said.current = selection.count;
+    announce(selection.count ? `${fmt(selection.count)} selected.` : "Selection cleared.");
+  }, [selection.count]);
+
+  // ---------- saved filters (RES-05) ----------
+  const saved = useSavedFilters(view);
+  const [saving, setSaving] = useState(false);
+
+  // ---------- new rows while a run goes (RES-10) ----------
+  const pending = useNewRows({
+    view,
+    sort,
+    filter: f.active,
+    running: !!run && ADDING.includes(run.state),
+    shown: pager.total,
+    onTotals,
+    // Not while the user has rows checked or open, has scrolled, or is working in the table.
+    canLoad: () => {
+      const at = document.activeElement;
+      const inTable = !!scroller && at !== scroller && scroller.contains(at);
+      return !pager.stale && selection.count === 0 && sel == null && !inTable && (scroller?.scrollTop ?? 0) < 8;
+    },
+    load: pager.restart,
+  });
+  const showNew = () => {
+    pager.restart();
+    setFocusFirst((n) => n + 1);
+  };
+
+  // ---------- commands and shortcuts (NAV-02, NAV-03) ----------
+  const checked = selection.count > 0;
+  const cmds: Command[] = [
+    ...d.copy.map((k, i): Command => ({
+      id: `results.copy.${k.what}`, group: "Results", label: `Copy ${k.many}`, keywords: "clipboard checked selected rows",
+      keys: i === 0 ? COPY_KEYS : undefined, enabled: checked, run: () => void actions.copy(k),
+    })),
+    { id: "results.select-all", group: "Results", label: "Select all rows", keywords: "check", enabled: !!pager.total, run: selection.selectAll },
+    { id: "results.clear-selection", group: "Results", label: "Clear selection", keywords: "uncheck", enabled: checked, run: selection.clear },
+    { id: "results.save-filter", group: "Results", label: "Save current filter", keywords: "bookmark", enabled: !!f.active, run: () => setSaving(true) },
+    { id: "results.show-new", group: "Results", label: "Show new rows", enabled: pending > 0, run: showNew },
+    ...(view === "live"
+      ? [{ id: "results.open", group: "Results", label: "Open in browser", keywords: "url", keys: "Ctrl+O", enabled: cursor != null, run: () => cursor && void actions.open(cursor) } satisfies Command]
+      : []),
+    ...saved.list.map((s): Command => ({ id: `filter.saved.${s.id}`, group: "Saved filters", label: s.query, keywords: s.name, mono: true, run: () => apply(s) })),
+  ];
+  useCommands(cmds, [view, checked, !!pager.total, !!f.active, pending > 0, cursor != null, saved.list]);
+
   const count = totals == null ? undefined : f.active ? `${fmt(totals.total)} of ${fmt(totals.unfiltered)}` : fmt(totals.total);
   return (
     <Screen
       title={d.title}
       count={count}
       tools={<FilterBar ref={input} label={d.title.toLowerCase()} placeholder={d.placeholder} chips={view === "live"} f={f} errorId={errorId} onApplied={onApplied} />}
+      actions={
+        <>
+          <SelectionBar count={selection.count} kinds={d.copy} status={actions.status} onCopy={(k) => void actions.copy(k)} onClear={() => { selection.clear(); keepFocus(); }} />
+          <SavedFiltersMenu saved={saved} active={f.active} onApply={apply} onSave={() => setSaving(true)} />
+          <ColumnsMenu layout={layout} />
+        </>
+      }
       table={{ label: `${d.title} table`, ref: setScroller }}
       sheet={sel && <Inspector id={sel.id} host={sel.host} view={view} focusToken={focusSheet} onClose={close} onShowIn={showIn} />}
+      overlay={
+        pending > 0 && (
+          <button type="button" className="btn btn-sm new-rows" onClick={showNew}>
+            <ArrowDown {...ic} />{fmt(pending)} new {rowsWord(pending)}, show
+          </button>
+        )
+      }
     >
       {f.error && <FilterErrorNote id={errorId} text={f.text} error={f.error} />}
       <ResultsTable
-        view={view}
-        cols={d.cols as Col<{ id: number }>[]}
+        cols={layout.shown}
+        pager={pager}
+        sort={sort}
+        onSort={setSort}
         filter={f.active}
         scroller={scroller}
-        onTotals={onTotals}
         onClearFilter={clear}
-        rowKey={rowKey as (r: { id: number }) => number}
+        rowKey={rowKey}
+        rowName={d.name as (r: Row) => string}
         selected={sel?.id ?? null}
-        onSelect={(r, how) => select(r as Row, how)}
+        onSelect={select}
         onClose={close}
+        selection={selection}
+        onResize={layout.setWidth}
+        focusToken={focusFirst}
+        onCursor={(r) => setCursor(r && { id: r.id, name: (d.name as (r: Row) => string)(r) })}
         empty={{
           ...d.empty,
           action: (
@@ -228,6 +242,7 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
           ),
         }}
       />
+      {saving && <SaveFilterDialog query={f.active} saved={saved} onClose={() => setSaving(false)} />}
     </Screen>
   );
 }

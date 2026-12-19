@@ -76,6 +76,9 @@ const sheetHost = async (_page, row) => {
   return t.includes("://") ? new URL(t).hostname : t;
 };
 const focusLost = (page) => activeIs(page, () => !document.activeElement || document.activeElement === document.body);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** Waits up to 3 s for the clipboard to hold exactly `text`: a copy finishes after Rust answers. */
+const clipIs = (page, text) => page.waitForFunction(async (t) => (await navigator.clipboard.readText()) === t, text, { timeout: 3000 }).then(() => true, () => false);
 
 async function expect(where, cond, what) {
   if (!(await cond)) fail(where, what);
@@ -145,7 +148,7 @@ const scenarios = [
       // Deleting a rule removes the focused button; focus must stay on the screen.
       await page.getByRole("button", { name: "Remove status.acme.example" }).focus();
       await page.keyboard.press("Enter");
-      await page.getByText("status.acme.example removed.").waitFor();
+      await page.locator(".content").getByText("status.acme.example removed.").waitFor();
       // keepFocus() moves focus in the next frame: wait for it rather than a fixed delay.
       await expect(`${vp.label} delete rule`, focusMoves(page, () => !!document.activeElement && document.activeElement !== document.body), "focus fell to the page body after removing a rule");
     },
@@ -436,6 +439,371 @@ const scenarios = [
       await scan(page, vp, "subdomains-inspector-third-party");
       await sheet.getByRole("button", { name: "Close inspector" }).click();
       await sheet.waitFor({ state: "detached" });
+    },
+  },
+  {
+    // RES-08: checked rows are separate from the row open in the inspector; copy builds its text in Rust.
+    name: "results-select",
+    state: "seeded",
+    async run(page, vp) {
+      const where = `${vp.label} results-select`;
+      const nav = (name) => page.getByRole("navigation", { name: "Main" }).getByRole("button", { name });
+      const sheet = page.getByRole("complementary", { name: "Inspector" });
+      const row = (n) => page.locator(`tr[aria-rowindex="${n}"]`);
+      const info = page.locator(".sel-info");
+      const sel = (text) => page.locator(".sel-info", { hasText: new RegExp(`^${text}$`) });
+      const count = page.locator("header.bar .count");
+      const q = page.getByRole("textbox", { name: "Filter query" });
+      const hostOf = async (n) => ((await row(n).locator("td.host").textContent()) ?? "").trim();
+      const sorted = (list) => [...list].sort().join("\n");
+      const header = page.getByRole("checkbox", { name: /^Select all/ });
+
+      await nav(/^Subdomains/).click();
+      await page.getByRole("heading", { level: 1, name: "Subdomains" }).waitFor();
+      await row(2).locator("td.host").waitFor();
+      const h = [];
+      for (let n = 2; n <= 6; n++) h[n] = await hostOf(n);
+
+      // The mouse: tick two rows. Ticking never opens the inspector.
+      await row(2).getByRole("checkbox").check();
+      await row(3).getByRole("checkbox").check();
+      await sel("2 selected").waitFor();
+      await expect(where, sheet.count().then((n) => n === 0), "ticking a row opened the inspector");
+      await expect(where, row(2).getAttribute("data-checked").then((v) => v === "true"), "a ticked row is not marked");
+      await expect(where, header.evaluate((el) => el.indeterminate && !el.checked), "the header checkbox is not in the mixed state");
+      await scan(page, vp, "subdomains-checked");
+      await page.getByRole("button", { name: "Copy hosts" }).click();
+      await expect(where, clipIs(page, sorted([h[2], h[3]])), "Copy hosts did not copy the two ticked hosts");
+      await sel("2 hosts copied").waitFor();
+
+      // The keyboard: Space ticks the focused row, Shift and an arrow key extends it.
+      await row(5).focus();
+      await page.keyboard.press("Space");
+      await sel("3 selected").waitFor();
+      await page.keyboard.press("Shift+ArrowDown");
+      await sel("4 selected").waitFor();
+      await expect(where, focusMoves(page, () => document.activeElement?.getAttribute("aria-rowindex") === "6"), "Shift+Down did not move to the next row");
+      await expect(where, row(6).getByRole("checkbox").isChecked(), "Shift+Down did not tick the row it reached");
+      await expect(where, sheet.count().then((n) => n === 0), "Space or Shift+Down opened the inspector");
+      // The shortcut copies the first kind of the view.
+      await page.keyboard.press("Control+Shift+C");
+      await expect(where, clipIs(page, sorted([h[2], h[3], h[5], h[6]])), "Ctrl+Shift+C did not copy the four ticked hosts");
+      // Escape clears the ticks when no inspector is open.
+      await page.keyboard.press("Escape");
+      await info.waitFor({ state: "detached" });
+
+      // Select all covers every row the filter keeps, loaded or not.
+      await header.check();
+      await sel("1,284 selected").waitFor();
+      await expect(where, header.isChecked(), "select all did not tick the header");
+      await row(2).getByRole("checkbox").uncheck();
+      await sel("1,283 selected").waitFor();
+      await expect(where, header.evaluate((el) => el.indeterminate), "unticking one row did not give the header a dash");
+      await page.keyboard.press("Control+Shift+C");
+      await expect(
+        where,
+        page.waitForFunction(async (host) => {
+          const lines = (await navigator.clipboard.readText()).split("\n");
+          return lines.length === 1283 && !lines.includes(host);
+        }, h[2], { timeout: 3000 }).then(() => true, () => false),
+        "copying after select all and one untick did not give 1,283 hosts without the unticked one",
+      );
+      await scan(page, vp, "subdomains-select-all");
+      // Clear: focus must not fall to the page body.
+      await page.getByRole("button", { name: "Clear selection" }).click();
+      await info.waitFor({ state: "detached" });
+      await expect(where, focusLost(page).then((x) => !x), "focus fell to the page body after Clear");
+
+      // A new filter drops the ticks; select all then means the filtered rows only.
+      await row(2).getByRole("checkbox").check();
+      await sel("1 selected").waitFor();
+      await q.fill("source:github");
+      await q.press("Enter");
+      await count.getByText(/ of /).waitFor();
+      await info.waitFor({ state: "detached" });
+      const kept = Number(((await count.textContent()) ?? "").split(" of ")[0].replace(/,/g, ""));
+      await header.check();
+      await sel(`${kept.toLocaleString("en-US")} selected`).waitFor();
+      await page.getByRole("button", { name: "Copy hosts" }).click();
+      await expect(
+        where,
+        page.waitForFunction(async (n) => (await navigator.clipboard.readText()).split("\n").length === n, kept, { timeout: 3000 }).then(() => true, () => false),
+        "select all under a filter did not copy exactly the filtered rows",
+      );
+      await q.fill("");
+      await q.press("Enter");
+      await count.getByText(/ of /).waitFor({ state: "detached" });
+
+      // Resolved offers hosts and IP addresses in a menu.
+      await nav(/^Resolved/).click();
+      await page.getByRole("heading", { level: 1, name: "Resolved" }).waitFor();
+      await row(2).locator("td.host").waitFor();
+      await row(2).getByRole("checkbox").check();
+      await row(3).getByRole("checkbox").check();
+      const copy = page.getByRole("button", { name: "Copy", exact: true });
+      await copy.click();
+      const menu = page.getByRole("group", { name: "Copy checked rows" });
+      await scan(page, vp, "resolved-copy-menu");
+      await menu.getByRole("button", { name: "Copy IP addresses" }).click();
+      await expect(
+        where,
+        page.waitForFunction(async () => {
+          const lines = (await navigator.clipboard.readText()).split("\n");
+          return lines.length >= 2 && lines.every((l) => /^[0-9a-f:.]+$/i.test(l));
+        }, null, { timeout: 3000 }).then(() => true, () => false),
+        "Copy IP addresses did not copy addresses",
+      );
+      await expect(where, activeIs(page, () => document.activeElement?.textContent?.trim() === "Copy"), "focus did not return to the Copy button");
+
+      // Live hosts: the inspector row and the ticked rows are different things; Ctrl+O opens a URL.
+      await nav(/^Live hosts/).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await row(2).locator("td.host").waitFor();
+      await row(4).getByRole("checkbox").check();
+      await row(3).focus();
+      await page.keyboard.press("Control+o");
+      await page.locator("#announcer").getByText(/^Opened https:\/\/.+ in your browser\.$/).waitFor();
+      if (vp.width >= 1000) {
+        await row(2).click();
+        await sheet.getByRole("heading", { level: 2 }).first().waitFor();
+        await expect(where, row(2).getAttribute("aria-selected").then((v) => v === "true"), "the clicked row is not open in the inspector");
+        await expect(where, row(2).getAttribute("data-checked").then((v) => v === null), "opening a row in the inspector ticked it");
+        await expect(where, row(4).getAttribute("aria-selected").then((v) => v === "false"), "a ticked row opened in the inspector");
+        await expect(where, row(4).getAttribute("data-checked").then((v) => v === "true"), "opening another row unticked the ticked row");
+        await scan(page, vp, "live-checked-and-inspected");
+      }
+    },
+  },
+  {
+    // RES-05: save a filter, apply it, delete it.
+    name: "results-saved",
+    state: "seeded",
+    async run(page, vp) {
+      const where = `${vp.label} results-saved`;
+      const nav = (name) => page.getByRole("navigation", { name: "Main" }).getByRole("button", { name });
+      const row = (n) => page.locator(`tr[aria-rowindex="${n}"]`);
+      const count = page.locator("header.bar .count");
+      const q = page.getByRole("textbox", { name: "Filter query" });
+      const button = page.getByRole("button", { name: "Saved filters" });
+      const panel = page.getByRole("group", { name: "Saved filters" });
+      const onButton = () => activeIs(page, () => document.activeElement?.textContent?.includes("Saved filters") === true);
+
+      await nav(/^Live hosts/).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await row(2).locator("td.host").waitFor();
+
+      // Nothing saved and no filter: the menu says so and Save is off.
+      await button.click();
+      await panel.getByText("No saved filters in this view yet.").waitFor();
+      await expect(where, panel.getByRole("button", { name: "Save current filter" }).isDisabled(), "Save current filter is on with no filter");
+      await expect(where, button.getAttribute("aria-expanded").then((v) => v === "true"), "the button does not say the menu is open");
+      await scan(page, vp, "live-saved-empty");
+      await page.keyboard.press("Escape");
+      await panel.waitFor({ state: "detached" });
+      await expect(where, onButton(), "Esc did not return focus to Saved filters");
+
+      // Save the current filter under a name.
+      await q.fill("status:2xx tech:nginx");
+      await q.press("Enter");
+      await count.getByText(/ of /).waitFor();
+      await button.click();
+      await panel.getByRole("button", { name: "Save current filter" }).click();
+      const dialog = page.getByRole("dialog", { name: "Save filter" });
+      await dialog.waitFor();
+      await expect(where, dialog.getByRole("button", { name: "Save filter" }).isDisabled(), "Save filter is on with no name");
+      await scan(page, vp, "dialog-save-filter");
+      await dialog.getByLabel("Name").fill("Nginx 2xx");
+      await dialog.getByLabel("Name").press("Enter");
+      await dialog.waitFor({ state: "detached" });
+      await expect(where, focusMoves(page, () => document.activeElement?.textContent?.includes("Saved filters") === true), "focus did not return to Saved filters after saving");
+
+      // A name that is taken (ignoring case) is refused where the user is looking.
+      await button.click();
+      await panel.getByRole("button", { name: "Save current filter" }).click();
+      await dialog.getByLabel("Name").fill("nginx 2XX");
+      await dialog.getByRole("button", { name: "Save filter" }).click();
+      await dialog.getByRole("alert").getByText(/already exists/).waitFor();
+      await expect(where, dialog.getByLabel("Name").getAttribute("aria-invalid").then((v) => v === "true"), "the name field is not marked invalid");
+      await scan(page, vp, "dialog-save-filter-error");
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await dialog.waitFor({ state: "detached" });
+
+      // Apply it again after clearing the filter.
+      await q.fill("");
+      await q.press("Enter");
+      await count.getByText(/ of /).waitFor({ state: "detached" });
+      await button.click();
+      await scan(page, vp, "live-saved-menu");
+      await panel.getByRole("button", { name: /^Nginx 2xx/ }).click();
+      await panel.waitFor({ state: "detached" });
+      await expect(where, q.inputValue().then((v) => v === "status:2xx tech:nginx"), "the saved filter was not applied");
+      await count.getByText(/ of /).waitFor();
+      await expect(where, onButton(), "focus did not return to Saved filters after applying");
+
+      // Delete it: the menu is empty again and focus stays on the button.
+      await button.click();
+      await panel.getByRole("button", { name: "Delete saved filter Nginx 2xx" }).click();
+      await panel.waitFor({ state: "detached" });
+      await expect(where, onButton(), "focus did not return to Saved filters after deleting");
+      await button.click();
+      await panel.getByText("No saved filters in this view yet.").waitFor();
+      await page.keyboard.press("Escape");
+    },
+  },
+  {
+    // RES-02: show, hide, reorder and resize columns; the layout is kept for the view.
+    name: "results-columns",
+    state: "seeded",
+    async run(page, vp) {
+      const where = `${vp.label} results-columns`;
+      const nav = (name) => page.getByRole("navigation", { name: "Main" }).getByRole("button", { name });
+      const row = (n) => page.locator(`tr[aria-rowindex="${n}"]`);
+      const heads = () => page.locator("thead th:not(.check-col):not(.fill)").evaluateAll((els) => els.map((e) => (e.textContent ?? "").trim()));
+      const button = page.getByRole("button", { name: "Columns", exact: true });
+      const panel = page.getByRole("group", { name: "Columns" });
+      const sep = page.getByRole("separator", { name: "Resize Host column" });
+      const widthOf = (loc) => loc.evaluate((el) => Math.round(el.parentElement.getBoundingClientRect().width));
+
+      await nav(/^Subdomains/).click();
+      await page.getByRole("heading", { level: 1, name: "Subdomains" }).waitFor();
+      await row(2).locator("td.host").waitFor();
+      await expect(where, heads().then((h) => same(h, ["Host", "Sources", "Resolved", "First seen", "Last seen", "Notes"])), "the default columns are wrong");
+
+      await button.click();
+      await expect(where, panel.getByRole("checkbox", { name: "Host" }).isDisabled(), "the host column can be hidden");
+      await scan(page, vp, "subdomains-columns-menu");
+      // Hide a column with the keyboard.
+      await panel.getByRole("checkbox", { name: "Sources" }).focus();
+      await page.keyboard.press("Space");
+      await expect(where, heads().then((h) => same(h, ["Host", "Resolved", "First seen", "Last seen", "Notes"])), "unticking Sources did not hide the column");
+      // Move Last seen before First seen; focus stays on the button used.
+      await panel.getByRole("button", { name: "Move Last seen up" }).click();
+      await expect(where, heads().then((h) => same(h, ["Host", "Resolved", "Last seen", "First seen", "Notes"])), "Move Last seen up did not reorder");
+      await expect(where, activeIs(page, () => document.activeElement?.getAttribute("aria-label") === "Move Last seen up"), "focus left the Move up button");
+      // A column that reaches the top: its Move up button turns off, so focus passes to Move down.
+      await panel.getByRole("button", { name: "Move Sources up" }).click();
+      await expect(where, activeIs(page, () => document.activeElement?.getAttribute("aria-label") === "Move Sources down"), "focus was lost when Move Sources up turned off");
+      await expect(where, heads().then((h) => same(h, ["Host", "Resolved", "Last seen", "First seen", "Notes"])), "moving a hidden column changed the visible order");
+      await page.keyboard.press("Escape");
+      await panel.waitFor({ state: "detached" });
+      await expect(where, activeIs(page, () => document.activeElement?.getAttribute("aria-label") === "Columns"), "Esc did not return focus to Columns");
+
+      // Resize with the keyboard: Left and Right, Shift for bigger steps, Home and End.
+      const w0 = Number(await sep.getAttribute("aria-valuenow"));
+      await sep.focus();
+      for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowRight");
+      await expect(where, sep.getAttribute("aria-valuenow").then((v) => Number(v) === w0 + 30), "ArrowRight did not widen the column by 10 px each");
+      await expect(where, widthOf(sep).then((w) => Math.abs(w - (w0 + 30)) <= 1), "the header cell is not as wide as aria-valuenow says");
+      await page.keyboard.press("Shift+ArrowLeft");
+      await expect(where, sep.getAttribute("aria-valuenow").then((v) => Number(v) === w0 - 20), "Shift+ArrowLeft did not narrow the column by 50 px");
+      await page.keyboard.press("Home");
+      await expect(where, sep.getAttribute("aria-valuenow").then((v) => Number(v) === 80), "Home did not set the narrowest width");
+      await expect(where, sep.getAttribute("aria-valuemax").then((v) => Number(v) === 800), "the separator does not give its largest width");
+      await scan(page, vp, "subdomains-resize-focus");
+      // The pointer: drag the edge 100 px to the right.
+      const box = await sep.boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width / 2 + 100, box.y + box.height / 2, { steps: 4 });
+      await page.mouse.up();
+      await expect(where, sep.getAttribute("aria-valuenow").then((v) => Math.abs(Number(v) - 180) <= 1), "dragging 100 px did not widen the column by 100 px");
+      // Double click puts the column back to its own width.
+      await sep.dblclick();
+      await expect(where, sep.getAttribute("aria-valuenow").then((v) => Number(v) === w0), "double click did not reset the width");
+      await page.keyboard.press("ArrowRight");
+      await page.keyboard.press("ArrowRight");
+
+      // The layout is kept for the view: leave and come back.
+      await nav(/^Resolved/).click();
+      await page.getByRole("heading", { level: 1, name: "Resolved" }).waitFor();
+      await row(2).locator("td.host").waitFor();
+      await expect(where, heads().then((h) => same(h, ["Host", "A", "AAAA", "CNAME", "Records", "First seen", "Notes"])), "Resolved took the Subdomains layout");
+      await nav(/^Subdomains/).click();
+      await page.getByRole("heading", { level: 1, name: "Subdomains" }).waitFor();
+      await row(2).locator("td.host").waitFor();
+      await expect(where, heads().then((h) => same(h, ["Host", "Resolved", "Last seen", "First seen", "Notes"])), "the column layout was not kept");
+      await expect(where, sep.getAttribute("aria-valuenow").then((v) => Number(v) === w0 + 20), "the column width was not kept");
+
+      // Reset brings every column back.
+      await button.click();
+      await panel.getByRole("button", { name: "Reset columns" }).click();
+      await expect(where, heads().then((h) => same(h, ["Host", "Sources", "Resolved", "First seen", "Last seen", "Notes"])), "Reset columns did not restore the default");
+      await expect(where, sep.getAttribute("aria-valuenow").then((v) => Number(v) === w0), "Reset columns did not restore the widths");
+    },
+  },
+  {
+    // RES-10: a run adds rows; they are counted, not inserted above the viewport.
+    name: "results-new-rows",
+    state: "seeded",
+    query: "&run=running&grow=1",
+    async run(page, vp) {
+      const where = `${vp.label} results-new-rows`;
+      const nav = (name) => page.getByRole("navigation", { name: "Main" }).getByRole("button", { name });
+      const row = (n) => page.locator(`tr[aria-rowindex="${n}"]`);
+      const info = page.locator(".sel-info");
+      const sel = (text) => page.locator(".sel-info", { hasText: new RegExp(`^${text}$`) });
+      const pill = page.getByRole("button", { name: /new rows?, show$/ });
+      const rowCount = async () => Number(await page.locator("table.dt").getAttribute("aria-rowcount"));
+      const firstHosts = () => page.locator("tbody tr[data-key] td.host").evaluateAll((els) => els.slice(0, 8).map((e) => (e.textContent ?? "").trim()));
+      // Everything the live region says, with the time it said it.
+      await page.evaluate(() => {
+        window.__said = [];
+        let last = "";
+        new MutationObserver(() => {
+          const t = document.getElementById("announcer")?.textContent ?? "";
+          if (t && t !== last) window.__said.push({ t, at: Date.now() });
+          last = t;
+        }).observe(document.body, { childList: true, characterData: true, subtree: true });
+      });
+
+      await nav(/^Live hosts/).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await row(2).locator("td.host").waitFor();
+      const start = await rowCount();
+
+      // A ticked row is in use, so new rows wait behind the button. The keyboard ticks it: the
+      // table must not load new rows in the middle of a click, so a click could race with that.
+      await row(3).focus();
+      await page.keyboard.press("Space");
+      await sel("1 selected").waitFor();
+      const before = await firstHosts();
+      await pill.waitFor({ timeout: 15000 });
+      await expect(where, firstHosts().then((h) => same(h, before)), "rows moved while new rows were waiting");
+      await expect(where, rowCount().then((n) => n === start), "the table grew before the button was used");
+      await scan(page, vp, "live-new-rows");
+
+      // The screen reader hears about them, but not more often than every 5 seconds (NFR-A3).
+      await page.waitForTimeout(7000);
+      const said = (await page.evaluate(() => window.__said)).filter((m) => /new rows?\. Use Show new rows/.test(m.t));
+      await expect(where, said.length >= 1, "new rows were not announced");
+      for (let i = 1; i < said.length; i++) {
+        await expect(where, said[i].at - said[i - 1].at >= 4800, `new rows were announced twice within ${said[i].at - said[i - 1].at} ms`);
+      }
+      await expect(where, pill.evaluate((el) => !el.closest("[aria-live]")), "the button is inside a live region");
+
+      // The button loads them: focus goes to the first row, and the tick stays.
+      const shown = Number((await pill.textContent())?.replace(/[^0-9]/g, ""));
+      await pill.click();
+      // The run keeps adding rows, so a new count may already be on the button: the table is what shows it worked.
+      await expect(
+        where,
+        page.waitForFunction((n) => Number(document.querySelector("table.dt")?.getAttribute("aria-rowcount")) > n, start, { timeout: 5000 }).then(() => true, () => false),
+        "show did not load the new rows",
+      );
+      await expect(where, focusMoves(page, () => document.activeElement?.getAttribute("aria-rowindex") === "2"), "focus did not move to the first row after show");
+      await expect(where, info.textContent().then((t) => t?.includes("1 selected")), "the tick was lost when new rows loaded");
+      await expect(where, shown > 0, "the button did not say how many rows");
+
+      // At the top with nothing ticked, new rows just load.
+      await page.getByRole("button", { name: "Clear selection" }).click();
+      await info.waitFor({ state: "detached" });
+      await page.locator("h1").focus();
+      const loaded = await rowCount();
+      await expect(
+        where,
+        page.waitForFunction((n) => Number(document.querySelector("table.dt")?.getAttribute("aria-rowcount")) > n, loaded, { timeout: 15000 }).then(() => true, () => false),
+        "rows did not load by themselves at the top with nothing ticked",
+      );
     },
   },
   {
@@ -741,7 +1109,8 @@ for (const vp of VIEWPORTS) {
   for (const s of scenarios) {
     if (only && !s.name.includes(only)) continue;
     // axe needs a page that belongs to an explicit browser context.
-    const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+    // The clipboard is read back to check what the copy commands wrote.
+    const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, permissions: ["clipboard-read", "clipboard-write"] });
     const page = await context.newPage();
     page.on("pageerror", (e) => fail(`${vp.label} ${s.name}`, `page error: ${e.message}`));
     await page.goto(`${base}tests/a11y/harness.html?state=${s.state}${s.query ?? ""}`);

@@ -3,4 +3,8 @@
 /**
  * A name with DNS records (RES-01, Resolved). The records are its latest answers.
  */
-export type ResolvedRow = { id: number, host: string, a: Array<string>, aaaa: Array<string>, cname: Array<string>, third_party: string | null, first_seen_at: number, };
+export type ResolvedRow = { id: number, host: string, a: Array<string>, aaaa: Array<string>, cname: Array<string>, third_party: string | null, first_seen_at: number, 
+/**
+ * First seen in the latest completed run (RES-07).
+ */
+new: boolean, };
