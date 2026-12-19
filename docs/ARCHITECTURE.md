@@ -107,6 +107,16 @@ Tests drive the whole pipeline with a stand-in tool ([examples/faketool.rs](../s
 
 API keys for passive sources live only in the OS keychain (Windows Credential Manager, macOS Keychain, Linux Secret Service). They're never written to a database, log, export or crash report. The UI only receives a masked form such as `ghp_••••••••3f2a`. The raw key is read only when the core builds subfinder's provider config for a run.
 
+Keys go through a small `KeyStore` trait, so the Linux case can be tested anywhere. If no keychain exists (on Linux, no Secret Service), Reconio says so and saves nothing; the user may choose session-only keys, held in memory and gone on exit. There is never a plaintext fallback.
+
+## Privacy gating, updates and tool packs (`privacy.rs`, `update.rs`, `tools/pack.rs`)
+
+Every network call that Reconio makes, other than recon traffic, is a row in one table in `privacy.rs`. Settings → Privacy is built from that table, and the code that connects calls `privacy::allow` first, so a switch that is off means no connection. Nothing is set up in this build: the update endpoint, the updater key, the tool-pack service and key, and any crash or statistics service are empty constants, and the screens say "Not set up in this build".
+
+- `update.rs` has the status, the gated check and the guard that stops an update while any run is active (UPD-03). `commands/update.rs` is the only code that talks to `tauri-plugin-updater`. The webview is granted none of the plugin's commands.
+- `tools/pack.rs` defines the Ed25519-signed tool manifest and the checks for an installed pack. A pack is used only if its signature, platform, `min_app` and SHA-256 all pass; otherwise the bundled sidecar is used. There is no download code.
+- `terms.rs` stores the accepted terms version and time in `app.db`. A new version asks again, and runs refuse to start until the terms are accepted.
+
 ## Frontend (`src`)
 
 - `shell/` holds the app frame: the sidebar with the engagement switcher, the floating pipeline bar, the `<Screen>` wrapper (title, focus) and an error boundary.
