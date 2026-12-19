@@ -2,6 +2,7 @@ pub mod commands;
 pub mod db;
 pub mod engagements;
 pub mod error;
+pub mod export;
 pub mod keys;
 pub mod pipeline;
 pub mod program;
@@ -19,6 +20,8 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        // Only Rust opens the save dialog (export_write): no capability gives the webview the plugin.
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let root = db::default_data_dir(app.path().data_dir()?);
             let store = engagements::Store::open(&root)?;
@@ -82,7 +85,10 @@ pub fn run() {
             commands::program::program_get,
             commands::program::program_check,
             commands::program::program_set,
-            commands::program::program_open_url
+            commands::program::program_open_url,
+            commands::export::export_preview,
+            commands::export::export_clipboard,
+            commands::export::export_write
         ])
         .build(tauri::generate_context!())
         .expect("error while building Reconio")

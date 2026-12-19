@@ -200,3 +200,17 @@ export const programCheck = (input: ProgramProfile) => call<ProgramIssue[]>("pro
 export const programSet = (input: ProgramProfile) => call<ProgramSaved>("program_set", { input });
 /** Opens the stored program page in the system browser. Rust reads the URL and allows only http(s). */
 export const programOpenUrl = () => call<void>("program_open_url");
+// ---------- export (EXP) ----------
+import type { ExportSpec } from "./bindings/ExportSpec";
+import type { ExportPreview } from "./bindings/ExportPreview";
+import type { ExportText } from "./bindings/ExportText";
+import type { ExportSaved } from "./bindings/ExportSaved";
+export type { ExportSpec, ExportPreview, ExportText, ExportSaved };
+export type { ExportPreset } from "./bindings/ExportPreset";
+export type { ExportFormat } from "./bindings/ExportFormat";
+/** EXP-03: the first 50 lines of an export and its size. */
+export const exportPreview = (spec: ExportSpec) => call<ExportPreview>("export_preview", { spec });
+/** EXP-06: the export as text for the clipboard; refused above 50,000 lines. */
+export const exportClipboard = (spec: ExportSpec) => call<ExportText>("export_clipboard", { spec });
+/** EXP-01: Rust asks where to save and writes the file; the webview never sends a path. */
+export const exportWrite = (spec: ExportSpec) => call<ExportSaved>("export_write", { spec });

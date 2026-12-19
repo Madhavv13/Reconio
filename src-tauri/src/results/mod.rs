@@ -7,6 +7,8 @@
 //! Filters (PRD §13) compile to a SQL condition with bound parameters in `filter`.
 
 pub mod filter;
+#[cfg(test)]
+pub(crate) mod testutil;
 
 use crate::error::{AppError, AppResult, ErrorCode};
 use rusqlite::types::Value;
@@ -220,19 +222,23 @@ fn page_params(filter: &[Value], limit: u32, offset: u32) -> Vec<Value> {
     p
 }
 
+/// The view's FROM clause with the filter's condition added, and the compiled filter.
+fn scoped(c: &Connection, view: View, text: &str) -> AppResult<(String, filter::Compiled)> {
+    let f = filter::compile(view, text)
+        .map_err(|e| AppError::new(ErrorCode::Invalid, format!("The filter has an error: {}", e.message)))?;
+    let base = from_of(view);
+    if f.is_empty() {
+        return Ok((base.to_string(), f));
+    }
+    filter::register(c)?;
+    Ok((format!("{base} AND {}", f.sql), f))
+}
+
 /// One page of a view, with the view's totals (RES-01, RES-03, RES-04).
 pub fn query(c: &Connection, q: &ResultsQuery) -> AppResult<ResultsPage> {
     let limit = q.limit.clamp(1, MAX_PAGE);
     let order = order_by(q.view, q.sort)?;
-    let f = filter::compile(q.view, &q.filter)
-        .map_err(|e| AppError::new(ErrorCode::Invalid, format!("The filter has an error: {}", e.message)))?;
-    let base = from_of(q.view);
-    let from = if f.is_empty() {
-        base.to_string()
-    } else {
-        filter::register(c)?;
-        format!("{base} AND {}", f.sql)
-    };
+    let (from, f) = scoped(c, q.view, &q.filter)?;
     let p = page_params(&f.params, limit, q.offset);
     let rows = match q.view {
         View::Subdomains => Rows::Subdomains(subdomains(c, &from, &order, &p)?),
@@ -240,8 +246,60 @@ pub fn query(c: &Connection, q: &ResultsQuery) -> AppResult<ResultsPage> {
         View::Live => Rows::Live(live(c, &from, &order, &p)?),
     };
     let total = count(c, &from, &f.params)?;
-    let unfiltered = if f.is_empty() { total } else { count(c, base, &[])? };
+    let unfiltered = if f.is_empty() { total } else { count(c, from_of(q.view), &[])? };
     Ok(ResultsPage { total, unfiltered, rows })
+}
+
+/// How many rows `stream` hands over at a time.
+const CHUNK: usize = 1000;
+
+/// `from` with each fixed condition added. The conditions are `'static`, so no user text can
+/// reach the SQL through them.
+fn restricted(from: String, extra: &[&'static str]) -> String {
+    extra.iter().fold(from, |f, e| format!("{f} AND ({e})"))
+}
+
+/// How many rows of a view the filter and the extra conditions keep (see `stream`).
+pub fn count_rows(c: &Connection, view: View, filter: &str, extra: &[&'static str]) -> AppResult<u32> {
+    let (from, f) = scoped(c, view, filter)?;
+    count(c, &restricted(from, extra), &f.params)
+}
+
+/// Every row of a view that the filter and the extra SQL conditions keep, in the view's natural
+/// order, handed over in chunks of up to 1,000 rows so a large view never sits in memory whole.
+/// These are the rows `query` pages through, so an export holds what the view shows (EXP-01).
+pub fn stream(c: &Connection, view: View, filter: &str, extra: &[&'static str], mut each: impl FnMut(Rows) -> AppResult<()>) -> AppResult<()> {
+    let (from, f) = scoped(c, view, filter)?;
+    let from = restricted(from, extra);
+    let order = order_by(view, None)?;
+    match view {
+        View::Subdomains => each_chunk(c, &format!("SELECT {SUB_COLS} {from} {order}"), &f.params, sub_row, |v| each(Rows::Subdomains(v))),
+        View::Resolved => each_chunk(c, &format!("SELECT {RES_COLS} {from} {order}"), &f.params, resolved_row, |mut v| {
+            fill_records(c, &mut v)?;
+            each(Rows::Resolved(v))
+        }),
+        View::Live => each_chunk(c, &format!("SELECT {LIVE_COLS} {from} {order}"), &f.params, live_row, |v| each(Rows::Live(v))),
+    }
+}
+
+/// Runs a query and passes its rows on in chunks.
+fn each_chunk<T>(
+    c: &Connection,
+    sql: &str,
+    params: &[Value],
+    map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+    mut flush: impl FnMut(Vec<T>) -> AppResult<()>,
+) -> AppResult<()> {
+    let mut st = c.prepare(sql)?;
+    let mut rows = st.query(params_from_iter(params.iter()))?;
+    let mut chunk = Vec::with_capacity(CHUNK);
+    while let Some(r) = rows.next()? {
+        chunk.push(map(r)?);
+        if chunk.len() == CHUNK {
+            flush(std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK)))?;
+        }
+    }
+    if chunk.is_empty() { Ok(()) } else { flush(chunk) }
 }
 
 fn from_of(view: View) -> &'static str {
@@ -252,50 +310,51 @@ fn from_of(view: View) -> &'static str {
     }
 }
 
+/// The columns `sub_row` reads, in order.
+const SUB_COLS: &str = "s.id, s.host, s.sources, s.resolved, s.wildcard, s.scope_state = 'pending', s.third_party,
+                s.first_seen_at, s.last_seen_at";
+
+fn sub_row(r: &rusqlite::Row) -> rusqlite::Result<SubRow> {
+    Ok(SubRow {
+        id: r.get(0)?,
+        host: r.get(1)?,
+        sources: json_list(r.get(2)?),
+        resolved: r.get(3)?,
+        wildcard: r.get(4)?,
+        pending: r.get(5)?,
+        third_party: r.get(6)?,
+        first_seen_at: r.get(7)?,
+        last_seen_at: r.get(8)?,
+    })
+}
+
 fn subdomains(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<SubRow>> {
-    let mut st = c.prepare(&format!(
-        "SELECT s.id, s.host, s.sources, s.resolved, s.wildcard, s.scope_state = 'pending', s.third_party,
-                s.first_seen_at, s.last_seen_at
-         {from} {order} LIMIT ? OFFSET ?"
-    ))?;
-    let rows = st.query_map(params_from_iter(p.iter()), |r| {
-        Ok(SubRow {
-            id: r.get(0)?,
-            host: r.get(1)?,
-            sources: json_list(r.get(2)?),
-            resolved: r.get(3)?,
-            wildcard: r.get(4)?,
-            pending: r.get(5)?,
-            third_party: r.get(6)?,
-            first_seen_at: r.get(7)?,
-            last_seen_at: r.get(8)?,
-        })
-    })?;
+    let mut st = c.prepare(&format!("SELECT {SUB_COLS} {from} {order} LIMIT ? OFFSET ?"))?;
+    let rows = st.query_map(params_from_iter(p.iter()), sub_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The columns `resolved_row` reads, in order.
+const RES_COLS: &str = "s.id, s.host, s.third_party, s.first_seen_at";
+
+/// A Resolved row without its records; `fill_records` adds them.
+fn resolved_row(r: &rusqlite::Row) -> rusqlite::Result<ResolvedRow> {
+    Ok(ResolvedRow { id: r.get(0)?, host: r.get(1)?, a: vec![], aaaa: vec![], cname: vec![], third_party: r.get(2)?, first_seen_at: r.get(3)? })
+}
+
 fn resolved(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<ResolvedRow>> {
-    let mut st = c.prepare(&format!(
-        "SELECT s.id, s.host, s.third_party, s.first_seen_at {from} {order} LIMIT ? OFFSET ?"
-    ))?;
-    let mut rows: Vec<ResolvedRow> = st
-        .query_map(params_from_iter(p.iter()), |r| {
-            Ok(ResolvedRow {
-                id: r.get(0)?,
-                host: r.get(1)?,
-                a: vec![],
-                aaaa: vec![],
-                cname: vec![],
-                third_party: r.get(2)?,
-                first_seen_at: r.get(3)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?;
+    let mut st = c.prepare(&format!("SELECT {RES_COLS} {from} {order} LIMIT ? OFFSET ?"))?;
+    let mut rows: Vec<ResolvedRow> = st.query_map(params_from_iter(p.iter()), resolved_row)?.collect::<Result<_, _>>()?;
+    fill_records(c, &mut rows)?;
+    Ok(rows)
+}
+
+/// Adds the DNS records to a batch of rows in one query. A host keeps the records of earlier
+/// runs, so only its latest answers (the highest run that saw any of its records) are shown.
+fn fill_records(c: &Connection, rows: &mut [ResolvedRow]) -> AppResult<()> {
     if rows.is_empty() {
-        return Ok(rows);
+        return Ok(());
     }
-    // The page's records in one query. A host keeps the records of earlier runs, so only its
-    // latest answers (the highest run that saw any of its records) are shown.
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     let marks = vec!["?"; ids.len()].join(",");
     let mut st = c.prepare(&format!(
@@ -316,7 +375,7 @@ fn resolved(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<V
             _ => {}
         }
     }
-    Ok(rows)
+    Ok(())
 }
 
 /// The columns `live_row` reads, in order.
@@ -492,44 +551,9 @@ pub fn counts(c: &Connection) -> AppResult<ResultCounts> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::store::{HttpRow, RunDb};
+    use crate::pipeline::store::RunDb;
     use crate::pipeline::RunState;
-    use std::net::IpAddr;
-
-    fn db() -> (tempfile::TempDir, RunDb) {
-        let dir = tempfile::tempdir().unwrap();
-        let d = RunDb::open(dir.path()).unwrap();
-        (dir, d)
-    }
-
-    fn ip(s: &str) -> IpAddr {
-        s.parse().unwrap()
-    }
-
-    fn http<'a>(host: &'a str, url: &'a str, status: Option<u16>, title: Option<&'a str>, len: Option<i64>) -> HttpRow<'a> {
-        HttpRow {
-            host, url, scheme: "https", port: 443, status, title, web_server: Some("nginx"), content_type: None,
-            content_length: len, response_ms: Some(120), tech: &[], ip: Some(ip("203.0.113.5")), cdn: None,
-            location: None, error: if status.is_none() { Some("timeout") } else { None },
-        }
-    }
-
-    /// Three hosts: a and b resolved, c not; w a wildcard answer; a and b probed.
-    fn seed(db: &RunDb) -> i64 {
-        let run = db.create_run("{\"name\":\"default\"}", RunState::Running).unwrap();
-        let c = &db.conn;
-        for h in ["a.acme.example", "b.acme.example", "c.acme.example", "w.dev.acme.example"] {
-            RunDb::upsert_subdomain(c, run, h, "acme.example", &["crtsh".into()], false).unwrap();
-        }
-        RunDb::upsert_subdomain(c, run, "a.acme.example", "acme.example", &["github".into()], false).unwrap();
-        RunDb::set_resolved(c, run, "a.acme.example", "acme.example", &[ip("203.0.113.5")], &[], &[], false).unwrap();
-        RunDb::set_resolved(c, run, "b.acme.example", "acme.example", &[ip("203.0.113.9")], &[ip("2001:db8::1")], &["b.cdn.example".into()], false).unwrap();
-        RunDb::set_resolved(c, run, "w.dev.acme.example", "acme.example", &[ip("198.51.100.1")], &[], &[], true).unwrap();
-        assert!(RunDb::upsert_http(c, run, &http("a.acme.example", "https://a.acme.example", Some(200), Some("Home"), Some(512))).unwrap());
-        assert!(RunDb::upsert_http(c, run, &http("b.acme.example", "https://b.acme.example", Some(403), None, Some(90))).unwrap());
-        assert!(RunDb::upsert_http(c, run, &http("b.acme.example", "http://b.acme.example:8080", None, None, None)).unwrap());
-        run
-    }
+    use crate::results::testutil::*;
 
     fn q(view: View, sort: Option<(SortCol, bool)>, offset: u32, limit: u32) -> ResultsQuery {
         ResultsQuery { view, sort: sort.map(|(col, desc)| Sort { col, desc }), filter: String::new(), offset, limit }
@@ -610,6 +634,44 @@ mod tests {
         sorted.dedup();
         assert_eq!(seen.len(), 57);
         assert_eq!(sorted.len(), 57, "no host repeated across pages");
+    }
+
+    #[test]
+    fn streaming_gives_the_rows_paging_gives_in_chunks() {
+        let (_d, db) = db();
+        let run = db.create_run("{\"name\":\"default\"}", RunState::Running).unwrap();
+        // More than two chunks, so rows cross chunk boundaries.
+        for i in 0..2500 {
+            RunDb::upsert_subdomain(&db.conn, run, &format!("h{i:04}.acme.example"), "acme.example", &[], false).unwrap();
+        }
+        RunDb::set_resolved(&db.conn, run, "h0007.acme.example", "acme.example", &[ip("203.0.113.7")], &[], &[], false).unwrap();
+        let mut chunks = Vec::new();
+        let mut hosts = Vec::new();
+        stream(&db.conn, View::Subdomains, "", &[], |rows| {
+            let Rows::Subdomains(r) = rows else { unreachable!() };
+            chunks.push(r.len());
+            hosts.extend(r.into_iter().map(|x| x.host));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(chunks, [1000, 1000, 500]);
+        let paged: Vec<String> = (0..3).flat_map(|p| sub_hosts(&query(&db.conn, &q(View::Subdomains, None, p * 1000, 1000)).unwrap())).collect();
+        assert_eq!(hosts, paged);
+
+        // A filter and an extra condition both apply, and the records come with each chunk.
+        let mut seen = Vec::new();
+        stream(&db.conn, View::Resolved, "host:h0007.acme.example", &["s.resolved = 1"], |rows| {
+            let Rows::Resolved(r) = rows else { unreachable!() };
+            seen.extend(r.into_iter().map(|x| (x.host, x.a)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [("h0007.acme.example".to_string(), vec!["203.0.113.7".to_string()])]);
+        assert_eq!(count_rows(&db.conn, View::Subdomains, "", &[]).unwrap(), 2500);
+        assert_eq!(count_rows(&db.conn, View::Subdomains, "host:h00*", &["s.resolved = 1"]).unwrap(), 1);
+        // Nothing to stream is not an error, and a bad filter still is.
+        stream(&db.conn, View::Live, "", &[], |_| panic!("no rows")).unwrap();
+        assert!(matches!(count_rows(&db.conn, View::Subdomains, "status:200", &[]).unwrap_err().code, ErrorCode::Invalid));
     }
 
     #[test]
@@ -712,19 +774,6 @@ mod tests {
         ResultsQuery { view, sort: None, filter: filter.into(), offset: 0, limit: 100 }
     }
 
-    /// The seed, plus tech, CDN and a third-party host to filter on.
-    fn seed_more(db: &RunDb) {
-        seed(db);
-        let c = &db.conn;
-        c.execute_batch(
-            r#"UPDATE http_service SET tech = '["Nginx","React"]', cdn = 'cloudflare' WHERE url = 'https://a.acme.example';
-               UPDATE http_service SET tech = '["Apache"]', title = 'Default Page' WHERE url = 'https://b.acme.example';
-               UPDATE http_service SET scheme = 'http', port = 8080 WHERE url = 'http://b.acme.example:8080';
-               UPDATE subdomain SET third_party = 'Shopify', probe_decision = 'held' WHERE host = 'b.acme.example';"#,
-        )
-        .unwrap();
-    }
-
     fn live_urls(c: &Connection, f: &str) -> Vec<String> {
         let p = query(c, &qf(View::Live, f)).unwrap_or_else(|e| panic!("{f}: {e}"));
         let Rows::Live(r) = p.rows else { unreachable!() };
@@ -740,10 +789,6 @@ mod tests {
             Rows::Live(r) => r.into_iter().map(|x| x.host).collect(),
         }
     }
-
-    const A: &str = "https://a.acme.example";
-    const B: &str = "https://b.acme.example";
-    const B8080: &str = "http://b.acme.example:8080";
 
     #[test]
     fn live_filters() {

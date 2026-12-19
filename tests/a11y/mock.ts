@@ -8,7 +8,7 @@
 // ?run=interrupted|paused|queued  run 4 in that state
 // ?program=none (default) |set|stale  the engagement's program profile, with run caps when set
 import { emit } from "@tauri-apps/api/event";
-import type { FilterError, LiveRow, ResolvedRow, ResultsQuery, SortCol, SubRow, View } from "../../src/ipc";
+import type { ExportSpec, FilterError, LiveRow, ResolvedRow, ResultsQuery, SortCol, SubRow, View } from "../../src/ipc";
 import type { ActiveEngagement, CapsView, ChunkRow, ProgramIssue, ProgramProfile, ProgramView, ThirdPartyView, TpHost, TpPolicy, Decision, DropRow, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
 import type { Hint } from "../../src/ipc/bindings/Hint";
 import type { Kind } from "../../src/ipc/bindings/Kind";
@@ -463,12 +463,17 @@ function keeps(r: any, t: Term): boolean {
   return t.neg ? !any : any;
 }
 
-function resultsPage(q: ResultsQuery) {
+/** A view's rows, and the ones its filter keeps. */
+function filtered(view: View, filter: string) {
   const has = st.active === "e-acme" && runParam !== "none";
-  const everything: any[] = !has ? [] : q.view === "subdomains" ? RES.subs : q.view === "resolved" ? RES.resolved : RES.live;
-  const terms = mockFilter(q.view, q.filter ?? "");
+  const everything: any[] = !has ? [] : view === "subdomains" ? RES.subs : view === "resolved" ? RES.resolved : RES.live;
+  const terms = mockFilter(view, filter ?? "");
   if (!Array.isArray(terms)) fail(`The filter has an error: ${terms.message}`);
-  const all = everything.filter((r) => terms.every((t) => keeps(r, t)));
+  return { everything, all: everything.filter((r) => terms.every((t) => keeps(r, t))) };
+}
+
+function resultsPage(q: ResultsQuery) {
+  const { everything, all } = filtered(q.view, q.filter);
   const tie = (r: any) => (q.view === "live" ? r.url : r.host);
   const rows = [...all].sort((x, y) => {
     if (q.sort) {
@@ -479,6 +484,37 @@ function resultsPage(q: ResultsQuery) {
     return (tie(x) < tie(y) ? -1 : 1) * (q.sort?.desc ? -1 : 1);
   });
   return { total: rows.length, unfiltered: everything.length, rows: { view: q.view, rows: rows.slice(q.offset, q.offset + Math.max(1, Math.min(q.limit, 1000))) } };
+}
+
+// ---------- export (EXP) ----------
+// A small stand-in for src-tauri/src/export: enough to drive the screen. The Rust tests cover
+// every preset and format exactly.
+type Cell = string | number | null;
+function exportTable(s: ExportSpec): { head: string[]; rows: Cell[][] } {
+  const { all } = filtered(s.view, s.filter);
+  const byFirst = (a: Cell[], b: Cell[]) => (String(a[0]) < String(b[0]) ? -1 : 1);
+  if (s.preset === "hosts") return { head: ["host"], rows: [...new Set<string>(all.map((r) => r.host))].sort().map((h) => [h]) };
+  if (s.preset === "urls" || s.preset === "nuclei") {
+    const live = (s.preset === "nuclei" ? all.filter((r) => r.status != null) : all) as LiveRow[];
+    return { head: ["url"], rows: live.map((r) => [r.url]).sort(byFirst) };
+  }
+  if (s.view === "live") return { head: ["url", "host", "status", "title", "server", "ip"], rows: (all as LiveRow[]).map((r) => [r.url, r.host, r.status, r.title, r.server, r.ip]) };
+  if (s.view === "resolved") return { head: ["host", "a", "aaaa", "cname"], rows: (all as ResolvedRow[]).map((r) => [r.host, r.a.join(";"), r.aaaa.join(";"), r.cname.join(";")]) };
+  return { head: ["host", "sources", "resolved", "wildcard"], rows: (all as SubRow[]).map((r) => [r.host, r.sources.join(";"), String(r.resolved), String(r.wildcard)]) };
+}
+
+function exportLines(s: ExportSpec): { lines: string[]; records: number; name: string } {
+  const { head, rows } = exportTable(s);
+  const text = (v: Cell) => (v == null ? "" : String(v));
+  const csv = (v: Cell) => (/[",\n]/.test(text(v)) ? `"${text(v).replace(/"/g, '""')}"` : text(v));
+  const obj = (r: Cell[]) => JSON.stringify(Object.fromEntries(head.map((h, i) => [h, r[i]])));
+  const lines =
+    s.format === "txt" ? rows.map((r) => text(r[0]))
+    : s.format === "csv" ? [head.join(","), ...rows.map((r) => r.map(csv).join(","))]
+    : s.format === "jsonl" ? rows.map(obj)
+    : s.format === "md" ? [`| ${head.join(" | ")} |`, `|${head.map(() => "---|").join("")}`, ...rows.map((r) => `| ${r.map(text).join(" | ")} |`)]
+    : ["{", '  "meta": {', '    "engagement": "acme.example",', `    "view": "${s.view}",`, `    "preset": "${s.preset}",`, `    "filter": ${JSON.stringify(s.filter)},`, `    "exported_at": "${new Date().toISOString()}",`, '    "reconio": "0.1.0"', "  },", '  "rows": [', ...rows.map((r, i) => `    ${obj(r)}${i < rows.length - 1 ? "," : ""}`), "  ]", "}"];
+  return { lines, records: rows.length, name: `acme.example-${s.view}-${s.preset}.${s.format}` };
 }
 
 /** RES-06: everything the mock knows about one host. */
@@ -614,6 +650,20 @@ export function handler(cmd: string, a: any = {}): unknown {
     case "results_query": return resultsPage(a.query);
     case "results_host": return hostDetail(a.subdomainId);
     case "results_open_url": return null;
+    case "export_preview": {
+      const { lines, records, name } = exportLines(a.spec);
+      return { file_name: name, lines: lines.slice(0, 50), total_lines: lines.length, records };
+    }
+    case "export_clipboard": {
+      const { lines, records } = exportLines(a.spec);
+      if (!records) fail("Nothing to export. The view and its filter have no rows.");
+      return { text: `${lines.join("\n")}\n`, records };
+    }
+    case "export_write": {
+      const { records, name } = exportLines(a.spec);
+      if (!records) fail("Nothing to export. The view and its filter have no rows.");
+      return { outcome: "saved", path: `C:\\Users\\pentester\\Documents\\${name}`, records };
+    }
     case "filter_parse": {
       const t = mockFilter(a.view, a.query);
       return Array.isArray(t) ? null : t;

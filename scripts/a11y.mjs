@@ -145,7 +145,8 @@ const scenarios = [
       // Deleting a rule removes the focused button; focus must stay on the screen.
       await page.getByRole("button", { name: "Remove status.acme.example" }).focus();
       await page.keyboard.press("Enter");
-      await page.getByText("status.acme.example removed.").waitFor();
+      // The message is on screen and, a moment later, in the announcer: two matches are fine.
+      await page.getByText("status.acme.example removed.").first().waitFor();
       // keepFocus() moves focus in the next frame: wait for it rather than a fixed delay.
       await expect(`${vp.label} delete rule`, focusMoves(page, () => !!document.activeElement && document.activeElement !== document.body), "focus fell to the page body after removing a rule");
     },
@@ -511,6 +512,112 @@ const scenarios = [
       await page.getByRole("heading", { level: 1, name: "Third-party hosts" }).waitFor();
       await page.getByText("No hosts are held").waitFor();
       await scan(page, vp, "third-party-empty");
+    },
+  },
+  {
+    name: "export",
+    state: "seeded",
+    async run(page, vp) {
+      const where = `${vp.label} export`;
+      await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+      const nav = page.getByRole("navigation", { name: "Main" });
+      const tag = page.locator(".panel-head .tag .mono");
+      const preview = page.locator("pre.preview");
+      const spoken = page.locator("#announcer");
+      const radio = (name) => page.getByRole("radio", { name: new RegExp(`^${name}`) });
+      const pressed = (name) => page.getByRole("group", { name: "Format" }).getByRole("button", { name }).getAttribute("aria-pressed");
+
+      // A filter set on Live hosts is the one the export uses (EXP-01).
+      await nav.getByRole("button", { name: /^Live hosts/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      await page.getByRole("searchbox", { name: "Filter query" }).or(page.getByRole("textbox", { name: "Filter query" })).fill("status:2xx tech:nginx");
+      await page.keyboard.press("Enter");
+      await page.locator("header.bar .count").getByText(/ of /).waitFor();
+
+      await nav.getByRole("button", { name: /^Export/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Export" }).waitFor();
+      await tag.getByText("acme.example-live-urls.txt").waitFor();
+      await expect(where, preview.textContent().then((t) => /^https:\/\/\S+\n/.test(t ?? "")), "the URL list preview does not start with a URL");
+      await expect(where, page.locator(".panel-head .meta").textContent().then((t) => /^First 50 of [\d,]+ lines$/.test(t ?? "")), "the preview does not say how many lines it shows");
+      await expect(where, page.getByRole("group", { name: "Filter" }).textContent().then((t) => /status:2xx tech:nginx/.test(t ?? "") && /\d URLs?/.test(t ?? "")), "the view's filter and the row count are not shown");
+      await expect(where, radio("URL list").isChecked(), "URL list is not the default preset");
+      await scan(page, vp, "export");
+
+      // Preset, format and view change with the keyboard alone, and the preview follows.
+      await radio("URL list").focus();
+      await page.keyboard.press("ArrowUp");
+      await tag.getByText("acme.example-live-hosts.txt").waitFor();
+      await expect(where, preview.textContent().then((t) => !t?.includes("://") && /^\S+\.acme\.example\n/.test(t ?? "")), "Host list does not show host names");
+      await expect(where, activeIs(page, () => document.activeElement?.getAttribute("type") === "radio"), "focus left the preset group");
+      for (let i = 0; i < 2; i++) await page.keyboard.press("ArrowDown");
+      await tag.getByText("acme.example-live-nuclei.txt").waitFor();
+      await page.keyboard.press("ArrowDown");
+      await tag.getByText("acme.example-live-csv.csv").waitFor();
+      // Choosing a preset sets its format; txt can't hold every column.
+      await expect(where, pressed("csv").then((v) => v === "true"), "Full CSV did not set the csv format");
+      await expect(where, page.getByRole("button", { name: "txt", exact: true }).isDisabled(), "txt is offered for Full CSV");
+      await expect(where, preview.textContent().then((t) => /^url,host,status,/.test(t ?? "")), "Full CSV preview has no header row");
+      const format = page.getByRole("group", { name: "Format" });
+      await format.getByRole("button", { name: "json", exact: true }).focus();
+      await page.keyboard.press("Enter");
+      await tag.getByText("acme.example-live-csv.json").waitFor();
+      await expect(where, preview.textContent().then((t) => t?.includes('"meta"') && t.includes('"rows"')), "JSON preview has no meta header");
+      await scan(page, vp, "export-json");
+      for (const f of ["jsonl", "md"]) {
+        await format.getByRole("button", { name: f, exact: true }).click();
+        await tag.getByText(`acme.example-live-csv.${f}`).waitFor();
+      }
+      await expect(where, preview.textContent().then((t) => t?.startsWith("| url | host |")), "Markdown preview is not a table");
+
+      // URL lists exist only for Live hosts: another view falls back to the host list, and says so.
+      await radio("URL list").check();
+      await page.getByLabel("View", { exact: true }).selectOption("resolved");
+      await tag.getByText("acme.example-resolved-hosts.txt").waitFor();
+      await expect(where, radio("Host list").isChecked(), "Resolved did not fall back to Host list");
+      await expect(where, radio("URL list").isDisabled(), "URL list is offered for Resolved");
+      await expect(where, spoken.textContent().then((t) => /Preset changed to Host list/.test(t ?? "")), "the preset change was not announced");
+      await scan(page, vp, "export-resolved");
+      await page.getByLabel("View", { exact: true }).selectOption("live");
+      await radio("URL list").check();
+      await tag.getByText("acme.example-live-urls.txt").waitFor();
+
+      // EXP-06: Copy puts the export on the clipboard and reads out the result.
+      const copy = page.getByRole("button", { name: "Copy" });
+      await copy.focus();
+      await page.keyboard.press("Enter");
+      await expect(where, page.waitForFunction(() => /^[\d,]+ URLs? copied\.$/.test(document.querySelector("#announcer")?.textContent ?? ""), null, { timeout: 3000 }).then(() => true, () => false), "Copy did not announce that it copied the URLs");
+      const clip = await page.evaluate(() => navigator.clipboard.readText()).catch((e) => `error: ${e.message}`);
+      await expect(where, /^https:\/\/\S+\r?\n/.test(clip), `the clipboard does not hold the URL list: ${JSON.stringify(clip.slice(0, 80))}`);
+      await expect(where, focusLost(page).then((x) => !x), "focus fell to the page body after Copy");
+
+      // EXP-01: Save asks Rust for a file, then says where it went.
+      const save = page.getByRole("button", { name: "Save file" });
+      await save.focus();
+      await page.keyboard.press("Enter");
+      await page.getByText(/Saved [\d,]+ URLs? to/).waitFor();
+      // The announcer fills a moment after the message is sent (a11y.ts clears it first).
+      await expect(where, page.waitForFunction(() => /^Saved [\d,]+ URLs? to .*acme\.example-live-urls\.txt\.$/.test(document.querySelector("#announcer")?.textContent ?? ""), null, { timeout: 3000 }).then(() => true, () => false), "Save did not announce the file");
+      await expect(where, activeIs(page, () => document.activeElement?.textContent?.includes("Save file")), "focus left the Save button");
+      await scan(page, vp, "export-saved");
+
+      // "Change it in Live hosts" goes to the view that owns the filter.
+      await page.getByRole("button", { name: "Change it in Live hosts" }).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+    },
+  },
+  {
+    name: "export-empty",
+    state: "seeded",
+    query: "&run=none",
+    async run(page, vp) {
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Export/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Export" }).waitFor();
+      await page.getByText("Nothing to export").waitFor();
+      for (const name of ["Copy", "Save file"]) {
+        await expect(`${vp.label} export-empty`, page.getByRole("button", { name }).getAttribute("aria-disabled").then((v) => v === "true"), `${name} is not disabled when there is nothing to export`);
+      }
+      await scan(page, vp, "export-empty");
     },
   },
   {

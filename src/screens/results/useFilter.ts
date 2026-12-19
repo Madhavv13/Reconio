@@ -9,6 +9,12 @@ export function presetFilter(scope: string, view: View, text: string) {
   session.set(`${scope}\u0000${view}`, text);
 }
 
+/** The filter a view shows for this engagement: the last one that was valid. The Export screen
+ *  exports the view with it (EXP-01). */
+export function sessionFilter(scope: string, view: View): string {
+  return (session.get(`${scope}\u0000${view}`) ?? "").trim();
+}
+
 /** A pause in typing before the filter is checked and applied. */
 const TYPE_DELAY = 250;
 /** A longer pause before an error shows, so an unfinished term like `status:` isn't flagged
