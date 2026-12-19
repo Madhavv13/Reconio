@@ -183,6 +183,22 @@ button.nav-item,button.menu-item{border:0;background:transparent;width:100%;font
 .scrim{overflow:auto;grid-template-columns:minmax(0,1fr)}
 .dialog{max-height:calc(100vh - var(--space-6) * 2);overflow:auto}
 
+/* Command palette (palette.html): the list scrolls inside the window instead of running off it. */
+.cmdk-scrim{place-items:start center;padding-top:14vh}
+.cmdk{max-height:calc(100vh - 14vh - var(--space-6));display:flex;flex-direction:column}
+.cmdk-input{flex:none}
+.cmdk-list{flex:1 1 auto;min-height:0;overflow-y:auto}
+/* the kit removes the field's outline; the ring is drawn inside the field instead (2.4.7) */
+.cmdk-input:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-4px;border-radius:var(--radius-xl)}
+.cmdk-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cmdk-item mark{background:none;color:var(--text-1);font-weight:700;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:3px}
+.cmdk-item[aria-disabled="true"]{cursor:default}
+.cmdk-item[aria-disabled="true"] .cmdk-label{color:var(--text-3)}
+.cmdk-why{margin-left:auto;color:var(--text-2);white-space:nowrap}
+.nav-kbd{margin-left:auto;display:flex;gap:2px}
+.cmdk-empty{padding:var(--space-6)}
+.cmdk-foot{flex:none;flex-wrap:wrap;padding:10px var(--space-5);border-top:1px solid var(--line-2);color:var(--text-2)}
+
 /* Narrow windows and zoom. Ctrl + and Ctrl − zoom the app (zoomHotkeysEnabled), so the CSS
    width shrinks: a 1440 px window at 200% is 720 px wide. Nothing may be cut off. */
 @media (max-width:900px){

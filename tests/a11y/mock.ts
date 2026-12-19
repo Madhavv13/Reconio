@@ -349,8 +349,10 @@ const TECH = [["Nginx"], ["Nginx", "React"], ["Cloudflare"], ["Apache", "PHP"], 
 const STATUS = [200, 200, 200, 200, 200, 301, 302, 401, 403, 404, 500, 503, null];
 const TP: Record<string, string> = { shop: "Shopify", help: "Zendesk", careers: "unknown" };
 type Res = { subs: SubRow[]; resolved: ResolvedRow[]; live: LiveRow[] };
-/** RES-07: every sixth host was first seen in the latest completed run. The inspector's host detail agrees. */
-const isNew = (i: number) => (i + 1) % 6 === 0;
+/** RES-07: every sixth host was first seen in the latest completed run. The inspector's host detail agrees.
+ *  The remainder 4 keeps them among the hosts that also answer over HTTP (a host with i % 3 === 2 has no
+ *  Live row), so new:true matches rows in every view. */
+const isNew = (i: number) => i % 6 === 4;
 const RES: Res = (() => {
   const out: Res = { subs: [], resolved: [], live: [] };
   for (let i = 0; i < 1284; i++) {
@@ -463,7 +465,8 @@ function keeps(r: any, t: Term): boolean {
       case "wildcard": return String(!!r.wildcard) === v;
       case "thirdparty": return v === "true" ? !!r.third_party : v === "false" ? !r.third_party : has(r.third_party, v);
       case "cdn": return v === "true" ? !!r.cdn : v === "false" ? !r.cdn : has(r.cdn, v);
-      case "new": return v === "false";
+      // New in the last run: the flag each row carries, as the table shows it (RES-07).
+      case "new": return String(!!r.new) === v;
       default: return true;
     }
   });

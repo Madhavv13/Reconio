@@ -5,6 +5,9 @@ import { STATUS_CLASSES, statusValues, toggleStatus, type FilterState } from "./
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
+/** The filter field's id: the "/" shortcut in the shell focuses it. */
+export const FILTER_INPUT_ID = "results-filter";
+
 const SHAPE: Record<string, string> = { "2xx": "s2xx", "3xx": "s3xx", "4xx": "s4xx", "5xx": "s5xx", err: "serr" };
 
 type Props = {
@@ -29,6 +32,7 @@ export const FilterBar = forwardRef<HTMLInputElement, Props>(function FilterBar(
         <Search {...ic} />
         <input
           ref={ref}
+          id={FILTER_INPUT_ID}
           value={f.text}
           onChange={(e) => f.type(e.target.value)}
           onKeyDown={(e) => {

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { Check, ChevronsUpDown, Plus, type LucideIcon } from "lucide-react";
+import { Check, ChevronsUpDown, Command, Plus, type LucideIcon } from "lucide-react";
 import mark from "../assets/reconio-mark.svg";
 import { useEngagement } from "../state/engagement";
+import { showKeys } from "../state/commands";
 import { announce } from "../ui/a11y";
 
 export type NavItem =
@@ -16,6 +17,8 @@ type Props = {
   current: string;
   onSelect: (id: string) => void;
   onNewEngagement: () => void;
+  /** Opens the command palette (NAV-02): the last item of the sidebar, as in the mockups. */
+  onPalette?: () => void;
 };
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
@@ -152,7 +155,7 @@ function NavButton({ n, current, onSelect }: { n: Exclude<NavItem, { group: stri
   );
 }
 
-export function Sidebar({ items, bottom, current, onSelect, onNewEngagement }: Props) {
+export function Sidebar({ items, bottom, current, onSelect, onNewEngagement, onPalette }: Props) {
   return (
     <nav className="sidebar glass" aria-label="Main">
       <div className="row" style={{ height: 40, padding: "0 10px", marginBottom: "var(--space-2)" }}>
@@ -167,6 +170,15 @@ export function Sidebar({ items, bottom, current, onSelect, onNewEngagement }: P
       )}
       <div className="spacer" />
       {bottom.map((n) => ("group" in n ? null : <NavButton key={n.id} n={n} current={current} onSelect={onSelect} />))}
+      {onPalette && (
+        <button type="button" className="nav-item" aria-keyshortcuts="Control+K Meta+K" onClick={onPalette}>
+          <Command {...ic} />
+          Command palette
+          <span className="kbd-group nav-kbd" aria-hidden="true">
+            {showKeys("Ctrl+K").split("+").map((k) => <span key={k} className="kbd">{k}</span>)}
+          </span>
+        </button>
+      )}
     </nav>
   );
 }

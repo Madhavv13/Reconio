@@ -4,8 +4,10 @@
 // lists the registered commands, Settings → Keyboard lists their shortcuts, and one global key
 // handler runs a command when its shortcut is pressed. Nothing else listens for global keys.
 import { createContext, useContext, useEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from "react";
+import type { LucideIcon } from "lucide-react";
 
-export type CommandGroup = "Engagements" | "Run" | "Go to" | "Results" | "Saved filters" | "Export" | "Settings";
+/** "General" holds the palette's own shortcut: it appears in Settings → Keyboard, not in the palette. */
+export type CommandGroup = "General" | "Engagements" | "Run" | "Go to" | "Results" | "Saved filters" | "Export" | "Settings";
 
 export type Command = {
   /** Unique and stable, such as "go.live" or "run.start". */
@@ -20,8 +22,18 @@ export type Command = {
   keys?: string;
   /** Show the label in mono (saved filter queries). */
   mono?: boolean;
-  /** False hides it from the palette and ignores its shortcut, such as Stop when nothing runs. */
+  /** False ignores its shortcut and greys it out in the palette, such as Stop when nothing runs.
+   *  The palette lists a disabled command only when `why` says why; otherwise it hides it. */
   enabled?: boolean;
+  /** Why the command is unavailable right now, shown in the palette next to the greyed label. */
+  why?: string;
+  /** An icon for the palette; the group's icon is used when there is none. */
+  icon?: LucideIcon;
+  /** False lists it in Settings → Keyboard only, not in the palette. */
+  inPalette?: boolean;
+  /** False keeps a modified shortcut from firing while the user types in a field. Plain keys
+   *  never fire there. */
+  typing?: boolean;
   run: () => void;
 };
 
@@ -80,14 +92,23 @@ function normChord(chord: string): string {
 export function chordOf(e: KeyboardEvent): string | null {
   const k = e.key;
   if (k === "Control" || k === "Shift" || k === "Alt" || k === "Meta") return null;
-  const key = k === " " ? "space" : k.length === 1 ? k.toLowerCase() : k.toLowerCase();
+  const key = k === " " ? "space" : k.toLowerCase();
   const ctrl = IS_MAC ? e.metaKey : e.ctrlKey;
-  return [ctrl && "ctrl", e.altKey && "alt", e.shiftKey && "shift", key].filter(Boolean).join("+");
+  // A character such as "/" or "?" already says whether Shift was held; on other keyboard
+  // layouts it needs Shift, and the shortcut must still match.
+  const printable = k.length === 1 && key.toUpperCase() === key.toLowerCase();
+  return [ctrl && "ctrl", e.altKey && "alt", e.shiftKey && !printable && "shift", key].filter(Boolean).join("+");
 }
 
 /** A shortcut as the user reads it on this platform: "Ctrl+K" or "⌘K". */
 export function showKeys(keys: string): string {
   return IS_MAC ? keys.replace(/Ctrl\+/g, "⌘").replace(/Shift\+/g, "⇧").replace(/Alt\+/g, "⌥") : keys;
+}
+
+/** A shortcut as keycaps to show: "Ctrl+Enter" is [["Ctrl", "Enter"]], "G L" is [["G"], ["L"]]
+ *  (a sequence is several chords), and on macOS "Ctrl+K" is [["⌘K"]]. */
+export function keycaps(keys: string): string[][] {
+  return keys.trim().split(/\s+/).map((chord) => showKeys(chord).split("+").filter(Boolean));
 }
 
 const typing = (t: EventTarget | null) => {
@@ -109,11 +130,14 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
       const chord = chordOf(e);
       if (!chord) return;
       const modified = chord.startsWith("ctrl+") || chord.startsWith("alt+");
-      // Plain keys belong to the field being typed in; a dialog keeps its own keys, except for
-      // modified shortcuts such as Ctrl+K that are meant to work anywhere.
-      if (!modified && (typing(e.target) || document.querySelector(".scrim"))) return;
+      // A dialog, including the palette, keeps its own keys: nothing global fires behind it.
+      // Plain keys belong to the field being typed in; modified ones such as Ctrl+K work there
+      // unless the command says `typing: false`.
+      if (document.querySelector(".scrim")) return;
+      const inField = typing(e.target);
+      if (!modified && inField) return;
       const seq = pending && Date.now() - at < SEQ_MS ? [pending, chord] : null;
-      const cmds = store.all().filter((c) => c.keys && c.enabled !== false);
+      const cmds = store.all().filter((c) => c.keys && c.enabled !== false && !(inField && c.typing === false));
       const match = (want: string[]) => cmds.find((c) => {
         const k = parseKeys(c.keys!);
         return k.length === want.length && k.every((x, i) => x === want[i]);

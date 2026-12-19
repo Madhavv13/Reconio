@@ -116,19 +116,7 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
   const clear = () => void f.apply("").then((e) => onApplied(e, ""));
   const apply = (s: SavedFilter) => void f.apply(s.query).then((e) => onApplied(e, s.query));
 
-  // "/" jumps to the filter, as the kbd hint in the field says.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || document.querySelector(".scrim")) return;
-      const t = e.target as HTMLElement | null;
-      if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
-      e.preventDefault();
-      input.current?.focus();
-      input.current?.select();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  // "/" jumps to the filter (NAV-03): the shell registers that shortcut and focuses #results-filter.
 
   // ---------- rows, checked rows, columns (RES-02, RES-03, RES-08) ----------
   const pager = usePagedRows<Row>(view, sort, f.active, onTotals);
