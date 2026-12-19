@@ -15,13 +15,15 @@ type Props = {
   table?: { label: string; ref: Ref<HTMLDivElement> };
   /** A side sheet over the right of the content, such as the results inspector (NAV-01). */
   sheet?: ReactNode;
+  /** Floats over the table under the bar, such as the "N new rows, show" button (RES-10). */
+  overlay?: ReactNode;
   children: ReactNode;
 };
 
 // One screen inside the content panel: content scrolls under a floating glass bar (NAV-01).
 // The title is the screen's h1 (1.3.1, 2.4.6). When a screen opens and nothing has focus,
 // focus goes to the title so keyboard and screen-reader users start at the top (2.4.3).
-export function Screen({ title, count, meta, tools, actions, table, sheet, children }: Props) {
+export function Screen({ title, count, meta, tools, actions, table, sheet, overlay, children }: Props) {
   const h1 = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     const a = document.activeElement;
@@ -42,6 +44,7 @@ export function Screen({ title, count, meta, tools, actions, table, sheet, child
         {children}
         <div className="bottom-space" />
       </div>
+      {overlay}
       <header className="bar float-top">
         <div className="bar-title">
           <h1 className="section" ref={h1} tabIndex={-1} data-screen-title>{title}</h1>

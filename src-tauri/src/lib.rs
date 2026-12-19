@@ -107,7 +107,13 @@ pub fn run() {
             commands::program::program_open_url,
             commands::export::export_preview,
             commands::export::export_clipboard,
-            commands::export::export_write
+            commands::export::export_write,
+            commands::results::results_copy,
+            commands::results::saved_filter_list,
+            commands::results::saved_filter_save,
+            commands::results::saved_filter_delete,
+            commands::results::ui_layout_get,
+            commands::results::ui_layout_set
         ])
         .build(tauri::generate_context!())
         // Start-up only: nothing is open yet and there is no window to report to.

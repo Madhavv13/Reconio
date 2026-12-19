@@ -51,7 +51,7 @@ export const FilterBar = forwardRef<HTMLInputElement, Props>(function FilterBar(
         <span className="kbd" aria-hidden="true">/</span>
       </label>
       {chips && (
-        <div className="row" role="group" aria-label="Status class" style={{ gap: 4 }}>
+        <div className="row chips" role="group" aria-label="Status class" style={{ gap: 4 }}>
           {STATUS_CLASSES.map((c) => (
             <button key={c} type="button" className="chip" aria-pressed={on.includes(c)} title={c === "err" ? "No response" : undefined} onClick={() => run(toggleStatus(f.text, c))}>
               <span className={`shape ${SHAPE[c]}`} aria-hidden="true" />

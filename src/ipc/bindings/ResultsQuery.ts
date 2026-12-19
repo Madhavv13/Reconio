@@ -10,4 +10,9 @@ sort: Sort | null,
 /**
  * A filter in the §13 language; empty for none.
  */
-filter: string, offset: number, limit: number, };
+filter: string, offset: number, limit: number, 
+/**
+ * The snapshot to read (RES-10): only rows that existed when it was taken, so pages fetched
+ * later still line up with the first one while a run adds rows. None starts a new snapshot.
+ */
+as_of?: number | null, };

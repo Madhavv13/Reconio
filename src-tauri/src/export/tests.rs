@@ -250,7 +250,7 @@ fn exported_rows_equal_the_filtered_rows_shown() {
         (View::Live, "b.acme"),
     ];
     for (view, f) in cases {
-        let shown = results::query(c, &ResultsQuery { view, sort: None, filter: f.into(), offset: 0, limit: 100 }).unwrap().total;
+        let shown = results::query(c, &ResultsQuery { view, sort: None, filter: f.into(), offset: 0, limit: 100, as_of: None }).unwrap().total;
         let (text, records) = run(c, &spec(view, f, Preset::Csv, Format::Csv));
         assert_eq!(records, shown, "{view:?} {f:?}");
         assert_eq!(text.lines().count() as u32, shown + 1, "{view:?} {f:?}: header plus one line per row");
