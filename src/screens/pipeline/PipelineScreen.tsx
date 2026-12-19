@@ -9,6 +9,7 @@ import { fmt, fmtTime } from "../../ui/format";
 import { LogPanel } from "./LogPanel";
 import { Funnel, PROFILE_LABEL, STAGE_NAME, StageCard, fmtClock, fmtDur, funnelOf, stageOf, useNow } from "./parts";
 import { FailedChunkBanner, StateBanner, stoppedStage } from "./RunBanners";
+import { useTools } from "../settings/useTools";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
@@ -99,6 +100,9 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
   const [scope, setScope] = useState<ScopeView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  // ONB-02: the run button stays disabled until every tool passes the tool check.
+  const { failed: toolsFailed } = useTools();
+  const toolBlock = toolsFailed[0] ? (toolsFailed[0].problem ?? `${toolsFailed[0].tool} is not ready.`) : null;
 
   useEffect(() => {
     runProfiles().then(setProfiles).catch(() => {});
@@ -107,7 +111,7 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
 
   const blocked = !!scope?.block;
   const go = useCallback(async () => {
-    if (starting || blocked || !scope) return;
+    if (starting || blocked || !scope || toolBlock) return;
     setStarting(true);
     setError(null);
     try {
@@ -116,7 +120,7 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
       setError(asAppError(e).message);
       setStarting(false);
     }
-  }, [starting, blocked, scope, start, profile]);
+  }, [starting, blocked, scope, toolBlock, start, profile]);
 
   // Ctrl+Enter runs the pipeline from this screen, as the mockup shows.
   useEffect(() => {
@@ -131,7 +135,7 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
   }, [go]);
 
   const p = profiles?.find((x) => x.name === profile);
-  const disabled = starting || blocked || !scope;
+  const disabled = starting || blocked || !scope || !!toolBlock;
   return (
     <Screen title="Pipeline" meta="Ready. No run is active in this engagement.">
       <div className="page">
@@ -185,6 +189,16 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
                     <div className="muted">{scope.block.message}</div>
                   </div>
                   <div className="callout-actions"><button type="button" className="btn btn-sm" onClick={onEditScope}>Edit scope</button></div>
+                </div>
+              )}
+              {toolBlock && !scope?.block && (
+                <div className="callout callout-err" role="alert">
+                  <span><AlertCircle {...ic} /></span>
+                  <div className="grow">
+                    <div className="callout-title">The run cannot start: the tool check failed</div>
+                    <div className="muted">{toolBlock}</div>
+                  </div>
+                  <div className="callout-actions"><button type="button" className="btn btn-sm" onClick={onCustomize}>Open Settings</button></div>
                 </div>
               )}
               {error && !scope?.block && (

@@ -851,6 +851,159 @@ const scenarios = [
       await scan(page, vp, "program-caps-details");
     },
   },
+  {
+    // PRD 15.3: the terms are accepted before onboarding, by keyboard alone, and again when they change.
+    name: "terms",
+    state: "fresh",
+    query: "&terms=new",
+    async run(page, vp) {
+      const w = `${vp.label} terms`;
+      const heading = page.getByRole("heading", { level: 1, name: "Terms of Service and Acceptable Use Policy" });
+      await heading.waitFor();
+      await expect(w, focusMoves(page, () => document.activeElement?.id === "terms-title"), "focus did not start at the terms heading");
+      await page.getByText("Placeholder text").waitFor();
+      await scan(page, vp, "terms");
+      // Nothing can be accepted before the box is checked.
+      const accept = page.getByRole("button", { name: "Accept and continue" });
+      await expect(w, accept.isDisabled(), "Accept is enabled before the terms are agreed to");
+      // The terms text scrolls with the keyboard, and the box and button are reachable in order.
+      await page.keyboard.press("Tab");
+      await expect(w, activeIs(page, () => document.activeElement?.getAttribute("role") === "region"), "the terms text is not focusable");
+      await page.keyboard.press("Tab");
+      await expect(w, activeIs(page, () => document.activeElement?.classList.contains("check") ?? false), "Tab did not reach the checkbox");
+      await page.keyboard.press("Space");
+      await expect(w, accept.isEnabled(), "Accept stayed disabled after the box was checked");
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Enter");
+      // Onboarding follows, starting at the welcome screen.
+      await page.getByRole("button", { name: "Get started" }).waitFor();
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after accepting");
+      await scan(page, vp, "terms-then-welcome");
+    },
+  },
+  {
+    // PRD 15.3: a new terms version asks again, before the app.
+    name: "terms-changed",
+    state: "seeded",
+    query: "&terms=changed",
+    async run(page, vp) {
+      await page.getByRole("heading", { level: 1, name: "Terms of Service and Acceptable Use Policy" }).waitFor();
+      await page.getByText("These terms have changed since you last accepted them").waitFor();
+      await scan(page, vp, "terms-changed");
+      await page.getByRole("checkbox", { name: /I have read and accept/ }).check();
+      await page.getByRole("button", { name: "Accept and continue" }).click();
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+    },
+  },
+  {
+    // SET-08, UPD-01: the destinations table, and Updates that say they are not set up.
+    name: "settings-privacy-updates",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} privacy and updates`;
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.locator(".subnav").getByRole("button", { name: "Privacy" }).click();
+      const table = page.getByRole("region", { name: "Network destinations" });
+      await table.waitFor();
+      await expect(w, table.getByText("Not set up in this build").count().then((n) => n >= 4), "the destinations that do not exist yet are not marked");
+      await expect(w, page.getByText("always run with -duc").count().then((n) => n === 1), "the -duc statement is missing");
+      await expect(w, table.getByText("The passive sources you enable in subfinder").count().then((n) => n === 1), "the passive sources row is missing");
+      await scan(page, vp, "settings-privacy-destinations");
+
+      await page.locator(".subnav").getByRole("button", { name: "About" }).click();
+      await page.getByText("Updates are not set up in this build").first().waitFor();
+      const check = page.getByRole("button", { name: "Check now" });
+      await expect(w, check.getAttribute("aria-disabled").then((v) => v === "true"), "Check now is not disabled while updates are not set up");
+      await page.getByRole("checkbox", { name: "Check for updates, in Updates" }).check();
+      await expect(w, page.getByRole("checkbox", { name: "Check for updates, in Updates" }).isChecked(), "the update switch did not turn on");
+      await scan(page, vp, "settings-about-updates");
+
+      // SET-09: the licenses open in a dialog, Esc closes it, and focus returns to the button.
+      const open = page.getByRole("button", { name: "Open source licenses" });
+      await open.focus();
+      await page.keyboard.press("Enter");
+      const dialog = page.getByRole("dialog", { name: "Open source licenses" });
+      await dialog.waitFor();
+      await expect(w, dialog.getByText("Copyright (c) 2021 ProjectDiscovery, Inc.").count().then((n) => n === 3), "each tool's MIT text is not shown");
+      await scan(page, vp, "settings-about-licenses");
+      await page.keyboard.press("Escape");
+      await expect(w, focusMoves(page, () => document.activeElement?.textContent?.includes("Open source licenses") ?? false), "focus did not return to the licenses button");
+      await page.getByRole("button", { name: "Terms of Service" }).click();
+      await page.getByRole("dialog", { name: "Terms of Service and Acceptable Use Policy" }).waitFor();
+      await scan(page, vp, "settings-about-terms");
+    },
+  },
+  {
+    // SET-04: Test resolvers drops the ones that do not answer, and keeps the list when none do.
+    name: "settings-resolvers",
+    state: "seeded",
+    query: "&resolvers=partial",
+    async run(page, vp) {
+      const w = `${vp.label} resolvers`;
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.locator(".subnav").getByRole("button", { name: "Resolvers" }).click();
+      await page.getByRole("button", { name: "Test resolvers" }).click();
+      await page.getByText("3 of 4 resolvers answered").waitFor();
+      await scan(page, vp, "settings-resolvers-partial");
+      await page.getByRole("button", { name: "Remove it" }).click();
+      await expect(w, focusMoves(page, () => document.activeElement?.getAttribute("aria-label") === "Resolvers, one per line"), "focus did not return to the list after removing");
+      await expect(w, page.getByLabel("Resolvers, one per line").inputValue().then((v) => !v.includes("8.8.4.4") && v.includes("8.8.8.8")), "the silent resolver was not removed");
+      await page.getByText("Saved").first().waitFor();
+    },
+  },
+  {
+    name: "settings-resolvers-none",
+    state: "seeded",
+    query: "&resolvers=none",
+    async run(page, vp) {
+      const w = `${vp.label} resolvers none`;
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.locator(".subnav").getByRole("button", { name: "Resolvers" }).click();
+      await page.getByRole("button", { name: "Test resolvers" }).click();
+      await page.getByText("No resolver answered").waitFor();
+      await expect(w, page.getByRole("button", { name: /^Remove/ }).count().then((n) => n === 0), "Remove is offered when no resolver answered, which would empty the list");
+      await expect(w, page.getByLabel("Resolvers, one per line").inputValue().then((v) => v.split("\n").length === 4), "the list was changed");
+      await scan(page, vp, "settings-resolvers-none");
+    },
+  },
+  {
+    // SET-02: with no keychain, keys cannot be saved until the user chooses session-only keys.
+    name: "settings-keys-no-keychain",
+    state: "seeded",
+    query: "&keychain=none",
+    async run(page, vp) {
+      const w = `${vp.label} no keychain`;
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.getByText("never stores keys in plain text").waitFor();
+      await expect(w, page.getByLabel("GitHub API key").isDisabled(), "a key field is enabled while there is no keychain");
+      await scan(page, vp, "settings-keys-no-keychain");
+      const choose = page.getByRole("button", { name: "Keep keys for this session only" });
+      await choose.focus();
+      await page.keyboard.press("Enter");
+      await page.getByText("held in memory for this session only").waitFor();
+      await expect(w, focusMoves(page, () => document.activeElement?.getAttribute("aria-label")?.endsWith("API key") ?? false), "focus did not move to the first key field");
+      await expect(w, page.getByLabel("GitHub API key").isEnabled(), "key fields stayed disabled after choosing session-only keys");
+      await scan(page, vp, "settings-keys-session-only");
+    },
+  },
+  {
+    // SET-03: the origin of each tool.
+    name: "settings-tools-origin",
+    state: "seeded",
+    query: "&origin=pack",
+    async run(page, vp) {
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.locator(".subnav").getByRole("button", { name: "Tools" }).click();
+      await expect(`${vp.label} tool origin`, page.getByRole("cell", { name: "Tool pack", exact: true }).count().then((n) => n === 3), "the origin of each tool is not shown");
+      await page.getByText("Tool packs are not set up in this build").waitFor();
+      await scan(page, vp, "settings-tools-origin");
+    },
+  },
 ];
 
 // ---------- run ----------

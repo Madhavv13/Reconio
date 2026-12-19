@@ -7,6 +7,9 @@
 // ?run=done      (default) the last run completed; ?run=none no runs yet; ?run=running run 4 is going
 // ?run=interrupted|paused|queued  run 4 in that state
 // ?program=none (default) |set|stale  the engagement's program profile, with run caps when set
+// ?terms=new  the terms are not accepted yet (first launch); ?terms=changed  an older version was accepted
+// ?keychain=none  no keychain is available (Linux with no Secret Service)
+// ?origin=pack|custom  the tools come from a tool pack or a custom binary; ?resolvers=partial|none  some or no resolver answers
 import { emit } from "@tauri-apps/api/event";
 import type { ExportSpec, FilterError, LiveRow, ResolvedRow, ResultsQuery, SortCol, SubRow, View } from "../../src/ipc";
 import type { ActiveEngagement, CapsView, ChunkRow, ProgramIssue, ProgramProfile, ProgramView, ThirdPartyView, TpHost, TpPolicy, Decision, DropRow, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
@@ -337,7 +340,41 @@ function preview(inText: string, outText: string, fresh: boolean): Preview {
 
 const ok = (tool: ToolStatus["tool"], v: string): ToolStatus => ({
   tool, path: `C:\\Program Files\\Reconio\\${tool}.exe`, expected_version: v, detected_version: v, state: "ok", problem: null,
+  origin: ({ pack: "tool_pack", custom: "custom" } as const)[new URLSearchParams(location.search).get("origin") ?? ""] ?? "bundled",
 });
+
+// ---------- terms, privacy, keychain, resolvers, updates (PRD 15.3, SET-02, SET-04, SET-08, UPD) ----------
+const query = new URLSearchParams(location.search);
+const TERMS_VERSION = "0.1-placeholder";
+const TERMS_TEXT = "## Authorized testing only\nReconio is for recon on systems you own or have written permission to test. Add only targets that are in the scope of an engagement you are authorized to test.\n\n## What Reconio does and does not do\nReconio runs subfinder, dnsx and httpx on your computer, against the scope you set. Targets and results stay on your computer.\n\n## Your keys and your data\nYou supply your own API keys. Nothing else leaves your computer unless you turn it on in Settings, Privacy.\n\n## No warranty\nReconio is provided as it is, without warranty of any kind.\n";
+let accepted: { version: string; at: number } | null =
+  query.get("terms") === "new" ? null : query.get("terms") === "changed" ? { version: "0.0-older", at: now - 86400 * 30 } : { version: TERMS_VERSION, at: now - 86400 };
+const termsView = () => ({
+  version: TERMS_VERSION, text: TERMS_TEXT, placeholder: true,
+  accepted_version: accepted?.version ?? null, accepted_at: accepted?.at ?? null, needs_acceptance: accepted?.version !== TERMS_VERSION,
+});
+let sessionOnly = false;
+const keychainGone = query.get("keychain") === "none";
+if (keychainGone) st.keys = {};
+const keyStorage = () => keychainGone && !sessionOnly
+  ? { kind: "unavailable", os_name: "the Secret Service keyring", can_use_session_only: true, message: "the Secret Service keyring is not available, so Reconio cannot save keys. Reconio never stores keys in plain text. Start a keyring such as GNOME Keyring or KWallet and reopen Reconio, or keep keys for this session only: they are held in memory and are gone when you close Reconio." }
+  : sessionOnly
+    ? { kind: "session_only", os_name: "the Secret Service keyring", can_use_session_only: false, message: "Keys are held in memory for this session only. They are gone when you close Reconio, and Reconio never writes them to disk." }
+    : { kind: "os_keychain", os_name: "Windows Credential Manager", can_use_session_only: false, message: "Keys are saved in Windows Credential Manager. They never reach the engagement database, logs, exports or crash reports." };
+const destinations = () => [
+  { id: "update_check", name: "Reconio update service", host: null, purpose: "Checks whether a newer Reconio exists, and downloads it.", sends: "The Reconio version and your operating system. Nothing about engagements, targets or results.", switch: "Check for updates", state: "not_set_up" },
+  { id: "tool_pack", name: "Tool pack service", host: null, purpose: "Checks for and downloads newer builds of subfinder, dnsx and httpx.", sends: "The tool names and versions you have, and your operating system.", switch: "Check for updates", state: "not_set_up" },
+  { id: "crash_reports", name: "Crash report service", host: null, purpose: "Receives crash reports.", sends: "The crash report, with host names, URLs, IP addresses, folder paths and keys removed.", switch: "Send crash reports", state: "not_set_up" },
+  { id: "usage_statistics", name: "Usage statistics service", host: null, purpose: "Receives anonymous counts of which features are used.", sends: "Feature counts. No targets, results or identifiers.", switch: "Send anonymous usage statistics", state: "not_set_up" },
+  { id: "resolvers", name: "The resolvers in your list", host: null, purpose: "Test resolvers sends one DNS question, for example.com, to each resolver in Settings → Resolvers.", sends: "One DNS question for example.com. No target names.", switch: null, state: "on_request" },
+  { id: "passive_sources", name: "The passive sources you enable in subfinder", host: null, purpose: "subfinder asks them for subdomains of your root domains.", sends: "The root domains being enumerated, and your API key for that source.", switch: null, state: "during_runs" },
+];
+const updateStatus = () => ({
+  state: "not_configured", current_version: "0.1.0", available_version: null, notes: null, run_active: false,
+  message: "Updates are not set up in this build.",
+});
+const LICENSE = "MIT License\n\nCopyright (c) 2021 ProjectDiscovery, Inc.\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.";
+const SILENT = new Set(["8.8.4.4"]);
 
 // ---------- results (RES) ----------
 // About 1,300 seeded names for acme.example, deterministic, so sorting and paging can be checked.
@@ -546,6 +583,28 @@ function fail(message: string): never {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function handler(cmd: string, a: any = {}): unknown {
   switch (cmd) {
+    case "terms_get": return termsView();
+    case "terms_accept": {
+      if (a.version !== TERMS_VERSION) fail("The terms changed while this screen was open. Read the current terms and accept again.");
+      accepted = { version: TERMS_VERSION, at: Math.floor(Date.now() / 1000) };
+      return termsView();
+    }
+    case "privacy_destinations": return destinations();
+    case "licenses_list": return ["subfinder", "dnsx", "httpx"].map((tool) => ({ tool, license: "MIT", holder: "ProjectDiscovery, Inc.", source: `https://github.com/projectdiscovery/${tool}`, text: LICENSE }));
+    case "keys_storage": return keyStorage();
+    case "keys_use_session_only": sessionOnly = true; return keyStorage();
+    case "resolvers_test": {
+      const mode = query.get("resolvers");
+      return (a.resolvers as string[]).map((resolver) => {
+        const answered = mode === "none" ? false : mode === "partial" ? !SILENT.has(resolver) : true;
+        return { resolver, answered, millis: answered ? 24 : null };
+      });
+    }
+    case "update_status": return updateStatus();
+    case "update_check": throw st.settings.privacy.check_for_updates
+      ? { code: "not_configured", message: "Updates are not set up in this build." }
+      : { code: "privacy_off", message: "Check for updates is off in Settings → Privacy, so Reconio made no connection." };
+    case "update_install": throw { code: "not_configured", message: "Updates are not set up in this build." };
     case "onboarding_done": return st.onboarded;
     case "onboarding_complete": st.onboarded = true; return null;
     case "tools_status": return [ok("subfinder", "2.17.0"), ok("dnsx", "1.3.1"), ok("httpx", "1.12.0")];
@@ -616,6 +675,7 @@ export function handler(cmd: string, a: any = {}): unknown {
       return s;
     }
     case "keys_list":
+      if (keychainGone && !sessionOnly) return SOURCES.map(([source, label]): KeyStatus => ({ source, label, placeholder: "Paste API key", masked: null }));
       return SOURCES.map(([source, label]): KeyStatus => ({
         source, label, placeholder: source === "censys" ? "Paste API ID and secret as id:secret" : "Paste API key",
         masked: st.keys[source] ? mask(st.keys[source]!) : null,
