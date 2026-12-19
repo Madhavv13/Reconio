@@ -9,4 +9,8 @@ total: number,
 /**
  * Rows in the view without the filter, for "312 of 4,180".
  */
-unfiltered: number, rows: Rows, };
+unfiltered: number, 
+/**
+ * The snapshot these rows and totals belong to. Pass it back as `as_of` to read the next page.
+ */
+snapshot: number, rows: Rows, };

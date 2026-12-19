@@ -181,3 +181,21 @@ export type { ThirdPartyInfo } from "./bindings/ThirdPartyInfo";
 export const resultsHost = (subdomainId: number) => call<HostDetail>("results_host", { subdomainId });
 /** Opens a probed URL in the system browser. Rust reads the URL by id and allows only http(s). */
 export const resultsOpenUrl = (httpId: number) => call<void>("results_open_url", { httpId });
+
+// ---------- copy, saved filters and column layouts (RES-08, RES-05, RES-02) ----------
+import type { CopyResult } from "./bindings/CopyResult";
+import type { CopyWhat } from "./bindings/CopyWhat";
+import type { Selection } from "./bindings/Selection";
+import type { SavedFilter } from "./bindings/SavedFilter";
+import type { ViewLayout } from "./bindings/ViewLayout";
+export type { CopyResult, CopyWhat, Selection, SavedFilter, ViewLayout };
+export type { ColumnLayout } from "./bindings/ColumnLayout";
+/** The text of the chosen rows. Rust builds it from the same filter and snapshot as the table, so
+ *  "all" means every row the filter keeps, not just the rows that are loaded. */
+export const resultsCopy = (view: View, filter: string, what: CopyWhat, selection: Selection, asOf: number | null) =>
+  call<CopyResult>("results_copy", { view, filter, what, selection, asOf });
+export const savedFilterList = (view: View) => call<SavedFilter[]>("saved_filter_list", { view });
+export const savedFilterSave = (view: View, name: string, query: string) => call<SavedFilter>("saved_filter_save", { view, name, query });
+export const savedFilterDelete = (id: number) => call<void>("saved_filter_delete", { id });
+export const uiLayoutGet = (view: View) => call<ViewLayout>("ui_layout_get", { view });
+export const uiLayoutSet = (view: View, layout: ViewLayout) => call<ViewLayout>("ui_layout_set", { view, layout });

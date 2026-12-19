@@ -411,6 +411,14 @@ fn contains(s: &str) -> Value {
 const LATEST_DNS: &str = "d.subdomain_id = s.id AND d.last_seen_run = (SELECT MAX(x.last_seen_run) FROM dns_record x WHERE x.subdomain_id = s.id)";
 pub(crate) const LATEST_DONE: &str = "(SELECT MAX(r.id) FROM run r WHERE r.state = 'completed')";
 
+/// True for a row first seen in the latest completed run (RES-07). `t` is the table alias that
+/// holds `first_seen_run`: `s` for a host, `h` for an HTTP response. The rows' "New" marker, the
+/// inspector and the `new:` filter all use this one rule. A run that is paused or interrupted is
+/// not completed yet, so its hosts become new only when it completes after Resume.
+pub(crate) fn is_new(t: &str) -> String {
+    format!("COALESCE({t}.first_seen_run = {LATEST_DONE}, 0)")
+}
+
 /// The SQL for one value of a term. Every value goes into `p`; the returned text is fixed per
 /// (view, field, kind of value).
 fn frag(view: View, field: Option<Field>, v: &Val, p: &mut Vec<Value>) -> String {
@@ -493,7 +501,7 @@ fn frag(view: View, field: Option<Field>, v: &Val, p: &mut Vec<Value>) -> String
         }
         (Some(Field::New), Val::Bool(b)) => {
             let t = if live { "h" } else { "s" };
-            let is_new = format!("COALESCE({t}.first_seen_run = {LATEST_DONE}, 0)");
+            let is_new = is_new(t);
             if *b { is_new } else { format!("NOT {is_new}") }
         }
         (Some(Field::Wildcard), Val::Bool(b)) => format!("s.wildcard = {}", *b as i32),

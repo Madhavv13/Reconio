@@ -15,4 +15,8 @@ pending: boolean,
 /**
  * The provider when the host points to a third party (SCOPE-11).
  */
-third_party: string | null, first_seen_at: number, last_seen_at: number, };
+third_party: string | null, first_seen_at: number, last_seen_at: number, 
+/**
+ * First seen in the latest completed run (RES-07).
+ */
+new: boolean, };

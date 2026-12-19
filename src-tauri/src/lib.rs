@@ -77,7 +77,13 @@ pub fn run() {
             commands::results::results_counts,
             commands::results::filter_parse,
             commands::results::results_host,
-            commands::results::results_open_url
+            commands::results::results_open_url,
+            commands::results::results_copy,
+            commands::results::saved_filter_list,
+            commands::results::saved_filter_save,
+            commands::results::saved_filter_delete,
+            commands::results::ui_layout_get,
+            commands::results::ui_layout_set
         ])
         .build(tauri::generate_context!())
         .expect("error while building Reconio")
