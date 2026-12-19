@@ -32,6 +32,8 @@ pub fn run_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileView>> {
 
 #[tauri::command]
 pub async fn run_start(app: AppHandle, state: State<'_, AppState>, profile: ProfileName) -> Result<RunView> {
+    // PRD 15.3: nothing runs until the Terms of Service and Acceptable Use Policy are accepted.
+    crate::terms::require(&state.store())?;
     let (engagement_id, folder) = state.writable_folder()?;
     let settings = state.store().settings()?;
     let req = StartRequest { engagement_id, folder, settings, profile, tools: None };
@@ -55,6 +57,7 @@ pub fn run_pause(state: State<'_, AppState>) -> Result<RunView> {
 /// RUN-06, RUN-07: Resume a paused or interrupted run. Only unfinished chunks run.
 #[tauri::command]
 pub async fn run_resume(app: AppHandle, state: State<'_, AppState>, run_id: i64) -> Result<RunView> {
+    crate::terms::require(&state.store())?;
     let (id, folder) = state.writable_folder()?;
     let settings = state.store().settings()?;
     state.runs.resume(id, folder, settings, None, run_id, Arc::new(WindowEvents(app))).await

@@ -120,6 +120,24 @@ fn hosts(c: &Connection) -> Vec<String> {
     st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
 }
 
+/// SET-04: a run cannot start with an empty resolver list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cannot_start_with_no_resolvers() {
+    let eng = engagement("acme.example", "");
+    let m = RunManager::new();
+    let mut s = settings();
+    s.resolvers.clear();
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: s, profile: ProfileName::Default, tools: Some(tools()) };
+    let e = m.start(req, Arc::new(Collect::default())).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RunBlocked);
+    assert!(e.message.contains("resolver"), "{}", e.message);
+    assert!(!m.is_active(&eng.id));
+    // Saved settings never reach a run in that state either: the store refuses to save them.
+    let mut empty = Settings::default();
+    empty.resolvers.clear();
+    assert!(Store::open(eng._dir.path()).unwrap().save_settings(empty).is_err());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn full_run_applies_every_scope_check() {
     let eng = engagement("acme.example\n*.acme.example", "*.legacy.acme.example\nstatus.acme.example");

@@ -23,6 +23,12 @@ pub enum ErrorCode {
     TooLarge,
     /// A run cannot start: scope check 1, the tool check, or a run already active (SCOPE-08).
     RunBlocked,
+    /// A network call was refused because its privacy switch is off (SET-08).
+    PrivacyOff,
+    /// A feature that this build does not have: no endpoint, key or service is set up for it.
+    NotConfigured,
+    /// The terms of use have not been accepted (PRD 15.3).
+    TermsNotAccepted,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

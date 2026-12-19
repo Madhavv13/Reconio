@@ -2,8 +2,12 @@
 
 use super::{AppState, Result, reveal};
 use crate::engagements::folder_size;
-use crate::keys::{self, KeyStatus};
+use crate::keys::{self, KeyStatus, KeyStorage};
+use crate::licenses::ToolLicense;
+use crate::privacy::{self, DestinationView};
+use crate::resolvers::{self, ResolverResult};
 use crate::settings::Settings;
+use crate::terms::{self, TermsView};
 use serde::Serialize;
 use tauri::State;
 use ts_rs::TS;
@@ -30,6 +34,51 @@ pub fn onboarding_done(state: State<'_, AppState>) -> Result<bool> {
 #[tauri::command]
 pub fn onboarding_complete(state: State<'_, AppState>) -> Result<()> {
     state.store().set_setting("onboarding_done", &crate::db::now().to_string())
+}
+
+/// PRD 15.3: the Terms of Service and Acceptable Use Policy, and whether this user must accept them.
+#[tauri::command]
+pub fn terms_get(state: State<'_, AppState>) -> TermsView {
+    terms::view(&state.store())
+}
+
+/// Records acceptance of the version the user was shown.
+#[tauri::command]
+pub fn terms_accept(state: State<'_, AppState>, version: String) -> Result<TermsView> {
+    crate::limits::text_chars("The version", &version, 64)?;
+    terms::accept(&state.store(), &version)
+}
+
+/// SET-08: every network destination other than recon traffic, built from one table in Rust, with
+/// the state each has under the saved switches.
+#[tauri::command]
+pub fn privacy_destinations(state: State<'_, AppState>) -> Result<Vec<DestinationView>> {
+    Ok(privacy::destinations(&state.store().settings()?.privacy))
+}
+
+/// SET-04: asks each resolver one DNS question, so Settings can drop the ones that do not answer.
+/// Runs only when the user presses Test resolvers.
+#[tauri::command]
+pub async fn resolvers_test(resolvers: Vec<String>) -> Result<Vec<ResolverResult>> {
+    resolvers::test(&resolvers).await
+}
+
+/// SET-09: the licenses of the bundled tools.
+#[tauri::command]
+pub fn licenses_list() -> Vec<ToolLicense> {
+    crate::licenses::all()
+}
+
+/// SET-01, SET-02: where keys are kept now, and whether session-only keys can be chosen.
+#[tauri::command]
+pub fn keys_storage() -> KeyStorage {
+    keys::storage()
+}
+
+/// SET-02: the user chose to keep keys in memory for this session because there is no keychain.
+#[tauri::command]
+pub fn keys_use_session_only() -> Result<KeyStorage> {
+    keys::use_session_only()
 }
 
 #[tauri::command]
