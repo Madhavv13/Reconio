@@ -16,8 +16,9 @@ import { DroppedScreen } from "./screens/dropped/Dropped";
 import { ThirdPartyScreen } from "./screens/third-party/ThirdParty";
 import { ResultsScreen } from "./screens/results/Results";
 import { ExportScreen } from "./screens/export/ExportScreen";
-import { asAppError, isActiveRun, onboardingDone, resultsCounts, type ExportPreset, type ResultCounts, type RunView, type View } from "./ipc";
+import { asAppError, isActiveRun, onboardingDone, resultsCounts, termsGet, type ExportPreset, type ResultCounts, type RunView, type TermsView, type View } from "./ipc";
 import { Onboarding } from "./screens/onboarding/Onboarding";
+import { Terms } from "./screens/terms/Terms";
 import { NewEngagement } from "./screens/engagement-new/NewEngagement";
 import { ScopeScreen } from "./screens/scope/ScopeScreen";
 import { EngagementSettings } from "./screens/engagement-settings/EngagementSettings";
@@ -62,6 +63,8 @@ function Shell() {
   const { view: run, startPicked, starting, pause, resume, stop } = useRun();
   const counts = useResultCounts(active?.engagement.id, run);
   const [onboarded, setOnboarded] = useState<boolean | null>(null);
+  // PRD 15.3: the terms must be accepted before onboarding or anything else, and again if they change.
+  const [terms, setTerms] = useState<TermsView | null>(null);
   // J1 step 5 and J2: the Pipeline screen, with Run full pipeline as its one primary action.
   const [screen, setScreen] = useState<ScreenId>("pipeline");
   // The run that Run details and Dropped by scope show; null means the latest.
@@ -174,12 +177,14 @@ function Shell() {
       },
     })),
   ];
+  const termsOk = terms !== null && !terms.needs_acceptance;
   // The registry is rebuilt whenever anything the palette shows changes: labels, availability, reasons.
   const signature = JSON.stringify(goTo.map((c) => [c.id, c.label, c.enabled, c.why]));
-  useCommands(onboarded ? goTo : [], [onboarded, signature]);
+  useCommands(onboarded && termsOk ? goTo : [], [onboarded, termsOk, signature]);
 
   useEffect(() => {
     onboardingDone().then(setOnboarded);
+    termsGet().then(setTerms);
   }, []);
 
   // If the last engagement is gone (deleted), open the most recent remaining one.
@@ -187,7 +192,9 @@ function Shell() {
     if (loaded && !active && list && list.length > 0) open(list[0].id);
   }, [loaded, active, list, open]);
 
-  if (!loaded || onboarded === null) return null;
+  if (!loaded || onboarded === null || terms === null) return null;
+
+  if (terms.needs_acceptance) return <Terms view={terms} onAccepted={setTerms} />;
 
   // ONB-01: first launch shows Welcome → Tool check → API keys → First engagement.
   if (!onboarded) {

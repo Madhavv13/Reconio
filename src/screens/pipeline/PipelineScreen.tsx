@@ -9,6 +9,7 @@ import { fmt, fmtTime } from "../../ui/format";
 import { LogPanel } from "./LogPanel";
 import { Funnel, PROFILE_LABEL, STAGE_NAME, StageCard, fmtClock, fmtDur, funnelOf, stageOf, useNow } from "./parts";
 import { FailedChunkBanner, StateBanner, stoppedStage } from "./RunBanners";
+import { useTools } from "../settings/useTools";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
@@ -97,6 +98,9 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
   const [profiles, setProfiles] = useState<ProfileView[] | null>(null);
   const [scope, setScope] = useState<ScopeView | null>(null);
   const [scopeError, setScopeError] = useState<string | null>(null);
+  // ONB-02: the run button stays disabled until every tool passes the tool check.
+  const { failed: toolsFailed } = useTools();
+  const toolBlock = toolsFailed[0] ? (toolsFailed[0].problem ?? `${toolsFailed[0].tool} is not ready.`) : null;
 
   useEffect(() => {
     runProfiles().then(setProfiles).catch(() => {});
@@ -105,13 +109,13 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
 
   const blocked = !!scope?.block;
   // Ctrl+Enter and the palette's Run full pipeline start the same run through the shell's
-  // command (NAV-03); the button does it here.
+  // command (NAV-03); the button does it here. The core checks scope and the tools again.
   const go = () => {
-    if (!starting && !blocked && scope) void startPicked();
+    if (!starting && !blocked && scope && !toolBlock) void startPicked();
   };
 
   const p = profiles?.find((x) => x.name === profile);
-  const disabled = starting || blocked || !scope;
+  const disabled = starting || blocked || !scope || !!toolBlock;
   const shownError = error ?? scopeError;
   return (
     <Screen title="Pipeline" meta="Ready. No run is active in this engagement.">
@@ -166,6 +170,16 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
                     <div className="muted">{scope.block.message}</div>
                   </div>
                   <div className="callout-actions"><button type="button" className="btn btn-sm" onClick={onEditScope}>Edit scope</button></div>
+                </div>
+              )}
+              {toolBlock && !scope?.block && (
+                <div className="callout callout-err" role="alert">
+                  <span><AlertCircle {...ic} /></span>
+                  <div className="grow">
+                    <div className="callout-title">The run cannot start: the tool check failed</div>
+                    <div className="muted">{toolBlock}</div>
+                  </div>
+                  <div className="callout-actions"><button type="button" className="btn btn-sm" onClick={onCustomize}>Open Settings</button></div>
                 </div>
               )}
               {shownError && !scope?.block && (

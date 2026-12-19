@@ -1,11 +1,11 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Lock, Trash2 } from "lucide-react";
-import { keysDelete, keysList, keysSet, type AppError, type KeyStatus } from "../../ipc";
+import { keysDelete, keysList, keysSet, keysStorage, keysUseSessionOnly, type AppError, type KeyStatus, type KeyStorage } from "../../ipc";
 import { announce } from "../../ui/a11y";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
-function KeyRow({ k, onChange }: { k: KeyStatus; onChange: (k: KeyStatus) => void }) {
+function KeyRow({ k, onChange, disabled }: { k: KeyStatus; onChange: (k: KeyStatus) => void; disabled?: boolean }) {
   const [editing, setEditing] = useState(!k.masked);
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -75,13 +75,14 @@ function KeyRow({ k, onChange }: { k: KeyStatus; onChange: (k: KeyStatus) => voi
             aria-invalid={error ? true : undefined}
             aria-describedby={error ? errorId : undefined}
             value={value}
+            disabled={disabled}
             onChange={(e) => setValue(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && value && save()}
             autoComplete="off"
             spellCheck={false}
             style={{ width: 240, maxWidth: "100%", height: "var(--size-control-sm)" }}
           />
-          <button type="button" className="btn btn-sm" disabled={!value || busy} onClick={save}>
+          <button type="button" className="btn btn-sm" disabled={!value || busy || disabled} onClick={save}>
             Save<span className="sr-only"> {k.label} key</span>
           </button>
           {k.masked && (
@@ -112,23 +113,49 @@ function KeyRow({ k, onChange }: { k: KeyStatus; onChange: (k: KeyStatus) => voi
 // API keys for passive sources (SET-01), stored only in the OS keychain.
 export function ApiKeys() {
   const [keys, setKeys] = useState<KeyStatus[] | null>(null);
+  const [storage, setStorage] = useState<KeyStorage | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     keysList().then(setKeys).catch((e) => setError((e as AppError).message));
+    keysStorage().then(setStorage).catch(() => {});
   }, []);
+
+  // SET-02: with no keychain, session-only keys are offered, and only when the user asks for them.
+  const useSession = async () => {
+    try {
+      const next = await keysUseSessionOnly();
+      setStorage(next);
+      setError(null);
+      announce("Keys are now kept in memory for this session only.");
+      setKeys(await keysList());
+      // The button that was pressed is gone: continue at the first key field.
+      requestAnimationFrame(() => document.querySelector<HTMLInputElement>("input[aria-label$='API key']")?.focus());
+    } catch (e) {
+      setError((e as AppError).message);
+    }
+  };
+  const unavailable = storage?.kind === "unavailable";
 
   return (
     <>
       <div className="panel-body">
         {error ? (
           <div className="callout callout-warn" role="alert"><Lock {...ic} /><div>{error}</div></div>
+        ) : unavailable ? (
+          <div className="callout callout-warn" role="status">
+            <Lock {...ic} />
+            <div className="grow">{storage.message}</div>
+            {storage.can_use_session_only && (
+              <div className="callout-actions"><button type="button" className="btn btn-sm" onClick={useSession}>Keep keys for this session only</button></div>
+            )}
+          </div>
         ) : (
-          <div className="callout"><Lock {...ic} /><div>Keys are saved in Windows Credential Manager. They never reach the engagement database, logs, exports or crash reports.</div></div>
+          <div className="callout"><Lock {...ic} /><div>{storage?.message ?? "Keys are saved in the OS keychain. They never reach the engagement database, logs, exports or crash reports."}</div></div>
         )}
       </div>
       {keys?.map((k) => (
-        <KeyRow key={k.source} k={k} onChange={(n) => setKeys(keys.map((x) => (x.source === n.source ? n : x)))} />
+        <KeyRow key={k.source} k={k} disabled={unavailable} onChange={(n) => setKeys(keys.map((x) => (x.source === n.source ? n : x)))} />
       ))}
     </>
   );

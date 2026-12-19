@@ -9,16 +9,21 @@ pub mod engagements;
 pub mod error;
 pub mod export;
 pub mod keys;
+pub mod licenses;
 pub mod limits;
 pub mod pipeline;
+pub mod privacy;
 pub mod program;
+pub mod resolvers;
 pub mod results;
 pub mod scope;
 pub mod settings;
 pub mod supervisor;
+pub mod terms;
 pub mod tools;
+pub mod update;
 
-use commands::{AppState, engagement, run as run_cmd, scope as scope_cmd, settings as settings_cmd, tools as tool_cmd};
+use commands::{AppState, engagement, run as run_cmd, scope as scope_cmd, settings as settings_cmd, tools as tool_cmd, update as update_cmd};
 use std::sync::Mutex;
 use tauri::Manager;
 
@@ -32,12 +37,18 @@ pub fn run() {
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         // Only Rust opens the save dialog (export_write): no capability gives the webview the plugin.
         .plugin(tauri_plugin_dialog::init())
+        // Updates (UPD-01): groundwork, switched off. The plugin is registered so the Rust side can use
+        // it, but no endpoint or key is set (src/privacy.rs), the webview is granted none of its
+        // commands, and nothing connects until the founder sets both up and the user turns checks on.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let root = db::default_data_dir(app.path().data_dir()?);
             std::fs::create_dir_all(&root)?;
             crash::set_dir(&root);
             // The tools read config files from their home folder; give them an empty one (§9.3).
             supervisor::set_tool_home(&root.join("toolhome"));
+            // Tool packs are looked up in <app data>/tools before the bundled sidecar (UPD-06).
+            tools::set_data_dir(&root);
             // Keys from a run that was killed must not stay on disk (§15.1).
             pipeline::provider_config::clean_all(&root);
             // A database that cannot be opened or upgraded stops Reconio before any window shows, so
@@ -52,6 +63,10 @@ pub fn run() {
                 active = Some(edb);
             }
             app.manage(AppState { store: Mutex::new(store), active: Mutex::new(active), runs: pipeline::RunManager::new() });
+            app.manage(update_cmd::UpdaterState::default());
+            // UPD-01: on launch and every 24 hours. Each pass is refused before it connects while the
+            // switch is off or no update service is set up, which is the case in this build.
+            update_cmd::spawn_auto_check(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -78,6 +93,16 @@ pub fn run() {
             settings_cmd::keys_delete,
             settings_cmd::data_info,
             settings_cmd::data_folder_reveal,
+            settings_cmd::terms_get,
+            settings_cmd::terms_accept,
+            settings_cmd::privacy_destinations,
+            settings_cmd::resolvers_test,
+            settings_cmd::licenses_list,
+            settings_cmd::keys_storage,
+            settings_cmd::keys_use_session_only,
+            update_cmd::update_status,
+            update_cmd::update_check,
+            update_cmd::update_install,
             run_cmd::run_profiles,
             run_cmd::run_start,
             run_cmd::run_stop,

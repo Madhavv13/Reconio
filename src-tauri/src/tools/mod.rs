@@ -13,6 +13,8 @@ use ts_rs::TS;
 
 use crate::supervisor;
 
+pub mod pack;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
@@ -50,9 +52,65 @@ pub fn pinned(tool: Tool) -> Option<&'static Pinned> {
     PARSED.get_or_init(|| serde_json::from_str(MANIFEST).unwrap_or_default()).get(TARGET)?.get(tool.name())
 }
 
+/// Where a tool comes from (SET-03, PRD 9.6). The lookup order is tool pack, then custom, then bundled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ToolOrigin {
+    /// The sidecar that ships with Reconio.
+    Bundled,
+    /// A newer build from a signed tool pack under `<app data>/Reconio/tools/` (UPD-06).
+    ToolPack,
+    /// A binary the user chose (ONB-03). Not built yet; the label exists so it is never shown as verified.
+    Custom,
+}
+
+impl ToolOrigin {
+    /// The label in Settings → Tools.
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolOrigin::Bundled => "Bundled",
+            ToolOrigin::ToolPack => "Tool pack",
+            ToolOrigin::Custom => "Custom, not verified",
+        }
+    }
+}
+
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// The app data folder, where `tools/` (tool packs) lives. Set once at start-up.
+pub fn set_data_dir(root: &Path) {
+    let _ = DATA_DIR.set(root.to_path_buf());
+}
+
+/// A tool as it will be run: where it is, where it came from, and the version and SHA-256 it must have.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub path: PathBuf,
+    pub origin: ToolOrigin,
+    pub version: Option<String>,
+    pub sha256: Option<String>,
+}
+
+/// Looks `tool` up: a tool pack that passed every check (`pack::installed`) first, otherwise the
+/// bundled sidecar. In this build the pack key is empty, so the answer is always the sidecar.
+pub fn resolve(tool: Tool) -> Resolved {
+    if let Some(root) = DATA_DIR.get()
+        && let Some(v) = pack::installed(root, tool, crate::privacy::TOOLPACK_PUBKEY, env!("CARGO_PKG_VERSION"), TARGET)
+    {
+        return Resolved { path: v.path, origin: ToolOrigin::ToolPack, version: Some(v.version), sha256: Some(v.sha256) };
+    }
+    let pin = pinned(tool);
+    Resolved { path: bundled_path(tool), origin: ToolOrigin::Bundled, version: pin.map(|p| p.version.clone()), sha256: pin.map(|p| p.sha256.clone()) }
+}
+
+pub fn resolve_path(tool: Tool) -> PathBuf {
+    resolve(tool).path
+}
+
 /// Where the sidecar for `tool` is. Tauri copies `externalBin` entries next to the app
 /// executable with the target triple removed, both in `tauri dev` and in installed builds.
-pub fn resolve_path(tool: Tool) -> PathBuf {
+pub fn bundled_path(tool: Tool) -> PathBuf {
     let file = format!("{}{}", tool.name(), std::env::consts::EXE_SUFFIX);
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
         let beside = dir.join(&file);
@@ -82,6 +140,8 @@ pub struct ToolStatus {
     pub path: String,
     pub expected_version: Option<String>,
     pub detected_version: Option<String>,
+    /// Bundled, tool pack or custom (SET-03).
+    pub origin: ToolOrigin,
     pub state: ToolState,
     /// Cause and fix, in UI words. None when the state is ok.
     pub problem: Option<String>,
@@ -132,13 +192,14 @@ pub async fn detect_version(path: &Path) -> Option<String> {
 
 /// The tool check for one tool (ONB-02): present, checksum, version.
 pub async fn check(tool: Tool) -> ToolStatus {
-    let path = resolve_path(tool);
-    let pin = pinned(tool);
+    let Resolved { path, origin, version, sha256 } = resolve(tool);
+    let pin = version.zip(sha256).map(|(version, sha256)| Pinned { version, sha256 });
     let mut status = ToolStatus {
         tool,
         path: path.display().to_string(),
-        expected_version: pin.map(|p| p.version.clone()),
+        expected_version: pin.as_ref().map(|p| p.version.clone()),
         detected_version: None,
+        origin,
         state: ToolState::Ok,
         problem: None,
     };

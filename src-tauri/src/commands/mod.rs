@@ -10,6 +10,7 @@ pub mod scope;
 pub mod settings;
 pub mod thirdparty;
 pub mod tools;
+pub mod update;
 
 use crate::engagements::{EngagementDb, Store};
 use crate::error::{AppError, AppResult, ErrorCode};

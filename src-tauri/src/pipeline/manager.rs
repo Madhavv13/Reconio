@@ -176,6 +176,11 @@ impl RunManager {
         if self.is_active(&engagement_id) {
             return Err(blocked("A run is already active in this engagement. Stop it before starting another."));
         }
+        // SET-04: a run cannot start with an empty resolver list. Saved settings are validated, so this
+        // only guards a caller that built its own settings.
+        if settings.resolvers.is_empty() {
+            return Err(blocked("The resolver list is empty. Add at least one resolver in Settings → Resolvers."));
+        }
         self.recover_once(&engagement_id, &folder)?;
         self.limit.store(settings.performance.runs_at_once.max(1) as usize, Ordering::Relaxed);
         let db = RunDb::open(&folder)?;

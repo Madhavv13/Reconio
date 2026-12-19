@@ -1,7 +1,5 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { FolderOpen, Gauge, Info, Key, Keyboard, Lock, RefreshCw, Server, Wrench, Folder, type LucideIcon } from "lucide-react";
-import { getVersion } from "@tauri-apps/api/app";
-import icon from "../../assets/reconio-app-icon.svg";
 import { Screen } from "../../shell/Screen";
 import { asAppError, dataFolderReveal, dataInfo, settingsGet, settingsSet, type AppError, type DataInfo, type Settings as S } from "../../ipc";
 import { Segmented } from "../../ui/Segmented";
@@ -10,7 +8,11 @@ import { announce } from "../../ui/a11y";
 import { TableWrap } from "../../ui/TableWrap";
 import { ApiKeys } from "./ApiKeys";
 import { KeyboardSection } from "./KeyboardSection";
+import { Panel, SetRow } from "./panel";
 import { useTools } from "./useTools";
+import { ResolversSection } from "./Resolvers";
+import { PrivacySection, useDestinations } from "./Privacy";
+import { AboutSection } from "./About";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
@@ -28,7 +30,10 @@ export const SECTIONS: { id: Section; label: string; icon: LucideIcon }[] = [
   { id: "about", label: "About", icon: Info },
 ];
 
-const STATE_WORD = { ok: "Bundled, verified", missing: "Missing", tampered: "Does not match the build", version_mismatch: "Wrong version", unreadable: "Cannot be read" } as const;
+/** SET-03: where each tool comes from. A custom binary is never shown as verified. */
+const ORIGIN_WORD = { bundled: "Bundled", tool_pack: "Tool pack", custom: "Custom, not verified" } as const;
+
+const STATE_WORD = { ok: "Verified", missing: "Missing", tampered: "Does not match the build", version_mismatch: "Wrong version", unreadable: "Cannot be read" } as const;
 
 /** Id of the Settings error message; a field the core rejected points to it (3.3.1). */
 const ERROR_ID = "settings-error";
@@ -65,33 +70,16 @@ function NumberField({ label, value, min, max, width = 84, onCommit }: { label: 
   );
 }
 
-function Panel({ title, actions, children }: { title: string; actions?: ReactNode; children: ReactNode }) {
-  return (
-    <section className="panel">
-      <div className="panel-head"><h2 className="panel-title">{title}</h2><span className="spacer" />{actions}</div>
-      {children}
-    </section>
-  );
-}
-
-function SetRow({ title, hint, children }: { title: string; hint: string; children: ReactNode }) {
-  return (
-    <div className="set-row">
-      <div className="set-text"><span className="body-strong">{title}</span><span className="meta muted">{hint}</span></div>
-      {children}
-    </div>
-  );
-}
-
 function ToolsSection({ s, save }: { s: S; save: (n: S) => Promise<boolean> }) {
   const { status, checking, recheck } = useTools();
+  const dests = useDestinations(null);
   const set = (tool: keyof S["tools"], key: keyof S["tools"]["dnsx"], v: number) =>
     save({ ...s, tools: { ...s.tools, [tool]: { ...s.tools[tool], [key]: v } } });
   return (
     <Panel title="Tools" actions={<button type="button" className="btn btn-sm" onClick={() => !checking && recheck()} aria-disabled={checking || undefined}><RefreshCw {...ic} />{checking ? "Checking" : "Check tools"}</button>}>
       <TableWrap label="Tools">
       <table className="dt">
-        <thead><tr><th>Tool</th><th>Version</th><th>Binary</th><th>Threads</th><th>Rate limit /s</th><th>Timeout s</th></tr></thead>
+        <thead><tr><th>Tool</th><th>Version</th><th>Origin</th><th>Binary</th><th>Threads</th><th>Rate limit /s</th><th>Timeout s</th></tr></thead>
         <tbody>
           {(["subfinder", "dnsx", "httpx"] as const).map((tool) => {
             const st = status?.find((x) => x.tool === tool);
@@ -101,11 +89,15 @@ function ToolsSection({ s, save }: { s: S; save: (n: S) => Promise<boolean> }) {
               <tr key={tool}>
                 <td className="data">{tool}</td>
                 <td className="data">{st?.detected_version ?? "…"}</td>
+                <td>{st ? ORIGIN_WORD[st.origin] : "…"}</td>
                 <td>
                   {st ? (
-                    <span className="row" style={{ gap: 6 }} title={st.problem ?? st.path}>
-                      <span className={`shape ${st.state === "ok" ? "s2xx" : "s5xx"}`} />{STATE_WORD[st.state]}
-                    </span>
+                    <div className="stack" style={{ gap: 2 }}>
+                      <span className="row" style={{ gap: 6 }}>
+                        <span className={`shape ${st.state === "ok" ? "s2xx" : "s5xx"}`} />{STATE_WORD[st.state]}
+                      </span>
+                      <span className="data-sm faint" style={{ wordBreak: "break-all" }}>{st.path}</span>
+                    </div>
                   ) : "Checking"}
                 </td>
                 <td><NumberField label={`${tool} threads`} value={lim.threads} min={1} max={max[0]} onCommit={(v) => set(tool, "threads", v)} /></td>
@@ -120,22 +112,8 @@ function ToolsSection({ s, save }: { s: S; save: (n: S) => Promise<boolean> }) {
       <div className="panel-body stack">
         {status?.filter((x) => x.problem).map((x) => <span key={x.tool} className="field-error">{x.problem}</span>)}
         <p className="meta faint">Limits: subfinder 1 to 100 threads, 0 to 1,000 per second (0 means no limit). dnsx 1 to 500 threads and 1 to 5,000 per second. httpx 1 to 300 threads, 1 to 2,000 per second, 1 to 60 s timeout.</p>
-        <p className="meta faint">Reconio runs only the tools bundled with it, never ones on PATH, and every run disables the tools' own update checks.</p>
-      </div>
-    </Panel>
-  );
-}
-
-function ResolversSection({ s, save }: { s: S; save: (n: S) => Promise<boolean> }) {
-  const box = useRef<HTMLTextAreaElement>(null);
-  const [text, setText] = useState(s.resolvers.join("\n"));
-  useEffect(() => setText(s.resolvers.join("\n")), [s.resolvers]);
-  const dirty = text.trim() !== s.resolvers.join("\n");
-  return (
-    <Panel title="Resolvers" actions={<button type="button" className="btn btn-sm btn-primary" disabled={!dirty} onClick={async () => { if (await save({ ...s, resolvers: text.split(/[\n,]/) })) box.current?.focus(); }}>Save</button>}>
-      <div className="panel-body stack">
-        <textarea ref={box} className="textarea" rows={8} aria-label="Resolvers, one per line" spellCheck={false} value={text} onChange={(e) => setText(e.target.value)} />
-        <p className="meta faint">One IP address per line, optionally with a port. Runs use this saved list. A run cannot start with an empty list.</p>
+        <p className="meta faint">Reconio never runs tools from PATH, and every run disables the tools' own update checks. It looks for a signed tool pack first, then falls back to the tool bundled with it.</p>
+        {dests?.find((d) => d.id === "tool_pack")?.state === "not_set_up" && <p className="meta faint">Tool packs are not set up in this build. Reconio uses the bundled tools.</p>}
       </div>
     </Panel>
   );
@@ -196,67 +174,6 @@ function DataSection() {
   );
 }
 
-function PrivacySection({ s, save }: { s: S; save: (n: S) => Promise<boolean> }) {
-  const p = s.privacy;
-  const set = (patch: Partial<S["privacy"]>) => save({ ...s, privacy: { ...p, ...patch } });
-  return (
-    <Panel title="Privacy">
-      <SetRow title="Check for updates" hint="On launch and every 24 hours. Release notes are shown before anything installs.">
-        <input type="checkbox" className="switch" checked={p.check_for_updates} onChange={(e) => set({ check_for_updates: e.target.checked })} aria-label="Check for updates" />
-      </SetRow>
-      <SetRow title="Send crash reports" hint="Off by default. Reports never contain keys, hosts or results.">
-        <input type="checkbox" className="switch" checked={p.send_crash_reports} onChange={(e) => set({ send_crash_reports: e.target.checked })} aria-label="Send crash reports" />
-      </SetRow>
-      <SetRow title="Send anonymous usage statistics" hint="Off by default.">
-        <input type="checkbox" className="switch" checked={p.send_usage_statistics} onChange={(e) => set({ send_usage_statistics: e.target.checked })} aria-label="Send anonymous usage statistics" />
-      </SetRow>
-      <div className="panel-body stack" style={{ borderTop: "1px solid var(--line-1)" }}>
-        <span className="section">Network destinations other than recon traffic</span>
-        <TableWrap label="Network destinations">
-        <table className="dt compact">
-          <thead><tr><th>Destination</th><th>Why</th><th>When</th></tr></thead>
-          <tbody>
-            <tr><td>Passive sources you enable in subfinder</td><td>They receive the root domains being enumerated</td><td>During runs</td></tr>
-          </tbody>
-        </table>
-        </TableWrap>
-        <p className="meta faint">This build contacts no update or crash-report server. The switches above take effect when those services ship.</p>
-      </div>
-    </Panel>
-  );
-}
-
-function AboutSection() {
-  const [version, setVersion] = useState("");
-  const { status } = useTools();
-  useEffect(() => {
-    getVersion().then(setVersion);
-  }, []);
-  return (
-    <section className="panel">
-      <div className="panel-body stack" style={{ justifyItems: "start", gap: "var(--space-4)", padding: "var(--space-6)" }}>
-        <div className="about-head">
-          <img className="app-icon" src={icon} alt="" width={64} height={64} />
-          <div className="stack" style={{ gap: 6 }}>
-            <span className="wordmark wordmark-lg">Reconio</span>
-            <span className="meta muted">Recon for authorized engagements</span>
-          </div>
-        </div>
-        <dl className="kv">
-          <dt>Version</dt><dd>{version}</dd>
-          {(["subfinder", "dnsx", "httpx"] as const).map((t) => (
-            <Fragment key={t}>
-              <dt>{t}</dt>
-              <dd>{status?.find((x) => x.tool === t)?.detected_version ?? "…"}, MIT</dd>
-            </Fragment>
-          ))}
-        </dl>
-        <p className="meta faint">subfinder, dnsx and httpx are made by ProjectDiscovery and shipped unmodified under the MIT license.</p>
-      </div>
-    </section>
-  );
-}
-
 // Settings (SET-01 to SET-09; mockup settings.html).
 /** `start` is the section the palette asked for; the shell remounts Settings for each request. */
 export function Settings({ start }: { start?: SettingsSection }) {
@@ -309,7 +226,7 @@ export function Settings({ start }: { start?: SettingsSection }) {
             {section === "data" && <DataSection />}
             {s && section === "privacy" && <PrivacySection s={s} save={save} />}
             {section === "keyboard" && <KeyboardSection />}
-            {section === "about" && <AboutSection />}
+            {s && section === "about" && <AboutSection s={s} save={save} />}
           </div>
         </div>
       </div>

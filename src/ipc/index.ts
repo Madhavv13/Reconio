@@ -83,6 +83,36 @@ export const keysList = () => call<KeyStatus[]>("keys_list");
 export const keysSet = (source: string, value: string) => call<KeyStatus>("keys_set", { source, value });
 export const keysDelete = (source: string) => call<void>("keys_delete", { source });
 export const dataInfo = () => call<DataInfo>("data_info");
+
+// ---------- terms, privacy, updates, resolvers, licenses (PRD 15.3, SET-02, SET-04, SET-08, SET-09, UPD) ----------
+import type { TermsView } from "./bindings/TermsView";
+import type { DestinationView } from "./bindings/DestinationView";
+import type { KeyStorage } from "./bindings/KeyStorage";
+import type { ResolverResult } from "./bindings/ResolverResult";
+import type { ToolLicense } from "./bindings/ToolLicense";
+import type { UpdateStatus } from "./bindings/UpdateStatus";
+export type { TermsView, DestinationView, KeyStorage, ResolverResult, ToolLicense, UpdateStatus };
+export type { DestState } from "./bindings/DestState";
+export type { StorageKind } from "./bindings/StorageKind";
+export type { UpdateState } from "./bindings/UpdateState";
+export type { ToolOrigin } from "./bindings/ToolOrigin";
+
+/** The terms to accept, and whether this user must accept them now (first launch, or a new version). */
+export const termsGet = () => call<TermsView>("terms_get");
+export const termsAccept = (version: string) => call<TermsView>("terms_accept", { version });
+/** SET-08: every network destination other than recon traffic, from one table in Rust. */
+export const privacyDestinations = () => call<DestinationView[]>("privacy_destinations");
+/** SET-04: one DNS question to each resolver; the result keeps the order given. */
+export const resolversTest = (resolvers: string[]) => call<ResolverResult[]>("resolvers_test", { resolvers });
+/** SET-09: the MIT license texts of the bundled tools. */
+export const licensesList = () => call<ToolLicense[]>("licenses_list");
+/** SET-01, SET-02: where keys are kept, and whether session-only keys can be chosen. */
+export const keysStorage = () => call<KeyStorage>("keys_storage");
+export const keysUseSessionOnly = () => call<KeyStorage>("keys_use_session_only");
+/** UPD-01: nothing here is set up in this build; the status says so. */
+export const updateStatus = () => call<UpdateStatus>("update_status");
+export const updateCheck = () => call<UpdateStatus>("update_check");
+export const updateInstall = () => call<void>("update_install");
 /** Shows the data folder in the file manager. Rust picks the path; the webview cannot name one. */
 export const dataFolderReveal = () => call<void>("data_folder_reveal");
 
