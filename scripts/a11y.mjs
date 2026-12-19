@@ -81,6 +81,73 @@ async function expect(where, cond, what) {
   if (!(await cond)) fail(where, what);
 }
 
+// ---------- keyboard helpers (NAV-02, NAV-03) ----------
+
+const paletteDialog = (page) => page.getByRole("dialog", { name: "Command palette" });
+const paletteField = (page) => page.getByRole("combobox", { name: "Command" });
+/** The text of the option the palette field points at, and whether it is marked selected. */
+const activeOption = (page) =>
+  page.evaluate(() => {
+    const c = document.querySelector('[role="combobox"]');
+    const o = c && document.getElementById(c.getAttribute("aria-activedescendant") ?? "");
+    return o ? { text: (o.textContent ?? "").replace(/\s+/g, " ").trim(), selected: o.getAttribute("aria-selected") === "true", disabled: o.getAttribute("aria-disabled") === "true" } : null;
+  });
+/** Opens the palette with Ctrl+K and returns how long it took, from the key to the first frame (the page's own marks). */
+async function openPalette(page) {
+  await page.evaluate(() => performance.clearMeasures("palette-open"));
+  await page.keyboard.press("Control+K");
+  await paletteDialog(page).waitFor();
+  await page.waitForFunction(() => performance.getEntriesByName("palette-open").length > 0, null, { timeout: 2000 }).catch(() => {});
+  return page.evaluate(() => performance.getEntriesByName("palette-open").at(-1)?.duration ?? null);
+}
+/** Waits for the announcer to say something that matches. */
+const announced = (page, re) =>
+  page.waitForFunction((src) => new RegExp(src).test(document.querySelector("#announcer")?.textContent ?? ""), re.source, { timeout: 3000 }).then(() => true, () => false);
+/** The labels of every option in the palette, in order. */
+const optionLabels = (page) => page.locator('[role="option"]').evaluateAll((els) => els.map((e) => (e.textContent ?? "").replace(/\s+/g, " ").trim()));
+
+/** What the focused control is called, and whether it shows a focus ring: its own outline, or
+ *  a ring on the field or control that wraps it (the kit draws one on .search and .seg). */
+const focusInfo = (page) =>
+  page.evaluate(async () => {
+    const el = document.activeElement;
+    if (!el || el === document.body) return { body: true, name: "the page body", ring: false };
+    // The kit eases the focus styles in: read them once the transition has finished.
+    getComputedStyle(el).borderTopColor;
+    await Promise.all(el.getAnimations().map((a) => a.finished.catch(() => {})));
+    const name = (el.getAttribute("aria-label") || el.labels?.[0]?.textContent || el.textContent || el.getAttribute("placeholder") || el.tagName).replace(/\s+/g, " ").trim().slice(0, 80);
+    const outlined = (e) => { const c = getComputedStyle(e); return c.outlineStyle !== "none" && parseFloat(c.outlineWidth) > 0; };
+    // A screen title takes focus when a screen opens; it is not a control and has no ring by design.
+    // Text fields have no outline in the kit: focus turns the border accent and adds a glow (components.css).
+    const probe = document.body.appendChild(document.createElement("i"));
+    probe.style.color = "var(--accent)";
+    const accent = getComputedStyle(probe).color;
+    probe.remove();
+    const field = el.matches(".input, .select, .textarea") && getComputedStyle(el).borderTopColor === accent && getComputedStyle(el).boxShadow !== "none";
+    let ring = el.hasAttribute("data-screen-title") || field || el.matches(":focus-visible") && outlined(el);
+    if (!ring) for (let p = el.parentElement, i = 0; p && i < 3; p = p.parentElement, i++) if (p.matches(".search, .seg, .check-row, label") && p.matches(":focus-within") && (outlined(p) || getComputedStyle(p).boxShadow !== "none")) ring = true;
+    return { body: false, name, ring, tag: el.tagName.toLowerCase(), row: el.getAttribute("aria-rowindex"), cls: el.className?.toString?.() ?? "" };
+  });
+
+/** Tab (or Shift+Tab) until the focused control's name matches `re`, checking that every stop
+ *  shows a focus ring and focus never falls to the page body. Returns false if not reached. */
+async function tabTo(page, where, re, { max = 120, back = false, tag } = {}) {
+  for (let i = 0; i <= max; i++) {
+    const f = await focusInfo(page);
+    if (!f.body && re.test(f.name) && (!tag || f.tag === tag)) return true;
+    await page.keyboard.press(back ? "Shift+Tab" : "Tab");
+    const g = await focusInfo(page);
+    if (!g.body && !g.ring) fail(where, `no visible focus ring on "${g.name}" (${g.tag}.${g.cls.split(" ")[0]})`);
+  }
+  fail(where, `Tab never reached ${re} in ${max} presses`);
+  return false;
+}
+/** Tab to a control and press a key on it (Enter by default). */
+async function keyOn(page, where, re, key = "Enter", opts) {
+  if (await tabTo(page, where, re, opts)) await page.keyboard.press(key);
+}
+const rowFocused = (page) => focusMoves(page, () => document.activeElement?.tagName === "TR" && document.activeElement.hasAttribute("aria-rowindex"));
+
 // ---------- scenarios ----------
 
 const scenarios = [
@@ -851,6 +918,472 @@ const scenarios = [
       await scan(page, vp, "program-caps-details");
     },
   },
+
+  {
+    // NAV-02: the command palette, from opening to running a command, by keyboard.
+    name: "palette",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} palette`;
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      // The sidebar button opens it too, and names its shortcut.
+      await expect(w, page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Command palette/ }).getAttribute("aria-keyshortcuts").then((v) => /Control\+K/.test(v ?? "")), "the sidebar's Command palette button does not name its shortcut");
+
+      // NAV-02: opens in under 100 ms, with focus in the field. The first open is the cold one; the
+      // median of three keeps one slow frame on a busy machine from failing the check.
+      const times = [await openPalette(page)];
+      for (let i = 0; i < 2; i++) {
+        await page.keyboard.press("Escape");
+        await paletteDialog(page).waitFor({ state: "detached" });
+        times.push(await openPalette(page));
+      }
+      const ms = [...times].sort((a, b) => a - b)[1];
+      await expect(w, Promise.resolve(ms !== null && ms < 100), `the palette took ${times.map((t) => `${t?.toFixed(0)} ms`).join(", ")} to open (median over 100 ms)`);
+      await expect(w, activeIs(page, () => document.activeElement?.getAttribute("role") === "combobox"), "focus is not in the palette field");
+      await expect(w, page.getByRole("combobox", { name: "Command" }).getAttribute("aria-expanded").then((v) => v === "true"), "the combobox is not expanded");
+      const labels = await optionLabels(page);
+      const has = (t) => labels.some((l) => l.startsWith(t));
+      for (const t of ["Open globex.example", "New engagement", "Run full pipeline", "Pause run", "Stop run", "Live hosts", "Resolved", "Subdomains", "Dropped by scope", "Scope", "Export URL list", "Export Nuclei-ready URL list", "Open settings", "API keys", "Keyboard"]) {
+        await expect(w, Promise.resolve(has(t)), `the palette does not list "${t}"`);
+      }
+      await expect(w, Promise.resolve(!has("Open acme.example")), "the palette offers to open the engagement that is already open");
+      // Items that cannot run say why and are marked disabled; the ones that can run are not.
+      await expect(w, page.getByRole("option", { name: /^Pause run/ }).getAttribute("aria-disabled").then((v) => v === "true"), "Pause run is not marked disabled with no run");
+      await expect(w, page.getByRole("option", { name: /^Pause run/ }).textContent().then((t) => /No run is active/.test(t ?? "")), "Pause run does not say why it is unavailable");
+      await expect(w, page.getByRole("option", { name: /^Run full pipeline/ }).getAttribute("aria-disabled").then((v) => v === null), "Run full pipeline is disabled although it can start");
+      // Each group has its heading, and each shortcut shows beside its item.
+      for (const g of ["Engagements", "Run", "Go to", "Export", "Settings"]) await page.getByRole("group", { name: g, exact: true }).waitFor();
+      await expect(w, page.getByRole("option", { name: /^Live hosts/ }).textContent().then((t) => /G\s*L/.test(t ?? "")), "Live hosts does not show G L");
+      await expect(w, page.getByRole("option", { name: /^Run full pipeline/ }).textContent().then((t) => /Ctrl\s*Enter/.test(t ?? "")), "Run full pipeline does not show Ctrl Enter");
+      await scan(page, vp, "palette-open");
+
+      // Up, Down, Home and End move the highlight; the field keeps focus; aria-activedescendant follows.
+      const first = await activeOption(page);
+      await expect(w, Promise.resolve(first?.selected && first.text.startsWith("Open globex.example")), `the first option is not highlighted (${first?.text})`);
+      await page.keyboard.press("ArrowDown");
+      const second = await activeOption(page);
+      await expect(w, Promise.resolve(second?.selected && second.text.startsWith("New engagement")), `ArrowDown did not move to the next option (${second?.text})`);
+      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("End");
+      const last = await activeOption(page);
+      await expect(w, Promise.resolve(last?.selected && last.text.startsWith(labels.at(-1)?.slice(0, 8) ?? "?")), `End did not move to the last option (${last?.text}, expected ${labels.at(-1)})`);
+      await page.keyboard.press("Home");
+      await expect(w, activeOption(page).then((o) => o?.text.startsWith("Open globex.example")), "Home did not move to the first option");
+      await expect(w, activeIs(page, () => document.activeElement?.getAttribute("role") === "combobox"), "focus left the field while moving");
+
+      // Fuzzy: letters in order, ranked; the matched letters are marked.
+      await page.keyboard.type("lvh");
+      await expect(w, activeOption(page).then((o) => o?.text.startsWith("Live hosts")), "typing lvh does not put Live hosts first");
+      await expect(w, page.getByRole("option", { name: /^Live hosts/ }).locator("mark").allTextContents().then((m) => m.join("") === "Lvh" || m.join("").toLowerCase() === "lvh"), "the matched letters of Live hosts are not marked");
+      await paletteField(page).fill("scope");
+      await expect(w, activeOption(page).then((o) => o?.text.startsWith("Scope")), "the prefix match Scope is not first for \"scope\"");
+      await paletteField(page).fill("nuclei");
+      await expect(w, activeOption(page).then((o) => o?.text.startsWith("Export Nuclei-ready URL list")), "a keyword/label match for nuclei is not first");
+      await paletteField(page).fill("zzzqq");
+      await page.getByText("No commands match").waitFor();
+      await expect(w, announced(page, /No commands match/), "no results was not announced");
+      await scan(page, vp, "palette-empty");
+      await paletteField(page).fill("pause");
+      await expect(w, activeOption(page).then((o) => o?.disabled && /No run is active/.test(o.text)), "a disabled match is not marked and explained");
+      // Enter on an unavailable command explains and keeps the palette open.
+      await page.keyboard.press("Enter");
+      await expect(w, announced(page, /Pause run is unavailable/), "Enter on a disabled item did not say it is unavailable");
+      await expect(w, paletteDialog(page).isVisible(), "the palette closed on a disabled item");
+      await scan(page, vp, "palette-disabled");
+
+      // Esc closes it and focus goes back to where it was; Ctrl+K toggles.
+      await page.keyboard.press("Escape");
+      await paletteDialog(page).waitFor({ state: "detached" });
+      await expect(w, focusMoves(page, () => document.activeElement?.hasAttribute("data-screen-title")), "Esc did not return focus to the screen title");
+      await openPalette(page);
+      await page.keyboard.press("Control+K");
+      await paletteDialog(page).waitFor({ state: "detached" });
+      await expect(w, focusMoves(page, () => document.activeElement?.hasAttribute("data-screen-title")), "Ctrl+K did not close the palette and return focus");
+
+      // Enter runs the highlighted command: go to Scope, and focus lands on the new screen.
+      await openPalette(page);
+      await page.keyboard.type("scope");
+      await page.keyboard.press("Enter");
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await paletteDialog(page).waitFor({ state: "detached" });
+      await expect(w, focusMoves(page, () => document.activeElement?.hasAttribute("data-screen-title") && document.activeElement.textContent === "Scope"), "focus is not on the Scope title after Go to Scope");
+
+      // From a field: Ctrl+K works while typing, and Esc gives the field back.
+      await page.getByRole("button", { name: "Add rule" }).focus();
+      await page.keyboard.press("Enter");
+      await page.getByRole("dialog", { name: "Add rule" }).waitFor();
+      await page.keyboard.press("Control+K");
+      await expect(w, paletteDialog(page).count().then((n) => n === 0), "the palette opened over a dialog");
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog", { name: "Add rule" }).waitFor({ state: "detached" });
+
+      // Switching engagement from the palette.
+      await openPalette(page);
+      await page.keyboard.type("globex");
+      await page.keyboard.press("Enter");
+      await expect(w, page.locator(".switcher").textContent().then((t) => /globex\.example/.test(t ?? "")), "Open globex.example did not switch the engagement");
+      await expect(w, announced(page, /Opened globex\.example/), "the switch was not announced");
+      await openPalette(page);
+      await expect(w, optionLabels(page).then((l) => l.some((x) => x.startsWith("Open acme.example")) && !l.some((x) => x.startsWith("Open globex.example"))), "the palette does not list the other engagement after switching");
+      await page.keyboard.press("Escape");
+
+      // A Settings section opens straight on that section.
+      await openPalette(page);
+      await page.keyboard.type("resolvers");
+      await page.keyboard.press("Enter");
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.getByRole("heading", { level: 2, name: "Resolvers" }).waitFor();
+    },
+  },
+  {
+    // NAV-02: the Run group follows the run's state, and Stop asks first.
+    name: "palette-run",
+    state: "seeded",
+    query: "&run=none",
+    async run(page, vp) {
+      const w = `${vp.label} palette run`;
+      await page.getByText("No runs yet").waitFor();
+      // Run full pipeline from the palette, from a screen that is not Pipeline.
+      await page.keyboard.press("g");
+      await page.keyboard.press("p");
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await openPalette(page);
+      await page.keyboard.type("run full");
+      await page.keyboard.press("Enter");
+      await page.getByRole("region", { name: "Pipeline" }).waitFor();
+      await expect(w, announced(page, /Run 4 started/), "starting the run was not announced");
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after starting from the palette");
+      // With a run going, starting another is unavailable and says so.
+      await openPalette(page);
+      await page.keyboard.type("run full");
+      await expect(w, activeOption(page).then((o) => o?.disabled && /already active/.test(o.text)), "Run full pipeline is available while a run is active");
+      await page.keyboard.press("Escape");
+      // Ctrl+Enter does nothing now either.
+      await page.keyboard.press("Control+Enter");
+      await page.waitForTimeout(150);
+      await expect(w, page.getByRole("alert").count().then((n) => n === 0), "Ctrl+Enter during a run raised an error");
+
+      // Pause, then Resume, from the palette.
+      await openPalette(page);
+      await page.keyboard.type("pause");
+      await page.keyboard.press("Enter");
+      await page.locator(".pipe-count").getByText(/Paused|Pausing/).waitFor();
+      await expect(w, announced(page, /Pausing run 4|Run 4 paused/), "pausing was not announced");
+      await scan(page, vp, "palette-paused");
+      await openPalette(page);
+      await page.keyboard.type("resume");
+      await expect(w, activeOption(page).then((o) => !o?.disabled), "Resume run is not available for a paused run");
+      await page.keyboard.press("Enter");
+      await page.locator(".pipe-count").getByText(/Paused|Pausing/).waitFor({ state: "detached" });
+
+      // Stop run opens the same confirmation as the Stop button; Keep running returns focus.
+      await openPalette(page);
+      await page.keyboard.type("stop");
+      await page.keyboard.press("Enter");
+      await page.getByRole("alertdialog", { name: "Stop run 4" }).waitFor();
+      await expect(w, activeIs(page, () => !!document.activeElement?.closest(".dialog")), "focus did not move into the Stop dialog");
+      await scan(page, vp, "palette-stop-dialog");
+      // Shortcuts stay off while a dialog is open.
+      await page.keyboard.press("Control+K");
+      await page.keyboard.press("g");
+      await page.keyboard.press("l");
+      await expect(w, page.getByRole("alertdialog", { name: "Stop run 4" }).isVisible(), "the Stop dialog closed on a shortcut");
+      await expect(w, paletteDialog(page).count().then((n) => n === 0), "the palette opened over the Stop dialog");
+      await page.keyboard.press("Escape");
+      await page.getByRole("alertdialog").waitFor({ state: "detached" });
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after closing the Stop dialog");
+      // The Stop dialog does not come back when the next run starts.
+      await openPalette(page);
+      await page.keyboard.type("stop");
+      await page.keyboard.press("Enter");
+      await page.getByRole("alertdialog", { name: "Stop run 4" }).getByRole("button", { name: "Stop run" }).click();
+      await page.locator(".pipe-count").getByText("Stopping").waitFor();
+    },
+  },
+  {
+    // NAV-03: every shortcut works, and none fires while typing.
+    name: "shortcuts",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} shortcuts`;
+      const h1 = (name) => page.getByRole("heading", { level: 1, name });
+      await h1("Pipeline").waitFor();
+      for (const [keys, name] of [["g l", "Live hosts"], ["g r", "Resolved"], ["g s", "Subdomains"], ["g d", "Dropped by scope"], ["g p", "Scope"]]) {
+        const [a, b] = keys.split(" ");
+        await page.keyboard.press(a);
+        await page.keyboard.press(b);
+        await h1(name).waitFor().catch(() => fail(w, `${keys.toUpperCase()} did not open ${name}`));
+        await expect(w, focusLost(page).then((x) => !x), `focus fell to the page body after ${keys.toUpperCase()}`);
+      }
+      await page.keyboard.press("Control+,");
+      await h1("Settings").waitFor().catch(() => fail(w, "Ctrl+, did not open Settings"));
+
+      // "/" focuses the filter on a results view, and only there.
+      await page.keyboard.press("g");
+      await page.keyboard.press("l");
+      await h1("Live hosts").waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      await page.locator("h1").focus();
+      await page.keyboard.press("/");
+      await expect(w, activeIs(page, () => document.activeElement?.id === "results-filter"), "/ did not focus the filter");
+      // Typing in the field is typing: G L, "/" and the other letters go into it.
+      await page.keyboard.type("g l/ p");
+      await expect(w, page.locator("#results-filter").inputValue().then((v) => v === "g l/ p"), "keys typed in the filter were taken as shortcuts or lost");
+      await h1("Live hosts").waitFor();
+      await page.keyboard.press("Control+A");
+      await page.keyboard.press("Delete");
+      // Ctrl+K works from inside the field, and Esc puts the cursor back in it.
+      await page.keyboard.press("Control+K");
+      await paletteDialog(page).waitFor();
+      await page.keyboard.press("Escape");
+      await expect(w, focusMoves(page, () => document.activeElement?.id === "results-filter"), "Esc did not return focus to the filter");
+      // On Scope there is no filter: "/" does nothing.
+      await page.keyboard.press("Escape");
+      await page.locator("h1").focus();
+      await page.keyboard.press("g");
+      await page.keyboard.press("p");
+      await h1("Scope").waitFor();
+      await page.keyboard.press("/");
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after / on Scope");
+      await expect(w, activeIs(page, () => document.activeElement?.id !== "results-filter"), "/ focused something on Scope");
+      // A text field on another screen takes G L as text too.
+      await page.getByLabel("Host, URL or IP to test").focus();
+      await page.keyboard.type("gl");
+      await expect(w, page.getByLabel("Host, URL or IP to test").inputValue().then((v) => v === "gl"), "G L in the scope test field was taken as a shortcut");
+      await h1("Scope").waitFor();
+      // Ctrl+Enter, which runs the pipeline, is also left alone while typing in a field.
+      await page.keyboard.press("Control+Enter");
+      await page.waitForTimeout(250);
+      await expect(w, page.getByRole("region", { name: "Pipeline" }).count().then((n) => n === 0), "Ctrl+Enter inside a text field started a run");
+      // A dialog keeps its keys: G L inside it does not leave the screen.
+      await page.getByRole("button", { name: "Add rule" }).focus();
+      await page.keyboard.press("Enter");
+      await page.getByRole("dialog", { name: "Add rule" }).waitFor();
+      await page.keyboard.press("g");
+      await page.keyboard.press("l");
+      await h1("Scope").waitFor();
+      await page.keyboard.press("Escape");
+      // Two keys must come together: a lone G then a late L does nothing.
+      await page.locator("h1").focus();
+      await page.keyboard.press("g");
+      await page.waitForTimeout(1400);
+      await page.keyboard.press("l");
+      await expect(w, h1("Scope").isVisible(), "G then L more than a second later still navigated");
+    },
+  },
+  {
+    // SET-06: Settings → Keyboard lists every shortcut and warns about conflicts.
+    name: "settings-keyboard",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} settings keyboard`;
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await page.keyboard.press("Control+,");
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await keyOn(page, w, /^Keyboard$/, "Enter");
+      await page.getByRole("heading", { level: 2, name: "Keyboard" }).waitFor();
+      await scan(page, vp, "settings-keyboard");
+      const rows = await page.locator('table[aria-label], .table-wrap table').first().evaluate((t) =>
+        [...t.querySelectorAll("tbody tr")].map((r) => [...r.children].map((c) => (c.textContent ?? "").replace(/\s+/g, " ").trim())));
+      const has = (action, keys) => rows.some((r) => r[0] === action && r[1].replace(/then|\s/g, "") === keys.replace(/\s/g, ""));
+      for (const [action, keys] of [["Command palette", "CtrlK"], ["Run full pipeline", "CtrlEnter"], ["Focus the filter", "/"], ["Go to Live hosts", "GL"], ["Go to Resolved", "GR"], ["Go to Subdomains", "GS"], ["Go to Dropped by scope", "GD"], ["Go to Scope", "GP"], ["Open settings", "Ctrl,"]]) {
+        await expect(w, Promise.resolve(has(action, keys)), `the list does not show ${action} with ${keys}`);
+      }
+      // The shipped set has no conflicts.
+      await expect(w, page.getByText("Shortcut conflict").count().then((n) => n === 0), "the shipped shortcuts conflict with each other");
+      const all = rows.filter((r) => r[1] && r[1] !== "Shortcut").map((r) => r[1]);
+      const keyed = all.slice(0, all.length - 4); // the last rows are the built-in keys of a control
+      await expect(w, Promise.resolve(new Set(keyed).size === keyed.length), `a shortcut is listed twice: ${keyed.join(", ")}`);
+    },
+  },
+
+  // NAV-03: the keyboard-only walkthrough of journeys J1 to J6 (PRD section 6). Nothing here
+  // clicks: every step is Tab, Shift+Tab, arrows, Enter, Space, a shortcut or the palette. Each
+  // Tab stop must show a focus ring (tabTo), and focus must never fall to the page body.
+  {
+    name: "keyboard-j1-first-run",
+    state: "fresh",
+    async run(page, vp) {
+      const w = `${vp.label} J1 by keyboard`;
+      await page.getByRole("button", { name: "Get started" }).waitFor();
+      await keyOn(page, w, /^Get started/, "Enter");
+      await page.getByText("3 of 3 tools ready").waitFor();
+      await keyOn(page, w, /^Continue/, "Enter");
+      await page.getByRole("heading", { name: "API keys for passive sources" }).waitFor();
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after the tool check");
+      await keyOn(page, w, /^Continue/, "Enter");
+      // Step 4: name, scope in two boxes, the authorization checkbox.
+      if (await tabTo(page, w, /^Name$/)) await page.keyboard.type("kb.example");
+      if (await tabTo(page, w, /^In scope/)) await page.keyboard.type("kb.example\n*.kb.example");
+      if (await tabTo(page, w, /^Out of scope/)) await page.keyboard.type("- *.legacy.kb.example");
+      await page.getByText("Exclude it too").waitFor().catch(() => {});
+      await keyOn(page, w, /authorized/, "Space");
+      await expect(w, page.getByRole("checkbox", { name: /I am authorized/ }).isChecked(), "Space did not tick the authorization checkbox");
+      await keyOn(page, w, /^Create engagement/, "Enter");
+      // Step 5: the Pipeline screen, with Run full pipeline as the one primary action.
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after creating the engagement");
+      await tabTo(page, w, /^Run full pipeline/, { tag: "button" });
+      await expect(w, activeIs(page, () => document.activeElement?.getAttribute("aria-keyshortcuts") === "Control+Enter"), "the primary button does not name its Ctrl+Enter shortcut");
+      await page.keyboard.press("Enter");
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after starting the first run");
+    },
+  },
+  {
+    name: "keyboard-j2-routine-run",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} J2 by keyboard`;
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      // Step 1: open an engagement from the switcher, with the arrow keys.
+      await keyOn(page, w, /switch engagement/, "ArrowDown");
+      await page.getByRole("menu").waitFor();
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Enter");
+      await expect(w, page.locator(".switcher").textContent().then((t) => /globex\.example/.test(t ?? "")), "the switcher did not open globex.example");
+      await expect(w, activeIs(page, () => document.activeElement?.classList.contains("switcher")), "focus did not return to the switcher");
+      // ... and back, from the palette.
+      await openPalette(page);
+      await page.keyboard.type("open acme");
+      await page.keyboard.press("Enter");
+      await expect(w, page.locator(".switcher").textContent().then((t) => /acme\.example/.test(t ?? "")), "the palette did not reopen acme.example");
+      // Step 2: pick a profile with Space, then press Run full pipeline.
+      await keyOn(page, w, /^Passive only/, "Space");
+      await expect(w, page.getByRole("button", { name: "Passive only" }).getAttribute("aria-pressed").then((v) => v === "true"), "Space did not pick Passive only");
+      await keyOn(page, w, /^Default/, "Enter");
+      await expect(w, page.getByRole("button", { name: "Default", exact: true }).getAttribute("aria-pressed").then((v) => v === "true"), "Enter did not pick Default");
+      await keyOn(page, w, /^Run full pipeline/, "Enter", { tag: "button" });
+      // Step 3: the run streams in; the pipeline bar is reachable and Live hosts opens with G L.
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await page.getByRole("region", { name: "Pipeline" }).waitFor();
+      await page.locator("h1").focus();
+      await page.keyboard.press("g");
+      await page.keyboard.press("l");
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      // Step 4: filter with "/", move to a row with Tab, open it with Enter, copy, close with Esc.
+      await page.keyboard.press("/");
+      await page.keyboard.type("status:2xx tech:nginx");
+      await page.keyboard.press("Enter");
+      await page.locator("header.bar .count").getByText(/ of /).waitFor();
+      await tabTo(page, w, /./, { tag: "tr" });
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Enter");
+      const sheet = page.getByRole("complementary", { name: "Inspector" });
+      await sheet.waitFor();
+      await expect(w, focusMoves(page, () => document.activeElement?.classList.contains("insp-title")), "Enter on a row did not move focus into the inspector");
+      await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+      await keyOn(page, w, /^Copy host/, "Enter");
+      await expect(w, announced(page, /Host copied/), "Copy host did not announce that it copied");
+      await page.keyboard.press("Escape");
+      await sheet.waitFor({ state: "detached" });
+      await expect(w, rowFocused(page), "Esc did not return focus to the row");
+      // The pipeline bar's buttons are in the Tab order, with names that say which run they act on.
+      await keyOn(page, w, /^Pause run 4/, "Enter");
+      await page.locator(".pipe-count").getByText(/Paused|Pausing/).waitFor();
+      await keyOn(page, w, /^Resume/, "Enter");
+      await page.locator(".pipe-count").getByText(/Paused|Pausing/).waitFor({ state: "detached" });
+      // keepFocus() moves focus in the next frame, so wait for it.
+      await expect(w, focusMoves(page, () => !!document.activeElement && document.activeElement !== document.body), "focus fell to the page body after Resume");
+    },
+  },
+  {
+    name: "keyboard-j3-interrupted",
+    state: "seeded",
+    query: "&run=interrupted",
+    async run(page, vp) {
+      const w = `${vp.label} J3 by keyboard`;
+      await page.getByRole("alertdialog", { name: "Run 4 was interrupted" }).waitFor();
+      await expect(w, activeIs(page, () => !!document.activeElement?.closest(".dialog")), "focus is not in the interrupted-run dialog");
+      // Resume continues from the last finished chunk; reach it with Tab alone.
+      await keyOn(page, w, /^Resume run/, "Enter");
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after Resume");
+    },
+  },
+  {
+    name: "keyboard-j4-return-visit",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} J4 by keyboard`;
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await page.keyboard.press("g");
+      await page.keyboard.press("l");
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      // Step 2: filter new:true with "/".
+      await page.keyboard.press("/");
+      await page.keyboard.type("new:true");
+      await page.keyboard.press("Enter");
+      await page.locator("header.bar .count").getByText(/ of /).waitFor();
+      // Step 3: export them as a URL list, from the palette; the Export screen takes the view's filter.
+      await openPalette(page);
+      await page.keyboard.type("export url");
+      await page.keyboard.press("Enter");
+      await page.getByRole("heading", { level: 1, name: "Export" }).waitFor();
+      await expect(w, page.getByRole("group", { name: "Filter" }).textContent().then((t) => /new:true/.test(t ?? "")), "the export does not use the filter set on Live hosts");
+      await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+      await keyOn(page, w, /^Copy$/, "Enter", { tag: "button" });
+      await expect(w, announced(page, /URLs? copied/), `Copy did not announce the URLs (heard "${await page.locator("#announcer").textContent()}")`);
+      await keyOn(page, w, /^Save file/, "Enter", { tag: "button" });
+      await expect(w, announced(page, /Saved [\d,]+ URLs? to/), "Save file did not announce the file");
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after Save");
+    },
+  },
+  {
+    name: "keyboard-j5-scope",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} J5 by keyboard`;
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await page.keyboard.press("g");
+      await page.keyboard.press("p");
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      // Step 2: add an out-of-scope rule from the keyboard.
+      await keyOn(page, w, /^Add rule/, "Enter", { tag: "button" });
+      await page.getByRole("dialog", { name: "Add rule" }).waitFor();
+      await expect(w, activeIs(page, () => document.activeElement?.id === "a-p"), "the Pattern field did not take focus when the dialog opened");
+      await page.keyboard.type("*.beta.acme.example");
+      await keyOn(page, w, /^Out of scope/, "Space");
+      await page.getByText("Detected kind: wildcard").waitFor();
+      await keyOn(page, w, /^Add rule$/, "Enter", { tag: "button" });
+      await page.getByRole("dialog", { name: "Add rule" }).waitFor({ state: "detached" });
+      await expect(w, announced(page, /rule added/), "adding the rule was not announced");
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after adding the rule");
+      await page.getByText("*.beta.acme.example").first().waitFor();
+      // Step 3: matching hosts appear under Dropped by scope.
+      await page.keyboard.press("g");
+      await page.keyboard.press("d");
+      await page.getByRole("heading", { level: 1, name: "Dropped by scope" }).waitFor();
+    },
+  },
+  {
+    name: "keyboard-j6-third-party",
+    state: "seeded",
+    query: "&run=running",
+    async run(page, vp) {
+      const w = `${vp.label} J6 by keyboard`;
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      // Step 3: the pipeline bar says "7 held, review"; Tab to it.
+      await keyOn(page, w, /^7 held, review/, "Enter", { tag: "button" });
+      await page.getByRole("heading", { level: 1, name: "Third-party hosts" }).waitFor();
+      // Step 4: Skip for a provider, Probe for one host, remember, apply.
+      await keyOn(page, w, /^Skip all 2/, "Enter", { tag: "button" });
+      const probe = page.getByRole("group", { name: "Decision for careers.acme.example" }).getByRole("button", { name: "Probe" });
+      await probe.focus();
+      await page.keyboard.press("Enter");
+      await expect(w, probe.getAttribute("aria-pressed").then((v) => v === "true"), "Enter did not choose Probe for the host");
+      await keyOn(page, w, /Remember for this engagement/, "Space");
+      await keyOn(page, w, /^Apply 3 decisions/, "Enter", { tag: "button" });
+      await page.getByText("4 hosts point to a third party").waitFor();
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after Apply");
+      // Step 5: a remembered decision can be forgotten from the keyboard too.
+      await keyOn(page, w, /^Forget Heroku/, "Enter", { tag: "button" });
+      await page.getByRole("button", { name: "Forget Heroku" }).waitFor({ state: "detached" });
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after Forget");
+    },
+  },
 ];
 
 // ---------- run ----------
@@ -885,7 +1418,7 @@ for (const vp of VIEWPORTS) {
     try {
       await s.run(page, vp);
     } catch (e) {
-      fail(`${vp.label} ${s.name}`, `scenario stopped: ${e.message.split("\n")[0]}`);
+      fail(`${vp.label} ${s.name}`, `scenario stopped: ${e.message.split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 3).join(" ")}`);
       await page.screenshot({ path: join(out, `${vp.label}-${s.name}-stopped.png`) }).catch(() => {});
     }
     await context.close();

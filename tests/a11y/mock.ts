@@ -445,6 +445,8 @@ function mockFilter(view: View, q: string): Term[] | FilterError {
   }
   return terms;
 }
+/** A host that first appeared in the last run: every fifth one. */
+const isNew = (id: number) => id % 5 === 0;
 function keeps(r: any, t: Term): boolean {
   const has = (s: string | null | undefined, v: string) => !!s && s.toLowerCase().includes(v);
   const any = t.vals.some((v) => {
@@ -461,7 +463,8 @@ function keeps(r: any, t: Term): boolean {
       case "wildcard": return String(!!r.wildcard) === v;
       case "thirdparty": return v === "true" ? !!r.third_party : v === "false" ? !r.third_party : has(r.third_party, v);
       case "cdn": return v === "true" ? !!r.cdn : v === "false" ? !r.cdn : has(r.cdn, v);
-      case "new": return v === "false";
+      // New in the last run: the same hosts the inspector marks New (hostDetail).
+      case "new": return String(isNew((r.subdomain_id ?? r.id) as number)) === v;
       default: return true;
     }
   });
@@ -529,7 +532,7 @@ function hostDetail(id: number) {
   const r = RES.resolved.find((x) => x.id === id);
   const target = r?.cname[r.cname.length - 1] ?? null;
   return {
-    id, host: s.host, sources: s.sources, resolved: s.resolved, wildcard: s.wildcard, pending: s.pending, new: id % 6 === 0,
+    id, host: s.host, sources: s.sources, resolved: s.resolved, wildcard: s.wildcard, pending: s.pending, new: isNew(id),
     a: r?.a ?? [], aaaa: r?.aaaa ?? [], cname: r?.cname ?? [],
     http: RES.live.filter((x) => x.subdomain_id === id).sort((x, y) => (x.url < y.url ? -1 : 1)),
     third_party: s.third_party
