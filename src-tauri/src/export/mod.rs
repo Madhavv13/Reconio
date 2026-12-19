@@ -208,7 +208,7 @@ pub fn clipboard(c: &Connection, spec: &Spec, ctx: &Context) -> AppResult<Text> 
 /// Writes an export and returns how many records it holds (EXP-01).
 pub fn write(c: &Connection, spec: &Spec, ctx: &Context, out: &mut dyn Write) -> AppResult<u32> {
     spec.check()?;
-    let exported_at = records::rfc3339(ctx.exported_at);
+    let exported_at = crate::time::rfc3339(ctx.exported_at);
     let meta = Meta {
         engagement: &ctx.engagement,
         view: spec.view_slug(),

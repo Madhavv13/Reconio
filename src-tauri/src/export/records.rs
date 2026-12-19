@@ -30,7 +30,7 @@ impl Cell {
         n.map_or(Cell::Null, Cell::Int)
     }
     fn time(secs: i64) -> Cell {
-        Cell::Text(rfc3339(secs))
+        Cell::Text(crate::time::rfc3339(secs))
     }
 }
 
@@ -129,21 +129,4 @@ pub fn canonical_url(url: &str) -> String {
         Some(host) if !host.is_empty() => format!("{scheme}://{host}{tail}"),
         _ => url.to_string(),
     }
-}
-
-/// A Unix time as `2026-11-14T14:44:02Z` (UTC).
-pub fn rfc3339(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    // Days since 1970-01-01 to a calendar date (Howard Hinnant's civil_from_days).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }

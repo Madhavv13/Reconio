@@ -366,12 +366,14 @@ fn csv_escapes_quotes_commas_and_line_breaks() {
     let c = &db.conn;
     c.execute("UPDATE http_service SET title = ?1 WHERE url = ?2", rusqlite::params!["He said \"hi\", then\r\nleft\nbye", A]).unwrap();
     let csv = out(c, View::Live, Preset::Csv, Format::Csv);
-    assert!(csv.contains("\"He said \"\"hi\"\", then\r\nleft\nbye\""), "{csv}");
-    // The quoted line breaks stay inside one record: the file parses back into 4 records of 13 fields.
+    // Quotes are doubled and the field is quoted. A line break inside a value becomes a space, so a
+    // record is always one line and the preview's line count is exact.
+    assert!(csv.contains("\"He said \"\"hi\"\", then left bye\""), "{csv}");
     let rows = parse_csv(&csv);
     assert_eq!(rows.len(), 4);
+    assert_eq!(csv.lines().count(), 4);
     assert!(rows.iter().all(|r| r.len() == 13), "{rows:?}");
-    assert_eq!(rows[2][3], "He said \"hi\", then\r\nleft\nbye");
+    assert_eq!(rows[2][3], "He said \"hi\", then left bye");
     // One line per row in a text file, whatever the value holds.
     c.execute("UPDATE http_service SET url = 'https://a.acme.example/\nx' WHERE url = ?1", [A]).unwrap();
     assert_eq!(out(c, View::Live, Preset::Urls, Format::Txt).lines().count(), 3);
@@ -411,8 +413,8 @@ fn csv_cells_that_start_like_formulas_are_made_text() {
         ("+1+1", "'+1+1"),
         ("-2+3", "'-2+3"),
         ("@SUM(A1)", "'@SUM(A1)"),
-        ("\tcmd", "'\tcmd"),
-        ("\rcmd", "\"'\rcmd\""),
+        ("\tcmd", "' cmd"),
+        ("\rcmd", "' cmd"),
         ("safe = fine", "safe = fine"),
         ("", ""),
     ];
@@ -434,8 +436,50 @@ fn markdown_cells_cannot_break_the_table_or_inject_html() {
     c.execute("UPDATE http_service SET title = ?1 WHERE url = ?2", rusqlite::params!["a | b\r\nc\\d <script>alert(1)</script>", A]).unwrap();
     let md = filtered(c, View::Live, "status:200", Preset::Csv, Format::Md);
     let row = md.lines().last().unwrap();
-    assert!(row.contains(r"| a \| b c\\d &lt;script&gt;alert(1)&lt;/script&gt; |"), "{row}");
+    assert!(row.contains(r"| a \| b c\\d &lt;script&gt;alert\(1\)&lt;/script&gt; |"), "{row}");
     assert_eq!(md.lines().count(), 3, "header, rule and one row");
+}
+
+/// A page title is written by whoever runs the target. In a rendered report it must stay text:
+/// no image, link, emphasis, heading, list, HTML, table break or line break.
+#[test]
+fn markdown_cells_stay_plain_text() {
+    use super::layout::md_cell as cell;
+    let hostile = [
+        "![x](https://attacker.example/p.png)",
+        "[click](javascript:alert(1))",
+        "**bold** _em_ `code` ~~gone~~ # not a heading",
+        "<img src=x onerror=alert(1)> &amp; &lt;",
+        "- item\n+ item\n= title\n=====",
+        "a | b\r\nc\u{2028}d\u{85}e\u{2029}f\u{1b}[31mred\u{7f}",
+        "$x$ ![y][ref]\n[ref]: https://attacker.example",
+    ];
+    for h in hostile {
+        let c = cell(h);
+        // Every markdown-significant character is escaped (or an entity), none is bare.
+        for (i, ch) in c.char_indices() {
+            if "[]()!*_`~#$|<>".contains(ch) {
+                assert!(c[..i].ends_with('\\') && !c[..i].ends_with("\\\\"), "{h:?} -> {c:?}: bare {ch:?}");
+            }
+        }
+        assert!(!c.contains(['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{1b}', '\u{7f}']), "{h:?} -> {c:?}");
+        assert!(!c.contains('&') || c.matches('&').count() == c.matches("&amp;").count() + c.matches("&lt;").count() + c.matches("&gt;").count(), "{c:?}");
+    }
+    assert_eq!(cell("![x](https://attacker.example/p.png)"), r"\!\[x\]\(https://attacker.example/p.png\)");
+    assert_eq!(cell("- a"), r"\- a");
+    assert_eq!(cell("a - b"), "a - b", "only a leading marker is escaped");
+    assert_eq!(cell("my_host.acme.example"), r"my\_host.acme.example");
+}
+
+#[test]
+fn text_lines_hold_no_control_characters() {
+    let (_d, db) = seeded();
+    let c = &db.conn;
+    c.execute("UPDATE http_service SET url = ?1 WHERE url = ?2", rusqlite::params!["https://a.acme.example/\u{1b}[2J\u{2028}x\u{85}y\u{7}", A]).unwrap();
+    let txt = out(c, View::Live, Preset::Urls, Format::Txt);
+    assert_eq!(txt.lines().count(), 3);
+    assert!(txt.contains("https://a.acme.example/[2J x y"), "{txt:?}");
+    assert!(!txt.contains(['\u{1b}', '\u{2028}', '\u{85}', '\u{7}']));
 }
 
 #[test]
@@ -463,7 +507,7 @@ fn urls_leave_out_the_default_port() {
 
 #[test]
 fn times_are_written_as_utc_dates() {
-    use records::rfc3339;
+    use crate::time::rfc3339;
     assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
     assert_eq!(rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
     assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z", "a leap day");

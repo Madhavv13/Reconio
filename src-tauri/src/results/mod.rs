@@ -643,7 +643,7 @@ pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
 pub fn service_url(c: &Connection, http_id: i64) -> AppResult<String> {
     let url: Option<String> = c.query_row("SELECT url FROM http_service WHERE id = ?1", [http_id], |r| r.get(0)).optional()?;
     let url = url.ok_or_else(|| AppError::new(ErrorCode::NotFound, "This URL is no longer in the engagement."))?;
-    if !crate::program::is_http_url(&url) {
+    if !crate::net::is_http_url(&url) {
         return Err(AppError::new(ErrorCode::Invalid, "Only http and https URLs can be opened in the browser."));
     }
     Ok(url)

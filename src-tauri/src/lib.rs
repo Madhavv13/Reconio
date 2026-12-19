@@ -11,6 +11,7 @@ pub mod export;
 pub mod keys;
 pub mod licenses;
 pub mod limits;
+pub mod net;
 pub mod pipeline;
 pub mod privacy;
 pub mod program;
@@ -20,6 +21,8 @@ pub mod scope;
 pub mod settings;
 pub mod supervisor;
 pub mod terms;
+pub mod text;
+pub mod time;
 pub mod tools;
 pub mod update;
 
