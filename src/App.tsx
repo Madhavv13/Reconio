@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
-import { Activity, Ban, Briefcase, Download, Globe, List, Network, Settings as SettingsIcon, Shield } from "lucide-react";
+import { Activity, AlertTriangle, Ban, Briefcase, Download, Globe, History, List, Network, Pause, Play, Plus, RotateCcw, Search, Settings as SettingsIcon, Shield, Square } from "lucide-react";
 import { Sidebar, type NavItem } from "./shell/Sidebar";
 import { Screen } from "./shell/Screen";
 import { ErrorBoundary } from "./shell/ErrorBoundary";
 import { EngagementProvider, useEngagement } from "./state/engagement";
 import { RunProvider, useRun } from "./state/run";
 import { CommandsProvider, useCommands, type Command } from "./state/commands";
-import { PipelineBar } from "./shell/PipelineBar";
+import { PipelineBar, type RunDialog } from "./shell/PipelineBar";
+import { CommandPalette } from "./shell/CommandPalette";
 import { IntegrityBanner } from "./shell/IntegrityBanner";
 import { PipelineScreen } from "./screens/pipeline/PipelineScreen";
 import { InterruptedDialog } from "./screens/pipeline/RunBanners";
@@ -15,13 +16,15 @@ import { DroppedScreen } from "./screens/dropped/Dropped";
 import { ThirdPartyScreen } from "./screens/third-party/ThirdParty";
 import { ResultsScreen } from "./screens/results/Results";
 import { ExportScreen } from "./screens/export/ExportScreen";
-import { isActiveRun, onboardingDone, resultsCounts, type ExportPreset, type ResultCounts, type RunView, type View } from "./ipc";
+import { asAppError, isActiveRun, onboardingDone, resultsCounts, type ExportPreset, type ResultCounts, type RunView, type View } from "./ipc";
 import { Onboarding } from "./screens/onboarding/Onboarding";
 import { NewEngagement } from "./screens/engagement-new/NewEngagement";
 import { ScopeScreen } from "./screens/scope/ScopeScreen";
 import { EngagementSettings } from "./screens/engagement-settings/EngagementSettings";
-import { Settings } from "./screens/settings/Settings";
+import { SECTIONS as SETTINGS_SECTIONS, Settings, type SettingsSection } from "./screens/settings/Settings";
+import { FILTER_INPUT_ID } from "./screens/results/FilterBar";
 import { fmt } from "./ui/format";
+import { announce } from "./ui/a11y";
 
 type ScreenId = "pipeline" | "run-details" | "third-party" | "subdomains" | "resolved" | "live" | "dropped" | "scope" | "export" | "engagement" | "settings" | "new";
 const RESULT_VIEWS: ScreenId[] = ["subdomains", "resolved", "live"];
@@ -56,7 +59,7 @@ function useResultCounts(engagementId: string | undefined, run: RunView | null):
 
 function Shell() {
   const { loaded, list, active, open } = useEngagement();
-  const { view: run } = useRun();
+  const { view: run, startPicked, starting, pause, resume, stop } = useRun();
   const counts = useResultCounts(active?.engagement.id, run);
   const [onboarded, setOnboarded] = useState<boolean | null>(null);
   // J1 step 5 and J2: the Pipeline screen, with Run full pipeline as its one primary action.
@@ -85,24 +88,100 @@ function Shell() {
   };
   const engagementId = active?.engagement.id;
   useEffect(() => setPickedRun(null), [engagementId]);
+  // Settings opens on the section the palette asked for; `n` remounts it for each request.
+  const [settingsStart, setSettingsStart] = useState<{ n: number; section?: SettingsSection }>({ n: 0 });
+  // NAV-02: the command palette, and the Stop or Discard dialog that the pipeline bar shows.
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [runDialog, setRunDialog] = useState<RunDialog>(null);
+  const openPalette = () => {
+    performance.mark("palette-open-start");
+    setPaletteOpen(true);
+  };
 
-  // NAV-02/NAV-03: moving between screens, from the palette or by shortcut (palette.html).
+  // NAV-02/NAV-03: everything the palette lists and every shortcut (palette.html, settings.html).
   const hasEngagement = !!active;
+  const noEngagement = !active && (list?.length ?? 0) === 0;
+  const current: ScreenId = noEngagement && screen !== "settings" ? "new" : screen;
+  const running = isActiveRun(run);
+  // The pipeline bar, which owns the Pause, Resume and Stop buttons, shows on every screen but New engagement.
+  const barShown = running && current !== "new";
+  useEffect(() => {
+    if (!barShown) setRunDialog(null);
+  }, [barShown]);
   const go = (id: ScreenId) => () => { setPickedRun(null); setProgramFocus(false); setScreen(id); };
+  const rid = run?.run_id;
+  const rstate = run?.state;
+  const runWhy = (...needs: [boolean, string][]) => needs.find(([bad]) => bad)?.[1];
+  const startWhy = runWhy(
+    [!hasEngagement, "Open an engagement first."],
+    [current === "new", "Finish or cancel the new engagement first."],
+    [running, `Run ${rid} is already ${rstate === "queued" ? "queued" : "active"}.`],
+    [starting, "A run is starting."],
+  );
+  const pauseWhy = runWhy([!barShown, "No run is active."], [rstate !== "running", `Run ${rid} is ${rstate}, so it cannot be paused now.`]);
+  const resumeWhy = runWhy([!barShown, "No run is active."], [rstate !== "paused" && rstate !== "interrupted", `Run ${rid} is ${rstate}. Only a paused or interrupted run can resume.`]);
+  const stopWhy = runWhy(
+    [!barShown, "No run is active."],
+    [rstate === "interrupted", `Run ${rid} was interrupted. Resume it, or use Discard the rest on the Pipeline screen.`],
+    [rstate === "stopping" || rstate === "pausing", `Run ${rid} is already ${rstate}.`],
+  );
+  const failed = (e: unknown) => announce(asAppError(e).message);
   const goTo: Command[] = [
-    { id: "go.live", group: "Go to", label: "Live hosts", keys: "G L", enabled: hasEngagement, run: go("live") },
-    { id: "go.resolved", group: "Go to", label: "Resolved", keys: "G R", enabled: hasEngagement, run: go("resolved") },
-    { id: "go.subdomains", group: "Go to", label: "Subdomains", keys: "G S", enabled: hasEngagement, run: go("subdomains") },
-    { id: "go.dropped", group: "Go to", label: "Dropped by scope", keys: "G D", enabled: hasEngagement, run: go("dropped") },
-    { id: "go.scope", group: "Go to", label: "Scope", keys: "G P", enabled: hasEngagement, run: go("scope") },
-    { id: "go.pipeline", group: "Go to", label: "Pipeline", enabled: hasEngagement, run: go("pipeline") },
-    { id: "export.urls", group: "Export", label: "Export URL list", keywords: "save copy live hosts txt", enabled: hasEngagement, run: () => openExport("urls") },
-    { id: "export.nuclei", group: "Export", label: "Export Nuclei-ready URL list", keywords: "save copy live hosts txt", enabled: hasEngagement, run: () => openExport("nuclei") },
-    { id: "go.engagement", group: "Go to", label: "Engagement settings", enabled: hasEngagement, run: go("engagement") },
-    { id: "settings.open", group: "Settings", label: "Open settings", keys: "Ctrl+,", run: go("settings") },
-    { id: "engagement.new", group: "Engagements", label: "New engagement", run: go("new") },
+    { id: "palette.open", group: "General", label: "Command palette", keys: "Ctrl+K", inPalette: false, run: openPalette },
+    ...(list ?? [])
+      .filter((x) => x.id !== engagementId)
+      .map((x): Command => ({
+        id: `engagement.open.${x.id}`, group: "Engagements", label: `Open ${x.name}`, keywords: `switch engagement ${x.client ?? ""}`, icon: Briefcase,
+        run: () => {
+          if (screen === "new") setScreen("pipeline");
+          open(x.id).then(() => announce(`Opened ${x.name}.`), failed);
+        },
+      })),
+    { id: "engagement.new", group: "Engagements", label: "New engagement", keywords: "create add", icon: Plus, run: go("new") },
+    { id: "run.start", group: "Run", label: "Run full pipeline", keywords: "start scan recon", keys: "Ctrl+Enter", typing: false, icon: Play, enabled: !startWhy, why: startWhy, run: () => void startPicked() },
+    {
+      id: "run.pause", group: "Run", label: "Pause run", keywords: "hold wait", icon: Pause, enabled: !pauseWhy, why: pauseWhy,
+      run: () => pause().then(() => announce(`Pausing run ${rid}. Unfinished chunks wait for Resume.`), failed),
+    },
+    { id: "run.resume", group: "Run", label: "Resume run", keywords: "continue", icon: RotateCcw, enabled: !resumeWhy, why: resumeWhy, run: () => resume().catch(failed) },
+    {
+      id: "run.stop", group: "Run", label: "Stop run", keywords: "cancel end discard queue", icon: Square, enabled: !stopWhy, why: stopWhy,
+      run: () => {
+        if (rstate === "queued") stop().then(() => announce(`Run ${rid} removed from the queue.`), failed);
+        else setRunDialog(rstate === "paused" ? "discard" : "stop");
+      },
+    },
+    { id: "run.details", group: "Run", label: "Open run details", keywords: "history exact arguments", icon: History, enabled: hasEngagement && !!run, run: go("run-details") },
+    { id: "run.third-party", group: "Run", label: "Review third-party hosts", keywords: "cname held", icon: AlertTriangle, enabled: hasEngagement, run: () => openThirdParty(false) },
+    { id: "go.live", group: "Go to", label: "Live hosts", icon: Globe, keys: "G L", enabled: hasEngagement, run: go("live") },
+    { id: "go.resolved", group: "Go to", label: "Resolved", icon: Network, keys: "G R", enabled: hasEngagement, run: go("resolved") },
+    { id: "go.subdomains", group: "Go to", label: "Subdomains", icon: List, keys: "G S", enabled: hasEngagement, run: go("subdomains") },
+    { id: "go.dropped", group: "Go to", label: "Dropped by scope", icon: Ban, keys: "G D", enabled: hasEngagement, run: go("dropped") },
+    { id: "go.scope", group: "Go to", label: "Scope", icon: Shield, keys: "G P", enabled: hasEngagement, run: go("scope") },
+    { id: "go.pipeline", group: "Go to", label: "Pipeline", icon: Activity, enabled: hasEngagement, run: go("pipeline") },
+    { id: "go.engagement", group: "Go to", label: "Engagement settings", icon: Briefcase, enabled: hasEngagement, run: go("engagement") },
+    {
+      id: "results.filter", group: "Results", label: "Focus the filter", keywords: "search query", keys: "/", icon: Search, enabled: RESULT_VIEWS.includes(current),
+      run: () => {
+        const el = document.getElementById(FILTER_INPUT_ID) as HTMLInputElement | null;
+        el?.focus();
+        el?.select();
+      },
+    },
+    { id: "export.urls", group: "Export", label: "Export URL list", keywords: "save copy live hosts txt", icon: Download, enabled: hasEngagement, run: () => openExport("urls") },
+    { id: "export.nuclei", group: "Export", label: "Export Nuclei-ready URL list", keywords: "save copy live hosts txt", icon: Download, enabled: hasEngagement, run: () => openExport("nuclei") },
+    { id: "settings.open", group: "Settings", label: "Open settings", icon: SettingsIcon, keys: "Ctrl+,", run: go("settings") },
+    ...SETTINGS_SECTIONS.map((x): Command => ({
+      id: `settings.${x.id}`, group: "Settings", label: x.label, keywords: "settings preferences", icon: x.icon,
+      run: () => {
+        setSettingsStart((s) => ({ n: s.n + 1, section: x.id }));
+        go("settings")();
+      },
+    })),
   ];
-  useCommands(onboarded ? goTo : [], [hasEngagement, onboarded]);
+  // The registry is rebuilt whenever anything the palette shows changes: labels, availability, reasons.
+  const signature = JSON.stringify(goTo.map((c) => [c.id, c.label, c.enabled, c.why]));
+  useCommands(onboarded ? goTo : [], [onboarded, signature]);
 
   useEffect(() => {
     onboardingDone().then(setOnboarded);
@@ -127,10 +206,6 @@ function Shell() {
     );
   }
 
-  const noEngagement = !active && (list?.length ?? 0) === 0;
-  const current: ScreenId = noEngagement && screen !== "settings" ? "new" : screen;
-
-  const running = isActiveRun(run);
   // Sidebar as in the mockups.
   const nav: NavItem[] = noEngagement
     ? []
@@ -180,7 +255,7 @@ function Shell() {
     scope: () => <ScopeScreen onEditProgram={openProgram} />,
     export: () => <ExportScreen key={exportStart.n} preset={exportStart.preset} view={exportStart.view} onView={setScreen} />,
     engagement: () => <EngagementSettings onManageThirdParty={() => openThirdParty(true)} focusProgram={programFocus} />,
-    settings: () => <Settings />,
+    settings: () => <Settings key={settingsStart.n} start={settingsStart.section} />,
   };
 
   return (
@@ -197,18 +272,20 @@ function Shell() {
             setScreen(id as ScreenId);
           }}
           onNewEngagement={() => setScreen("new")}
+          onPalette={openPalette}
         />
       </div>
       <main className={active?.integrity && current !== "settings" && current !== "new" ? "app-main has-banner" : "app-main"}>
         {/* NFR-R3: a database that failed its check opens read-only; every engagement screen says so. */}
         {current !== "settings" && current !== "new" && <IntegrityBanner />}
-        <div className={running && current !== "new" ? "content" : "content no-pipe"}>
+        <div className={barShown ? "content" : "content no-pipe"}>
           <ErrorBoundary key={current}>{screens[current]()}</ErrorBoundary>
-          {running && current !== "new" && <PipelineBar onDropped={() => { setPickedRun(null); setScreen("dropped"); }} onThirdParty={() => openThirdParty(false)} />}
+          {barShown && <PipelineBar onDropped={() => { setPickedRun(null); setScreen("dropped"); }} onThirdParty={() => openThirdParty(false)} dialog={runDialog} setDialog={setRunDialog} />}
         </div>
         {/* J3: after a crash, the interrupted run asks to be resumed or discarded. */}
         {run?.state === "interrupted" && active && <InterruptedDialog key={run.run_id} v={run} engagement={active.engagement.name} />}
       </main>
+      {paletteOpen && <CommandPalette onClose={() => setPaletteOpen(false)} />}
     </div>
   );
 }

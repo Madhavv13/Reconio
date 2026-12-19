@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import { FolderOpen, Gauge, Info, Key, Lock, RefreshCw, Server, Wrench, Folder, type LucideIcon } from "lucide-react";
+import { FolderOpen, Gauge, Info, Key, Keyboard, Lock, RefreshCw, Server, Wrench, Folder, type LucideIcon } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import icon from "../../assets/reconio-app-icon.svg";
 import { Screen } from "../../shell/Screen";
@@ -9,16 +9,20 @@ import { fmtBytes } from "../../ui/format";
 import { announce } from "../../ui/a11y";
 import { TableWrap } from "../../ui/TableWrap";
 import { ApiKeys } from "./ApiKeys";
+import { KeyboardSection } from "./KeyboardSection";
 import { useTools } from "./useTools";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
-type Section = "keys" | "tools" | "resolvers" | "performance" | "data" | "privacy" | "about";
-const SECTIONS: { id: Section; label: string; icon: LucideIcon }[] = [
+export type SettingsSection = "keys" | "tools" | "resolvers" | "performance" | "data" | "privacy" | "keyboard" | "about";
+type Section = SettingsSection;
+/** Also the palette's Settings items (NAV-02): one per section. */
+export const SECTIONS: { id: Section; label: string; icon: LucideIcon }[] = [
   { id: "keys", label: "API keys", icon: Key },
   { id: "tools", label: "Tools", icon: Wrench },
   { id: "resolvers", label: "Resolvers", icon: Server },
   { id: "performance", label: "Performance", icon: Gauge },
+  { id: "keyboard", label: "Keyboard", icon: Keyboard },
   { id: "data", label: "Data", icon: Folder },
   { id: "privacy", label: "Privacy", icon: Lock },
   { id: "about", label: "About", icon: Info },
@@ -254,8 +258,9 @@ function AboutSection() {
 }
 
 // Settings (SET-01 to SET-09; mockup settings.html).
-export function Settings() {
-  const [section, setSection] = useState<Section>("keys");
+/** `start` is the section the palette asked for; the shell remounts Settings for each request. */
+export function Settings({ start }: { start?: SettingsSection }) {
+  const [section, setSection] = useState<Section>(start ?? "keys");
   const [s, setS] = useState<S | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -303,6 +308,7 @@ export function Settings() {
             {s && section === "performance" && <PerformanceSection s={s} save={save} />}
             {section === "data" && <DataSection />}
             {s && section === "privacy" && <PrivacySection s={s} save={save} />}
+            {section === "keyboard" && <KeyboardSection />}
             {section === "about" && <AboutSection />}
           </div>
         </div>

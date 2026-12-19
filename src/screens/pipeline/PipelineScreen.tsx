@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { Activity, AlertCircle, AlertTriangle, ArrowRight, Check, History, Play } from "lucide-react";
 import { Screen } from "../../shell/Screen";
 import { useRun } from "../../state/run";
-import { asAppError, isActiveRun, runProfiles, scopeList, type ProfileName, type ProfileView, type RunView, type ScopeView } from "../../ipc";
+import { asAppError, isActiveRun, runProfiles, scopeList, type ProfileView, type RunView, type ScopeView } from "../../ipc";
 import { Segmented } from "../../ui/Segmented";
 import { TableWrap } from "../../ui/TableWrap";
 import { fmt, fmtTime } from "../../ui/format";
@@ -93,45 +93,26 @@ function RootRow({ root, view }: { root: string; view: ScopeView }) {
 
 // No run going: pick a profile and start (pipeline.html), the last run and the history.
 function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
-  const { view: last, history, start } = useRun();
+  const { view: last, history, profile, setProfile, starting, startError: error, startPicked } = useRun();
   const [profiles, setProfiles] = useState<ProfileView[] | null>(null);
-  const [profile, setProfile] = useState<ProfileName>("default");
   const [scope, setScope] = useState<ScopeView | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [starting, setStarting] = useState(false);
+  const [scopeError, setScopeError] = useState<string | null>(null);
 
   useEffect(() => {
     runProfiles().then(setProfiles).catch(() => {});
-    scopeList().then(setScope).catch((e) => setError(asAppError(e).message));
+    scopeList().then(setScope).catch((e) => setScopeError(asAppError(e).message));
   }, []);
 
   const blocked = !!scope?.block;
-  const go = useCallback(async () => {
-    if (starting || blocked || !scope) return;
-    setStarting(true);
-    setError(null);
-    try {
-      await start(profile);
-    } catch (e) {
-      setError(asAppError(e).message);
-      setStarting(false);
-    }
-  }, [starting, blocked, scope, start, profile]);
-
-  // Ctrl+Enter runs the pipeline from this screen, as the mockup shows.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !document.querySelector(".scrim")) {
-        e.preventDefault();
-        go();
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [go]);
+  // Ctrl+Enter and the palette's Run full pipeline start the same run through the shell's
+  // command (NAV-03); the button does it here.
+  const go = () => {
+    if (!starting && !blocked && scope) void startPicked();
+  };
 
   const p = profiles?.find((x) => x.name === profile);
   const disabled = starting || blocked || !scope;
+  const shownError = error ?? scopeError;
   return (
     <Screen title="Pipeline" meta="Ready. No run is active in this engagement.">
       <div className="page">
@@ -187,12 +168,12 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
                   <div className="callout-actions"><button type="button" className="btn btn-sm" onClick={onEditScope}>Edit scope</button></div>
                 </div>
               )}
-              {error && !scope?.block && (
+              {shownError && !scope?.block && (
                 <div className="callout callout-err" role="alert">
                   <span><AlertCircle {...ic} /></span>
                   <div className="grow">
                     <div className="callout-title">The run cannot start</div>
-                    <div className="muted">{error}</div>
+                    <div className="muted">{shownError}</div>
                   </div>
                 </div>
               )}

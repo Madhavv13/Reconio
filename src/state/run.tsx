@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  isActiveRun, onRunLog, onRunState, runChunkRetry, runChunkSkip, runCurrent, runHistory, runLogTail, runPause, runResume, runStart, runStop,
+  asAppError, isActiveRun, onRunLog, onRunState, runChunkRetry, runChunkSkip, runCurrent, runHistory, runLogTail, runPause, runResume, runStart, runStop,
   type LogLine, type ProfileName, type RunSummary, type RunView, type Stage,
 } from "../ipc";
 import { useEngagement } from "./engagement";
@@ -18,6 +18,14 @@ type Ctx = {
   /** Lines received so far for this run, including ones trimmed from `log`. */
   logCount: number;
   start: (profile: ProfileName) => Promise<void>;
+  /** The profile picked on the Pipeline screen; Run full pipeline from the palette or Ctrl+Enter uses it. */
+  profile: ProfileName;
+  setProfile: (p: ProfileName) => void;
+  /** True while a start is in flight, and the core's reason when one was refused. */
+  starting: boolean;
+  startError: string | null;
+  /** Starts a run with the picked profile, from the Pipeline button, Ctrl+Enter or the palette. */
+  startPicked: () => Promise<void>;
   stop: () => Promise<void>;
   pause: () => Promise<void>;
   resume: () => Promise<void>;
@@ -39,6 +47,10 @@ export function RunProvider({ children }: { children: ReactNode }) {
   const [history, setHistory] = useState<RunSummary[] | null>(null);
   const [log, setLog] = useState<LogLine[]>([]);
   const [logCount, setLogCount] = useState(0);
+  const [profile, setProfile] = useState<ProfileName>("default");
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+  const startingNow = useRef(false);
   const current = useRef<{ eng: string | null; run: number | null; state: string | null }>({ eng: null, run: null, state: null });
 
   const refresh = useCallback(async () => {
@@ -94,9 +106,40 @@ export function RunProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // Another engagement, another start: forget a refusal that belonged to the one just left.
+  useEffect(() => setStartError(null), [engagementId]);
+
   const value = useMemo<Ctx>(
     () => ({
       view,
+      profile,
+      setProfile: (p) => {
+        setProfile(p);
+        setStartError(null);
+      },
+      starting,
+      startError,
+      startPicked: async () => {
+        if (startingNow.current) return;
+        startingNow.current = true;
+        setStarting(true);
+        setStartError(null);
+        try {
+          setLog([]);
+          setLogCount(0);
+          const v = await runStart(profile);
+          current.current = { eng: v.engagement_id, run: v.run_id, state: v.state };
+          setView(v);
+          announce(`Run ${v.run_id} started.`);
+        } catch (e) {
+          const message = asAppError(e).message;
+          setStartError(message);
+          announce(`The run cannot start. ${message}`);
+        } finally {
+          startingNow.current = false;
+          setStarting(false);
+        }
+      },
       history,
       log,
       logCount,
@@ -138,7 +181,7 @@ export function RunProvider({ children }: { children: ReactNode }) {
         announce(`Chunk ${seq} skipped.`);
       },
     }),
-    [view, history, log, logCount, refresh],
+    [view, history, log, logCount, refresh, profile, starting, startError],
   );
 
   return <RunContext.Provider value={value}>{children}</RunContext.Provider>;

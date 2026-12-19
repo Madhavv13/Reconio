@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Globe, List, Network, Play } from "lucide-react";
 import { Screen } from "../../shell/Screen";
 import type { FilterError, LiveRow, ResolvedRow, SubRow, View } from "../../ipc";
@@ -184,19 +184,7 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
 
   const clear = () => void f.apply("").then((e) => onApplied(e, ""));
 
-  // "/" jumps to the filter, as the kbd hint in the field says.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || document.querySelector(".scrim")) return;
-      const t = e.target as HTMLElement | null;
-      if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
-      e.preventDefault();
-      input.current?.focus();
-      input.current?.select();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  // "/" jumps to the filter (NAV-03): the shell registers that shortcut and focuses #results-filter.
 
   const count = totals == null ? undefined : f.active ? `${fmt(totals.total)} of ${fmt(totals.unfiltered)}` : fmt(totals.total);
   return (

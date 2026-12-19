@@ -62,9 +62,12 @@ function StopDialog({ v, onClose }: { v: RunView; onClose: () => void }) {
 // The floating pipeline bar (design system: pipebar): each stage with its count, the current
 // stage's progress, the drop count and the run's actions. Shown on every screen while a run is
 // going, paused, interrupted or queued.
-export function PipelineBar({ onDropped, onThirdParty }: { onDropped: () => void; onThirdParty: () => void }) {
+export type RunDialog = null | "stop" | "discard";
+
+// The Stop and Discard dialogs are owned by the shell, so that the palette's Stop run opens the
+// same confirmation as the Stop button (RUN-05).
+export function PipelineBar({ onDropped, onThirdParty, dialog, setDialog }: { onDropped: () => void; onThirdParty: () => void; dialog: RunDialog; setDialog: (d: RunDialog) => void }) {
   const { view, pause, resume, stop } = useRun();
-  const [dialog, setDialog] = useState<null | "stop" | "discard">(null);
   const [busy, setBusy] = useState(false);
   const stages = useRef<HTMLDivElement>(null);
   const thumb = useRef<HTMLSpanElement>(null);
