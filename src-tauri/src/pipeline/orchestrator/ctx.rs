@@ -1,7 +1,10 @@
 //! The state one run shares between its stage tasks: the context, its view and log, how the
 //! user asks for a pause or stop, and the one place results are written (§11).
 
-use super::{DropTally, enumerate_root, probe_chunk, resolve_chunk};
+use super::chunk::DropTally;
+use super::enumerate::enumerate_root;
+use super::probe::probe_chunk;
+use super::resolve::resolve_chunk;
 use crate::db;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::pipeline::log::{Level, RunLog};
