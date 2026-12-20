@@ -170,7 +170,7 @@ impl RunDb {
             }
         }
         let profile = self.profile_json(run)?;
-        let caps = Profile::caps_of(&profile);
+        let caps = Profile::caps_of(&profile)?;
         let profile_json = serde_json::from_str::<serde_json::Value>(&profile).and_then(|v| serde_json::to_string_pretty(&v)).unwrap_or(profile);
         Ok(Some(RunDetails { run: summary, tools, args, chunks, profile_json, caps }))
     }

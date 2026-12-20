@@ -9,7 +9,7 @@
 use reconio_lib::engagements::{NewEngagement, Store};
 use reconio_lib::error::ErrorCode;
 use reconio_lib::pipeline::log::LogLine;
-use reconio_lib::pipeline::manager::StartRequest;
+use reconio_lib::pipeline::manager::{StartRequest, TermsAccepted};
 use reconio_lib::pipeline::orchestrator::{Intent, ToolSet, final_state};
 use reconio_lib::pipeline::store::RunDb;
 use reconio_lib::pipeline::{Events, Profile, ProfileName, RunManager, RunState, RunView, Stage};
@@ -21,6 +21,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// The proof of accepted terms every start needs (PRD 15.3): a store of its own that accepted them.
+fn terms() -> TermsAccepted {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    reconio_lib::terms::accept(&store, reconio_lib::terms::TERMS_VERSION).unwrap();
+    TermsAccepted::check(&store).unwrap()
+}
 
 #[derive(Default)]
 struct Collect {
@@ -125,7 +133,7 @@ async fn wait_for(ev: &Collect, limit: Duration, f: impl Fn(&RunView) -> bool) {
 async fn start(eng: &Eng, s: Settings) -> (Arc<RunManager>, Arc<Collect>) {
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: s, profile: ProfileName::Default, tools: Some(tools()) };
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: s, profile: ProfileName::Default, tools: Some(tools()), terms: terms() };
     m.start(req, ev.clone()).await.unwrap();
     (m, ev)
 }
@@ -210,7 +218,7 @@ async fn a_rule_added_while_a_run_is_paused_keeps_its_hosts_from_every_tool() {
 
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
-    m.resume(eng.id.clone(), eng.folder.clone(), s, Some(tools()), run, ev.clone()).await.unwrap();
+    m.resume(eng.id.clone(), eng.folder.clone(), s, Some(tools()), run, ev.clone(), terms()).await.unwrap();
     wait_done(&m, &eng.id, Duration::from_secs(60)).await;
 
     let c = db(&eng);
@@ -253,7 +261,7 @@ async fn a_stored_host_cannot_smuggle_another_through_a_line_break() {
         }
     });
     let m = RunManager::new();
-    m.resume(eng.id.clone(), eng.folder.clone(), s, Some(tools()), run, Arc::new(Collect::default())).await.unwrap();
+    m.resume(eng.id.clone(), eng.folder.clone(), s, Some(tools()), run, Arc::new(Collect::default()), terms()).await.unwrap();
     wait_done(&m, &eng.id, Duration::from_secs(60)).await;
     let dnsx = sent(resolver, "dnsx");
     assert!(dnsx.contains(&"ok.acme.example".to_string()), "{dnsx:?}");
@@ -299,7 +307,7 @@ async fn parallel_resolve_chunks_both_wait_for_the_wildcard_detection() {
         chunk(db, run, Stage::Resolve, 2, &["www.lagwild.example", "b.lagwild.example"]);
     });
     let m = RunManager::new();
-    m.resume(eng.id.clone(), eng.folder.clone(), s, Some(tools()), run, Arc::new(Collect::default())).await.unwrap();
+    m.resume(eng.id.clone(), eng.folder.clone(), s, Some(tools()), run, Arc::new(Collect::default()), terms()).await.unwrap();
     wait_done(&m, &eng.id, Duration::from_secs(60)).await;
     let c = db(&eng);
     assert_eq!(state_of(&c), "completed");
@@ -367,4 +375,116 @@ fn the_final_state_follows_the_last_request() {
     assert_eq!(final_state(true, Intent::Pause, || false), RunState::Completed);
     // A Stop is a Stop, even when the work was done or a Pause came first.
     assert_eq!(final_state(true, Intent::Stop, || unreachable!()), RunState::Stopped);
+}
+
+fn request(eng: &Eng, s: Settings) -> StartRequest {
+    StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: s, profile: ProfileName::Default, tools: Some(tools()), terms: terms() }
+}
+
+/// SCOPE-11, fail closed: when the third-party policy cannot be read the run does not start, and
+/// the run that was created for it ends as stopped with the reason, not as "queued" for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_does_not_start_when_the_third_party_policy_cannot_be_read() {
+    let resolver = "198.18.101.6";
+    let eng = engagement("*.acme.example", "");
+    db(&eng).execute_batch("DROP TABLE third_party_decision").unwrap();
+    let m = RunManager::new();
+    let e = m.start(request(&eng, settings(resolver)), Arc::new(Collect::default())).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RunBlocked);
+    assert!(e.message.contains("third-party policy") && e.message.contains("Nothing was sent"), "{}", e.message);
+    assert!(!m.is_active(&eng.id), "the engagement's slot is free again");
+    let c = db(&eng);
+    assert_eq!(state_of(&c), "stopped");
+    let why: String = c.query_row("SELECT error FROM run", [], |r| r.get(0)).unwrap();
+    assert!(why.contains("third-party policy"), "{why}");
+    assert!(sent(resolver, "dnsx").is_empty() && sent(resolver, "httpx").is_empty(), "no tool was started");
+}
+
+/// RUN-01: two starts at once in one engagement make one run. The second is refused before it
+/// creates anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_starts_at_once_make_one_run() {
+    let eng = engagement("*.acme.example", "");
+    let m = RunManager::new();
+    let ev = Arc::new(Collect::default());
+    let (a, b) = tokio::join!(m.start(request(&eng, settings("198.18.101.7")), ev.clone()), m.start(request(&eng, settings("198.18.101.7")), ev.clone()));
+    assert!(a.is_ok() != b.is_ok(), "exactly one start goes through: {:?} / {:?}", a.as_ref().err(), b.as_ref().err());
+    let e = a.err().or(b.err()).unwrap();
+    assert_eq!(e.code, ErrorCode::RunBlocked);
+    assert!(e.message.contains("already active"), "{}", e.message);
+    wait_done(&m, &eng.id, Duration::from_secs(60)).await;
+    let c = db(&eng);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM run"), 1, "one run row, no orphan");
+    assert_eq!(state_of(&c), "completed");
+}
+
+/// RUN-08: the queue count and the insert are one step, so runs in different engagements that
+/// start at once cannot both take the last free place.
+#[tokio::test(flavor = "multi_thread")]
+async fn starts_at_once_in_different_engagements_respect_the_limit() {
+    let engs: Vec<Eng> = (0..3).map(|_| engagement("*.big.example", "")).collect();
+    let m = RunManager::new();
+    let ev = Arc::new(Collect::default());
+    let mut s = settings("198.18.101.8");
+    s.performance.runs_at_once = 1;
+    let results = futures_join(&m, &engs, &s, &ev).await;
+    assert!(results.iter().all(|r| r.is_ok()));
+    let queued = results.iter().filter(|r| r.as_ref().unwrap().state == RunState::Queued).count();
+    assert_eq!(queued, 2, "one runs, the other two wait: {:?}", results.iter().map(|r| r.as_ref().unwrap().state).collect::<Vec<_>>());
+    for e in &engs {
+        let _ = m.stop(&e.id, &e.folder);
+    }
+    for e in &engs {
+        wait_done(&m, &e.id, Duration::from_secs(30)).await;
+    }
+}
+
+async fn futures_join(m: &Arc<RunManager>, engs: &[Eng], s: &Settings, ev: &Arc<Collect>) -> Vec<reconio_lib::error::AppResult<RunView>> {
+    let mut set = tokio::task::JoinSet::new();
+    for (i, e) in engs.iter().enumerate() {
+        let (m, ev, req) = (m.clone(), ev.clone(), request(e, s.clone()));
+        set.spawn(async move { (i, m.start(req, ev).await) });
+    }
+    let mut out: Vec<Option<_>> = engs.iter().map(|_| None).collect();
+    while let Some(r) = set.join_next().await {
+        let (i, v) = r.unwrap();
+        out[i] = Some(v);
+    }
+    out.into_iter().map(|v| v.unwrap()).collect()
+}
+
+/// PRD 15.3: the token every start needs is only given for accepted terms.
+#[test]
+fn a_start_needs_accepted_terms() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(TermsAccepted::check(&store).unwrap_err().code, ErrorCode::TermsNotAccepted);
+    reconio_lib::terms::accept(&store, reconio_lib::terms::TERMS_VERSION).unwrap();
+    assert!(TermsAccepted::check(&store).is_ok());
+}
+
+/// A damaged saved profile refuses the resume. It is not replaced by a default one, and the run
+/// stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_profile_refuses_the_resume() {
+    let resolver = "198.18.101.9";
+    let eng = engagement("*.acme.example", "");
+    let s = settings(resolver);
+    let run = paused_run(&eng, &s, &["acme.example"], |db, run| {
+        found(db, run, "a.acme.example", "acme.example");
+        chunk(db, run, Stage::Resolve, 1, &["a.acme.example"]);
+    });
+    let m = RunManager::new();
+    for damaged in ["{ not json", r#"{"name":"default"}"#] {
+        db(&eng).execute("UPDATE run SET profile = ?1", [damaged]).unwrap();
+        let e = m.resume(eng.id.clone(), eng.folder.clone(), s.clone(), Some(tools()), run, Arc::new(Collect::default()), terms()).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::RunBlocked);
+        assert!(e.message.contains("damaged"), "{}", e.message);
+        assert!(!m.is_active(&eng.id));
+        assert_eq!(state_of(&db(&eng)), "paused", "the run is left as it was");
+    }
+    // What a stored run looks like on screen: shown, with the reason.
+    let v = RunDb::open(&eng.folder).unwrap().run_view(&eng.id, run, vec![]).unwrap().unwrap();
+    assert!(v.error.is_some_and(|m| m.contains("damaged")));
+    assert!(sent(resolver, "dnsx").is_empty(), "nothing was sent");
 }

@@ -4,7 +4,7 @@
 use reconio_lib::engagements::{NewEngagement, Store};
 use reconio_lib::error::ErrorCode;
 use reconio_lib::pipeline::log::LogLine;
-use reconio_lib::pipeline::manager::StartRequest;
+use reconio_lib::pipeline::manager::{StartRequest, TermsAccepted};
 use reconio_lib::pipeline::orchestrator::ToolSet;
 use reconio_lib::pipeline::{Events, ProfileName, RunManager, RunView};
 use reconio_lib::settings::Settings;
@@ -13,6 +13,14 @@ use reconio_lib::update::apply_guard;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// The proof of accepted terms every start needs (PRD 15.3): a store of its own that accepted them.
+fn terms() -> TermsAccepted {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    reconio_lib::terms::accept(&store, reconio_lib::terms::TERMS_VERSION).unwrap();
+    TermsAccepted::check(&store).unwrap()
+}
 
 struct Quiet;
 
@@ -57,7 +65,7 @@ async fn an_update_is_refused_while_a_run_is_active_and_allowed_after() {
         folder: folder.clone(),
         settings: Settings::default(),
         profile: ProfileName::Default,
-        tools: Some(tools()),
+        tools: Some(tools()), terms: terms(),
     };
     m.start(req, Arc::new(Quiet)).await.unwrap();
 

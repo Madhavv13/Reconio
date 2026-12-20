@@ -459,6 +459,11 @@ impl RunDb {
             .optional()?;
         let Some((profile, state, started_at, ended_at, error)) = row else { return Ok(None) };
         let (failed, pending) = self.chunk_lists(run)?;
+        // A damaged profile does not hide the run: it is shown with the reason, and Resume refuses it.
+        let (caps, damaged) = match Profile::caps_of(&profile) {
+            Ok(c) => (c, None),
+            Err(e) => (None, Some(e.message)),
+        };
         Ok(Some(RunView {
             engagement_id: engagement_id.to_string(),
             run_id: run,
@@ -467,7 +472,7 @@ impl RunDb {
             roots,
             started_at,
             ended_at,
-            error,
+            error: error.or(damaged),
             stages: self.stages(run)?,
             wildcard: self.wildcard_count(run)?,
             classes: self.classes(run)?,
@@ -475,7 +480,7 @@ impl RunDb {
             held: self.held_count(run)?,
             failed_chunks: failed,
             pending_chunks: pending,
-            caps: Profile::caps_of(&profile),
+            caps,
         }))
     }
 
