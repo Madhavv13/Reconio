@@ -1,16 +1,15 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import gsap from "gsap";
 import { AlertCircle, AlertTriangle, Ban, Check, Pause, Play, RotateCcw, Square } from "lucide-react";
 import { useRun } from "../state/run";
 import { asAppError, isActiveRun, type RunView, type StageView } from "../ipc";
 import { Dialog } from "../ui/Dialog";
 import { announce, keepFocus } from "../ui/a11y";
+import { glide } from "../ui/motion";
 import { fmt } from "../ui/format";
 import { Progress, STAGE_NAME, stageOf, stageProgress } from "../screens/pipeline/parts";
 import { DiscardDialog, stoppedStage } from "../screens/pipeline/RunBanners";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
-const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /** The stage the run is working on: the last one that is running, else the last one started. */
 function currentStage(v: RunView): StageView {
@@ -79,8 +78,7 @@ export function PipelineBar({ onDropped, onThirdParty, dialog, setDialog }: { on
     const el = stages.current?.querySelector<HTMLElement>('[aria-current="step"]');
     if (!el || !thumb.current) return;
     const to = { x: el.offsetLeft, width: el.offsetWidth };
-    if (!placed.current || reduced()) gsap.set(thumb.current, to);
-    else gsap.to(thumb.current, { ...to, duration: 0.34, ease: "expo.out" });
+    glide(thumb.current, to, !placed.current);
     placed.current = true;
   }, [cur?.stage, cur?.out_count, view?.state]);
 

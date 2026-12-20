@@ -22,6 +22,12 @@ pub const KEY_MAX: usize = 4 * 1024;
 pub const RESOLVERS_MAX: usize = 64;
 /// Hosts or providers in one third-party decision.
 pub const DECISIONS_MAX: usize = 100_000;
+/// A passive source name (`securitytrails`) sent from the webview.
+pub const SOURCE_ID_MAX: usize = 64;
+/// Lines of subfinder output kept while a key is tested; the rest are dropped unread.
+pub const KEYTEST_LINES_MAX: usize = 500;
+/// One line of that output. A longer line is cut: a key test needs only the start of an error message.
+pub const KEYTEST_LINE_MAX: usize = 4 * 1024;
 /// A host name, with room for a port or a wildcard. DNS allows 253 characters.
 pub const HOST_MAX: usize = 300;
 

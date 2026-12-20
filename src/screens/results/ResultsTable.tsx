@@ -1,8 +1,10 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual";
 import { AlertCircle, ArrowDown, ArrowUp, RefreshCw, SearchX, type LucideIcon } from "lucide-react";
 import type { Sort } from "../../ipc";
+import { ROW_HEIGHT, useDensity } from "../../state/prefs";
 import { announce } from "../../ui/a11y";
+import { countRender } from "../../ui/renderCount";
 import { fmt } from "../../ui/format";
 import { ColumnResizer } from "./ColumnResizer";
 import { colName, type Col } from "./columns";
@@ -12,14 +14,16 @@ import type { RowSelection } from "./useSelection";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
-/** A row's height before it is measured: --size-row plus its border. */
-const ROW_H = 37;
+/** Rows the table keeps rendered beyond the screen, above and below. */
+const OVERSCAN = 12;
 /** The checkbox column, as wide as the design system's .check-col. */
 const CHECK_W = 44;
 
 type Empty = { icon: LucideIcon; title: string; text: string; action?: ReactNode };
 
 type Props<R> = {
+  /** False until the saved column layout is read: the table shows its skeleton so columns don't jump. */
+  ready: boolean;
   /** The columns to show, in order, with their widths (RES-02). */
   cols: Placed<Col<R>>[];
   pager: Paged<R>;
@@ -60,10 +64,19 @@ type Props<R> = {
 // It stays a table with one tab stop on its rows rather than role="grid" (NFR-A2): a grid asks for
 // cell-by-cell arrow navigation and puts a screen reader into forms mode, which would cost its
 // users the table reading commands they use on these results.
-export function ResultsTable<R extends { id: number }>({
-  cols, pager, sort, onSort, filter, scroller, onClearFilter, empty, rowKey, rowName, selected, onSelect, onClose, selection, onResize, focusToken, onCursor,
+//
+// Memoised: Results passes stable props, so a render of the screen that changes nothing the table
+// shows (a run's state, the sidebar counts) does not redraw the rows.
+function ResultsTableImpl<R extends { id: number }>({
+  ready, cols, pager, sort, onSort, filter, scroller, onClearFilter, empty, rowKey, rowName, selected, onSelect, onClose, selection, onResize, focusToken, onCursor,
 }: Props<R>) {
+  countRender("ResultsTable");
   const { total, unfiltered, error, stale, rowAt } = pager;
+  const density = useDensity();
+  const rowH = ROW_HEIGHT[density];
+  // The row that has keyboard focus, or null when focus is outside the rows. It is kept in the
+  // DOM however far it scrolls, so scrolling never drops focus to the page body (2.4.3).
+  const [focusedRow, setFocusedRow] = useState<number | null>(null);
   const body = useRef<HTMLTableSectionElement>(null);
   const [margin, setMargin] = useState(0);
   const scrollerRef = useRef(scroller);
@@ -103,16 +116,30 @@ export function ResultsTable<R extends { id: number }>({
     return () => ro.disconnect();
   }, [scroller, total === null]);
 
+  const rangeExtractor = useCallback(
+    (range: Range) => {
+      const idx = defaultRangeExtractor(range);
+      if (focusedRow == null || focusedRow >= range.count || idx.includes(focusedRow)) return idx;
+      return [...idx, focusedRow].sort((a, b) => a - b);
+    },
+    [focusedRow],
+  );
   const v = useVirtualizer({
     count: total ?? 0,
     getScrollElement: () => scroller,
-    estimateSize: () => ROW_H,
-    overscan: 12,
+    estimateSize: () => rowH,
+    overscan: OVERSCAN,
     scrollMargin: margin,
+    rangeExtractor,
   });
+  // A new density is a new row height: measure the rows again.
+  useEffect(() => v.measure(), [rowH]); // eslint-disable-line react-hooks/exhaustive-deps
   const items = v.getVirtualItems();
-  const first = items[0]?.index ?? 0;
-  const last = items[items.length - 1]?.index ?? 0;
+  // The rows around the screen. The focused row may be far from them and must not make the
+  // pager load every page in between.
+  const near = v.range ? items.filter((it) => it.index >= v.range!.startIndex - OVERSCAN && it.index <= v.range!.endIndex + OVERSCAN) : items;
+  const first = near[0]?.index ?? 0;
+  const last = near[near.length - 1]?.index ?? 0;
 
   useEffect(() => {
     if (total) pager.ensure(first, last);
@@ -141,6 +168,9 @@ export function ResultsTable<R extends { id: number }>({
     v.scrollToIndex(to, { align: "auto" });
   };
 
+  /** Rows that fit on screen, less one so the last row stays in view after PageDown. */
+  const pageRows = () => Math.max(1, Math.floor((scrollerRef.current?.clientHeight ?? 0) / rowH) - 1);
+
   const onRowKey = (e: KeyboardEvent<HTMLTableRowElement>, i: number, r: R) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
       e.preventDefault();
@@ -148,13 +178,16 @@ export function ResultsTable<R extends { id: number }>({
       return;
     }
     if (e.altKey || e.ctrlKey || e.metaKey) return;
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    const jump: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: pageRows(), PageUp: -pageRows() };
+    if (e.key === "Home" || e.key === "End" || e.key in jump) {
       e.preventDefault();
-      const next = Math.max(0, Math.min((total ?? 1) - 1, i + (e.key === "ArrowDown" ? 1 : -1)));
+      const last = (total ?? 1) - 1;
+      const next = Math.max(0, Math.min(last, e.key === "Home" ? 0 : e.key === "End" ? last : i + jump[e.key]));
       if (next === i) return;
       const nr = rowAt(next);
       // Shift and an arrow key check the row left and the row reached: a range, one step at a time.
-      if (e.shiftKey && nr) selection.check([r.id, nr.id]);
+      const step = e.key === "ArrowDown" || e.key === "ArrowUp";
+      if (e.shiftKey && nr && step) selection.check([r.id, nr.id]);
       move(next);
       if (selected != null && nr && !e.shiftKey) onSelect(nr, "arrow");
     } else if (e.key === " ") {
@@ -176,6 +209,22 @@ export function ResultsTable<R extends { id: number }>({
       }
     }
   };
+
+  // Ctrl+A in the table region (the header, the scroll area, a sort button) checks every row, as it
+  // does on a row; left alone it would select all the text of the page. Rows handle it themselves.
+  const selectAll = selection.selectAll;
+  useEffect(() => {
+    if (!scroller) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "a" || e.defaultPrevented) return;
+      const t = e.target as HTMLElement;
+      if (t.closest("tr[data-key]") || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName) && !t.classList.contains("check")) return;
+      e.preventDefault();
+      selectAll();
+    };
+    scroller.addEventListener("keydown", onKey);
+    return () => scroller.removeEventListener("keydown", onKey);
+  }, [scroller, selectAll]);
 
   const onRowClick = (e: MouseEvent, r: R) => {
     // Ctrl or Cmd and a click checks the row without opening it, as in a file list.
@@ -241,14 +290,22 @@ export function ResultsTable<R extends { id: number }>({
             <AlertCircle {...ic} />
             <div className="state-title">Results could not be loaded</div>
             <div className="state-text">{error}</div>
-            <button type="button" className="btn" onClick={pager.retry}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                // The Retry button goes when the rows reload: keep focus in the table region (2.4.3).
+                scrollerRef.current?.focus({ preventScroll: true });
+                pager.retry();
+              }}
+            >
               <RefreshCw {...ic} />Retry
             </button>
           </div>
         </td>
       </tr>
     );
-  } else if (total === null) {
+  } else if (total === null || !ready) {
     rows = Array.from({ length: 16 }, (_, i) => (
       <tr key={i} aria-hidden="true">
         <td className="check-col"><div className="skeleton" style={{ width: 16, height: 16 }} /></td>
@@ -293,13 +350,16 @@ export function ResultsTable<R extends { id: number }>({
     rows = (
       <>
         {top > 0 && <tr aria-hidden="true"><td colSpan={span} style={{ height: top, padding: 0, border: 0 }} /></tr>}
-        {items.map((it) => {
+        {items.map((it, n) => {
           const r = rowAt(it.index);
           const key = r ? rowKey(r) : undefined;
           const checked = r ? selection.has(r.id) : false;
+          // The focused row can be far from the others: a spacer stands in for the rows between.
+          const gap = n > 0 && it.index !== items[n - 1].index + 1 ? it.start - items[n - 1].end : 0;
           return (
+            <Fragment key={r ? r.id : `p${it.index}`}>
+            {gap > 0 && <tr aria-hidden="true"><td colSpan={span} style={{ height: gap, padding: 0, border: 0 }} /></tr>}
             <tr
-              key={r ? r.id : `p${it.index}`}
               data-index={it.index}
               data-key={key}
               data-checked={checked || undefined}
@@ -311,10 +371,14 @@ export function ResultsTable<R extends { id: number }>({
                 r
                   ? () => {
                       setFocusIdx(it.index);
+                      setFocusedRow(it.index);
                       cursorCb.current(r);
                     }
                   : undefined
               }
+              onBlur={(e) => {
+                if (!body.current?.contains(e.relatedTarget as Node | null)) setFocusedRow(null);
+              }}
               onClick={r ? (e) => onRowClick(e, r) : undefined}
               onKeyDown={r ? (e) => onRowKey(e, it.index, r) : undefined}
             >
@@ -342,6 +406,7 @@ export function ResultsTable<R extends { id: number }>({
               })}
               <td className="fill" />
             </tr>
+            </Fragment>
           );
         })}
         {bottom > 0 && <tr aria-hidden="true"><td colSpan={span} style={{ height: bottom, padding: 0, border: 0 }} /></tr>}
@@ -357,9 +422,9 @@ export function ResultsTable<R extends { id: number }>({
         </div>
       )}
       <p className="sr-only" id={help}>
-        Up and Down move between rows. Enter opens a row in the inspector. Space checks a row. Shift with Up or Down checks rows as you move. Control and A checks every row.
+        Up and Down move between rows. Home and End go to the first and last row, Page Up and Page Down move a page. Enter opens a row in the inspector. Space checks a row. Shift with Up or Down checks rows as you move. Control and A checks every row.
       </p>
-      <table className="dt selectable fixed" style={{ minWidth }} aria-describedby={help} aria-rowcount={total != null && total > 0 ? total + 1 : undefined} aria-busy={stale || undefined}>
+      <table className={density === "compact" ? "dt selectable fixed compact" : "dt selectable fixed"} style={{ minWidth }} aria-describedby={help} aria-rowcount={total != null && total > 0 ? total + 1 : undefined} aria-busy={stale || undefined}>
         <colgroup>
           <col style={{ width: CHECK_W }} />
           {cols.map((p) => <col key={p.col.id} style={{ width: p.width }} />)}
@@ -371,3 +436,5 @@ export function ResultsTable<R extends { id: number }>({
     </>
   );
 }
+
+export const ResultsTable = memo(ResultsTableImpl) as typeof ResultsTableImpl;

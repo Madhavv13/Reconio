@@ -36,21 +36,30 @@ export function TermsText({ text }: { text: string }) {
 export function Terms({ view, onAccepted }: { view: TermsView; onAccepted: (v: TermsView) => void }) {
   const [agreed, setAgreed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // An object, so the same message twice is still a new failure and takes focus again.
+  const [error, setError] = useState<{ message: string } | null>(null);
+  const failure = useRef<HTMLSpanElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
   const again = view.accepted_version !== null;
 
   // Nothing has focus on first launch: start at the heading, so the terms are read first.
   useEffect(() => title.current?.focus(), []);
 
+  // After a failed attempt focus goes to the error, not to the page body (2.4.3, 3.3.1).
+  useEffect(() => {
+    if (error) failure.current?.focus();
+  }, [error]);
+
   const accept = async () => {
+    // The button stays focusable while it works (aria-disabled), so a second click is ignored here.
+    if (busy) return;
     setBusy(true);
     setError(null);
     try {
       onAccepted(await termsAccept(view.version));
       announce("Terms accepted.");
     } catch (e) {
-      setError(asAppError(e).message);
+      setError({ message: asAppError(e).message });
       setBusy(false);
     }
   };
@@ -87,12 +96,12 @@ export function Terms({ view, onAccepted }: { view: TermsView; onAccepted: (v: T
               <input type="checkbox" className="check" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} style={{ marginTop: 2 }} />
               <span>I have read and accept the Terms of Service and the Acceptable Use Policy. I will test only systems I own or am authorized to test.</span>
             </label>
-            {error && <span className="field-error" role="alert">{error}</span>}
+            {error && <span className="field-error" role="alert" tabIndex={-1} ref={failure}>{error.message}</span>}
           </div>
           <div className="onb-foot">
             <span className="meta muted">If you do not accept, close Reconio.</span>
             <span className="spacer" />
-            <button type="button" className="btn btn-primary" disabled={!agreed || busy} onClick={accept}>Accept and continue<ArrowRight {...ic} /></button>
+            <button type="button" className="btn btn-primary" disabled={!agreed} aria-disabled={busy || undefined} onClick={accept}>Accept and continue<ArrowRight {...ic} /></button>
           </div>
         </section>
       </main>

@@ -5,6 +5,7 @@
 // handler runs a command when its shortcut is pressed. Nothing else listens for global keys.
 import { createContext, useContext, useEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
+import { singleKeyShortcuts } from "./prefs";
 
 /** "General" holds the palette's own shortcut: it appears in Settings → Keyboard, not in the palette. */
 export type CommandGroup = "General" | "Engagements" | "Run" | "Go to" | "Results" | "Saved filters" | "Export" | "Settings";
@@ -27,6 +28,9 @@ export type Command = {
   enabled?: boolean;
   /** Why the command is unavailable right now, shown in the palette next to the greyed label. */
   why?: string;
+  /** Called when its shortcut is pressed while the command is unavailable, so the key does not
+   *  fail silently (4.1.3): say why, or take the user to where the reason is shown. */
+  onRefused?: () => void;
   /** An icon for the palette; the group's icon is used when there is none. */
   icon?: LucideIcon;
   /** False lists it in Settings → Keyboard only, not in the palette. */
@@ -116,6 +120,14 @@ const typing = (t: EventTarget | null) => {
   return !!el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
 };
 
+/** A chord that needs Ctrl, Cmd or Alt. Shift alone does not count: "Shift+G" is still a letter key. */
+const hasModifier = (chord: string) => chord.startsWith("ctrl+") || chord.startsWith("alt+");
+
+/** True when a command's shortcut is made of keys that need no modifier (G then L, "/"). WCAG
+ *  2.1.4 lets the user turn these off, so the global handler skips them when the switch in
+ *  Settings → Keyboard is off. A sequence counts as plain when any of its chords has no modifier. */
+export const isSingleKey = (keys: string) => parseKeys(keys).some((k) => !hasModifier(k));
+
 /** How long the second chord of a sequence ("G" then "L") may take. */
 const SEQ_MS = 1200;
 
@@ -129,7 +141,7 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
       if (e.defaultPrevented || e.isComposing) return;
       const chord = chordOf(e);
       if (!chord) return;
-      const modified = chord.startsWith("ctrl+") || chord.startsWith("alt+");
+      const modified = hasModifier(chord);
       // A dialog, including the palette, keeps its own keys: nothing global fires behind it.
       // Plain keys belong to the field being typed in; modified ones such as Ctrl+K work there
       // unless the command says `typing: false`.
@@ -137,12 +149,22 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
       const inField = typing(e.target);
       if (!modified && inField) return;
       const seq = pending && Date.now() - at < SEQ_MS ? [pending, chord] : null;
-      const cmds = store.all().filter((c) => c.keys && c.enabled !== false && !(inField && c.typing === false));
+      const plainOk = singleKeyShortcuts();
+      const usable = store.all().filter((c) => c.keys && !(inField && c.typing === false) && (plainOk || !isSingleKey(c.keys)));
+      const cmds = usable.filter((c) => c.enabled !== false);
       const match = (want: string[]) => cmds.find((c) => {
         const k = parseKeys(c.keys!);
         return k.length === want.length && k.every((x, i) => x === want[i]);
       });
       const hit = (seq && match(seq)) || match([chord]);
+      if (!hit) {
+        const refused = usable.find((c) => c.enabled === false && c.onRefused && parseKeys(c.keys!).length === 1 && parseKeys(c.keys!)[0] === chord);
+        if (refused) {
+          e.preventDefault();
+          refused.onRefused!();
+          return;
+        }
+      }
       if (hit) {
         e.preventDefault();
         pending = null;

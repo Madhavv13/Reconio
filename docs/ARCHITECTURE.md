@@ -107,7 +107,7 @@ Tests drive the whole pipeline with a stand-in tool ([examples/faketool.rs](../s
 
 API keys for passive sources live only in the OS keychain (Windows Credential Manager, macOS Keychain, Linux Secret Service). They're never written to a database, log, export or crash report. The UI only receives a masked form such as `ghp_••••••••3f2a`. The raw key is read only when the core builds subfinder's provider config for a run.
 
-Keys go through a small `KeyStore` trait, so the Linux case can be tested anywhere. If no keychain exists (on Linux, no Secret Service), Reconio says so and saves nothing; the user may choose session-only keys, held in memory and gone on exit. There is never a plaintext fallback.
+Keys go through a small `KeyStore` trait, so the Linux case can be tested anywhere. If no keychain exists (on Linux, no Secret Service), Reconio says so and saves nothing; the user may choose session-only keys, held in memory and gone on exit. There is never a plaintext fallback. **Test key** (SET-01) runs the pinned subfinder with only that source and a provider config holding only that key, through the same supervisor and private temporary folder as a run, and reports Works, Rejected or Could not check; the key never reaches the webview, and it is refused while a run is making requests. On Linux keys live in the Secret Service (keyring's `sync-secret-service` store with pure-Rust crypto), not the session-scoped kernel keyutils store.
 
 ## Privacy gating, updates and tool packs (`privacy.rs`, `update.rs`, `tools/pack.rs`)
 

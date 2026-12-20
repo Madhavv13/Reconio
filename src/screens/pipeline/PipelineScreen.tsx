@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Activity, AlertCircle, AlertTriangle, ArrowRight, Check, History, Play } from "lucide-react";
 import { Screen } from "../../shell/Screen";
 import { useRun } from "../../state/run";
@@ -13,7 +13,11 @@ import { useTools } from "../settings/useTools";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
 
-type Nav = { onEditScope: () => void; onCustomize: () => void; onDetails: (id: number) => void; onThirdParty: () => void };
+type Nav = {
+  onEditScope: () => void; onCustomize: () => void; onDetails: (id: number) => void; onThirdParty: () => void;
+  /** Counts the times a start was refused somewhere else in the app: the error here takes focus. */
+  focusError?: number;
+};
 
 const STATE_WORD: Record<string, string> = {
   completed: "Completed",
@@ -45,7 +49,6 @@ function summaryNote(v: RunView, running: boolean): string {
 
 // While a run is going: results so far, the four stage cards and the live log (pipeline-running).
 function RunningView({ v, onDetails }: { v: RunView; onDetails: (id: number) => void }) {
-  const { log, logCount } = useRun();
   const now = useNow(1000);
   const f = funnelOf(v);
   const started = v.started_at ?? now;
@@ -73,7 +76,7 @@ function RunningView({ v, onDetails }: { v: RunView; onDetails: (id: number) => 
         <div className="stage-grid" style={{ "--n": 4 } as CSSProperties}>
           {v.stages.map((s) => <StageCard key={s.stage} s={s} v={v} now={now} />)}
         </div>
-        <LogPanel lines={log} total={logCount} runId={v.run_id} />
+        <LogPanel runId={v.run_id} />
       </div>
     </Screen>
   );
@@ -93,14 +96,13 @@ function RootRow({ root, view }: { root: string; view: ScopeView }) {
 }
 
 // No run going: pick a profile and start (pipeline.html), the last run and the history.
-function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
+function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty, focusError }: Nav) {
   const { view: last, history, profile, setProfile, starting, startError: error, startPicked } = useRun();
   const [profiles, setProfiles] = useState<ProfileView[] | null>(null);
   const [scope, setScope] = useState<ScopeView | null>(null);
   const [scopeError, setScopeError] = useState<string | null>(null);
   // ONB-02: the run button stays disabled until every tool passes the tool check.
-  const { failed: toolsFailed } = useTools();
-  const toolBlock = toolsFailed[0] ? (toolsFailed[0].problem ?? `${toolsFailed[0].tool} is not ready.`) : null;
+  const { block: toolBlock } = useTools();
 
   useEffect(() => {
     runProfiles().then(setProfiles).catch(() => {});
@@ -108,6 +110,18 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
   }, []);
 
   const blocked = !!scope?.block;
+  const shownError = error ?? scopeError;
+
+  // M6: a start refused from another screen (Ctrl+Enter, the palette) lands here, and the reason
+  // takes focus. The scope and tool callouts load a moment after the screen, so wait for one.
+  const handled = useRef(0);
+  useEffect(() => {
+    if (!focusError || handled.current === focusError) return;
+    const el = document.querySelector<HTMLElement>("[data-run-alert]");
+    if (!el) return;
+    handled.current = focusError;
+    el.focus();
+  }, [focusError, scope, toolBlock, shownError]);
   // Ctrl+Enter and the palette's Run full pipeline start the same run through the shell's
   // command (NAV-03); the button does it here. The core checks scope and the tools again.
   const go = () => {
@@ -116,7 +130,6 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
 
   const p = profiles?.find((x) => x.name === profile);
   const disabled = starting || blocked || !scope || !!toolBlock;
-  const shownError = error ?? scopeError;
   return (
     <Screen title="Pipeline" meta="Ready. No run is active in this engagement.">
       <div className="page">
@@ -157,13 +170,13 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
                   {scope?.roots.length ? (
                     scope.roots.map((r) => <RootRow key={r} root={r} view={scope} />)
                   ) : (
-                    <div className="scope-row" style={{ borderBottom: 0 }}><span className="meta muted">{scope ? "No root domain in scope." : "Loading root domains"}</span></div>
+                    <div className="scope-row" style={{ borderBottom: 0 }}><span className="meta muted">{scope ? "No root domain in scope. Add a domain rule in Scope, then come back to run." : "Loading root domains"}</span></div>
                   )}
                 </div>
                 <span className="field-hint">Every root domain must pass scope check 1. Change roots in Scope.</span>
               </div>
               {scope?.block && (
-                <div className="callout callout-err" role="alert">
+                <div className="callout callout-err" role="alert" tabIndex={-1} data-run-alert>
                   <span><AlertCircle {...ic} /></span>
                   <div className="grow">
                     <div className="callout-title">The run cannot start</div>
@@ -173,7 +186,7 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
                 </div>
               )}
               {toolBlock && !scope?.block && (
-                <div className="callout callout-err" role="alert">
+                <div className="callout callout-err" role="alert" tabIndex={-1} data-run-alert>
                   <span><AlertCircle {...ic} /></span>
                   <div className="grow">
                     <div className="callout-title">The run cannot start: the tool check failed</div>
@@ -183,7 +196,7 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
                 </div>
               )}
               {shownError && !scope?.block && (
-                <div className="callout callout-err" role="alert">
+                <div className="callout callout-err" role="alert" tabIndex={-1} data-run-alert>
                   <span><AlertCircle {...ic} /></span>
                   <div className="grow">
                     <div className="callout-title">The run cannot start</div>
@@ -281,7 +294,7 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
             </TableWrap>
           ) : (
             <div className="state" style={{ padding: "var(--space-6)" }}>
-              <div className="state-text">Finished, stopped and interrupted runs are listed here.</div>
+              <div className="state-text">Nothing has run in this engagement yet. Finished, stopped and interrupted runs are listed here, so start one above.</div>
             </div>
           )}
         </section>

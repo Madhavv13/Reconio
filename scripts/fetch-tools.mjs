@@ -4,6 +4,14 @@
 // which the app's tool check (ONB-02) compares against at startup.
 //
 // Usage: node scripts/fetch-tools.mjs [--target <triple>] [--force]
+//        node scripts/fetch-tools.mjs --verify-lock
+//
+// Targets with pinned assets (tools.lock.json): x86_64-pc-windows-msvc, x86_64-apple-darwin,
+// aarch64-apple-darwin, x86_64-unknown-linux-gnu. The sidecar is named <tool>-<target triple>[.exe],
+// which is what Tauri's externalBin expects for the target being built.
+//
+// --verify-lock downloads only each release's published checksums file and checks every pin in
+// tools.lock.json against it, so a typo or a changed asset is found without downloading a binary.
 import { createHash } from "node:crypto";
 import { execSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
@@ -21,6 +29,26 @@ const target =
   targetArg >= 0
     ? args[targetArg + 1]
     : /host: (\S+)/.exec(execSync("rustc -vV", { encoding: "utf8" }))[1];
+
+if (args.includes("--verify-lock")) {
+  let bad = 0;
+  for (const [tool, spec] of Object.entries(lock.tools)) {
+    const url = `https://github.com/projectdiscovery/${tool}/releases/download/v${spec.version}/${tool}_${spec.version}_checksums.txt`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      console.error(`✗ ${tool}: could not read ${url} (HTTP ${res.status})`);
+      bad++;
+      continue;
+    }
+    const published = new Map((await res.text()).split(/\r?\n/).map((l) => l.trim().split(/\s+/)).filter((p) => p.length === 2).map(([h, f]) => [f, h]));
+    for (const [triple, a] of Object.entries(spec.assets)) {
+      const ok = published.get(a.file) === a.sha256;
+      if (!ok) bad++;
+      console.log(`${ok ? "✓" : "✗"} ${tool} ${spec.version} ${triple} ${a.file}${ok ? "" : " does not match the published checksum"}`);
+    }
+  }
+  process.exit(bad ? 1 : 0);
+}
 
 const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
 const isWindows = target.includes("windows");

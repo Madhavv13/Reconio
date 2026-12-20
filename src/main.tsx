@@ -10,10 +10,13 @@ import "@fontsource/jetbrains-mono/500.css";
 import "./styles/design/tokens.css";
 import "./styles/design/components.css";
 import "./styles/layout.css";
+import "./styles/a11y.css";
 import App from "./App";
 import { mountAnnouncer } from "./ui/a11y";
+import { watchSystemPrefs } from "./ui/systemPrefs";
 
 mountAnnouncer();
+watchSystemPrefs();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

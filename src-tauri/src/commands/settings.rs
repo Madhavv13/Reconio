@@ -2,7 +2,9 @@
 
 use super::{AppState, Result, reveal};
 use crate::engagements::folder_size;
+use crate::error::{AppError, ErrorCode};
 use crate::keys::{self, KeyStatus, KeyStorage};
+use crate::keytest::{self, KeyTestResult};
 use crate::licenses::ToolLicense;
 use crate::privacy::{self, DestinationView};
 use crate::resolvers::{self, ResolverResult};
@@ -94,6 +96,23 @@ pub fn keys_set(source: String, value: String) -> Result<KeyStatus> {
 #[tauri::command]
 pub fn keys_delete(source: String) -> Result<()> {
     keys::delete(&source)
+}
+
+/// SET-01: asks the key's own source whether it accepts the saved key, through the bundled subfinder
+/// and only when the user presses Test. The key stays in the core; the webview gets a verdict.
+/// Refused while a run is making requests: the run and the test would share the provider's rate limit,
+/// and a throttled answer would be read as a verdict on the key.
+#[tauri::command]
+pub async fn key_test(state: State<'_, AppState>, source: String) -> Result<KeyTestResult> {
+    crate::limits::text_chars("The source", &source, crate::limits::SOURCE_ID_MAX)?;
+    if state.runs.uses_providers() {
+        return Err(AppError::new(
+            ErrorCode::Busy,
+            "A run is using the passive sources right now. Wait for it to pause or finish, then test the key: both use the same provider rate limit.",
+        ));
+    }
+    let root = state.store().root().to_path_buf();
+    keytest::run(&root, &source).await
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

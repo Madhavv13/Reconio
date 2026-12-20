@@ -14,15 +14,19 @@ pub struct Source {
     pub label: &'static str,
     /// What to paste, for the input placeholder.
     pub placeholder: &'static str,
+    /// Whether subfinder's answer for example.com depends on the key being valid, so that Test key can tell a
+    /// wrong key from a right one. Shodan answered with results for a key that does not exist (observed with
+    /// subfinder 2.17.0), so a result from it proves nothing.
+    pub verifiable: bool,
 }
 
 pub const SOURCES: &[Source] = &[
-    Source { id: "github", label: "GitHub", placeholder: "Paste API key" },
-    Source { id: "chaos", label: "Chaos", placeholder: "Paste API key" },
-    Source { id: "securitytrails", label: "SecurityTrails", placeholder: "Paste API key" },
-    Source { id: "virustotal", label: "VirusTotal", placeholder: "Paste API key" },
-    Source { id: "censys", label: "Censys", placeholder: "Paste API ID and secret as id:secret" },
-    Source { id: "shodan", label: "Shodan", placeholder: "Paste API key" },
+    Source { id: "github", label: "GitHub", placeholder: "Paste API key", verifiable: true },
+    Source { id: "chaos", label: "Chaos", placeholder: "Paste API key", verifiable: true },
+    Source { id: "securitytrails", label: "SecurityTrails", placeholder: "Paste API key", verifiable: true },
+    Source { id: "virustotal", label: "VirusTotal", placeholder: "Paste API key", verifiable: true },
+    Source { id: "censys", label: "Censys", placeholder: "Paste API ID and secret as id:secret", verifiable: true },
+    Source { id: "shodan", label: "Shodan", placeholder: "Paste API key", verifiable: false },
 ];
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -57,7 +61,7 @@ pub fn mask(key: &str) -> String {
     format!("{prefix}{dots}{tail}")
 }
 
-fn source(id: &str) -> AppResult<&'static Source> {
+pub fn source(id: &str) -> AppResult<&'static Source> {
     SOURCES.iter().find(|s| s.id == id).ok_or_else(|| AppError::new(ErrorCode::Invalid, format!("Unknown source {id}.")))
 }
 
@@ -435,6 +439,48 @@ mod tests {
         assert!(matches!(store_error(keyring::Error::NoStorageAccess("x".into())), StoreError::Unavailable(_)));
         assert!(matches!(store_error(keyring::Error::PlatformFailure("x".into())), StoreError::Unavailable(_)));
         assert!(matches!(store_error(keyring::Error::TooLong("k".into(), 1)), StoreError::Other(_)));
+    }
+
+    /// On Linux the keychain is the Secret Service, through keyring's `secret_service` store. Its
+    /// `decode_error` wraps a locked collection, no result and a dismissed prompt as `NoStorageAccess`,
+    /// and every other failure (no D-Bus session bus, no service on the bus, a broken reply) as
+    /// `PlatformFailure`, each holding a boxed error of its own. Both must read as "no keychain", whatever
+    /// the box holds, so the session-only choice is offered instead of a failed save. The real store only
+    /// builds on Linux, so this feeds the same variants in through `store_error`.
+    #[test]
+    fn secret_service_failures_read_as_no_keychain() {
+        #[derive(Debug)]
+        struct Boxed(&'static str);
+        impl std::fmt::Display for Boxed {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Boxed {}
+        let wrap = |m: &'static str| -> Box<dyn std::error::Error + Send + Sync> { Box::new(Boxed(m)) };
+        for m in ["Secret Service: collection is locked", "Secret Service: no result", "Secret Service: prompt dismissed"] {
+            assert!(matches!(store_error(keyring::Error::NoStorageAccess(wrap(m))), StoreError::Unavailable(_)), "{m}");
+        }
+        for m in [
+            "D-Bus: Failed to connect to socket /run/user/1000/bus: No such file or directory",
+            "D-Bus: org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.secrets was not provided by any .service files",
+        ] {
+            assert!(matches!(store_error(keyring::Error::PlatformFailure(wrap(m))), StoreError::Unavailable(_)), "{m}");
+        }
+        // A key that is wrong for the store is the user's to fix, not a missing keychain.
+        assert!(matches!(store_error(keyring::Error::Invalid("service".into(), "empty".into())), StoreError::Other(_)));
+        assert!(matches!(store_error(keyring::Error::BadEncoding(vec![0xff])), StoreError::Other(_)));
+    }
+
+    /// The Linux build must use the Secret Service and not the kernel keyutils store, which forgets keys at
+    /// logout. Cargo.toml selects the feature per target; this fails if `linux-native` comes back.
+    #[test]
+    fn linux_uses_the_secret_service_not_keyutils() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(!manifest.contains("linux-native"), "linux-native is the session-scoped keyutils store");
+        let linux = manifest.split_once("[target.'cfg(target_os = \"linux\")'.dependencies]").map(|(_, rest)| rest).unwrap_or_default();
+        assert!(linux.contains("sync-secret-service") && linux.contains("crypto-rust"), "{linux}");
+        assert!(manifest.contains("windows-native") && manifest.contains("apple-native"));
     }
 
     #[test]

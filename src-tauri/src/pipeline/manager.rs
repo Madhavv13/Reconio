@@ -132,6 +132,12 @@ impl RunManager {
         self.runs().len()
     }
 
+    /// SET-01: a run in any engagement that is, or is about to be, making requests to the passive sources.
+    /// A paused or finished run holds no tool process, so it does not count.
+    pub fn uses_providers(&self) -> bool {
+        self.states().iter().any(|(_, s)| state_uses_providers(*s))
+    }
+
     fn running_count(&self) -> usize {
         self.runs().values().filter(|h| h.ctx.view().state != RunState::Queued).count()
     }
@@ -468,5 +474,26 @@ impl RunManager {
         while self.active_count() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+}
+
+/// Whether a run in this state is making requests, or will be shortly (Test key waits for it to end).
+fn state_uses_providers(s: RunState) -> bool {
+    matches!(s, RunState::Queued | RunState::Running | RunState::Pausing | RunState::Stopping)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_run_that_makes_requests_blocks_a_key_test() {
+        for s in [RunState::Queued, RunState::Running, RunState::Pausing, RunState::Stopping] {
+            assert!(state_uses_providers(s), "{s:?}");
+        }
+        for s in [RunState::Paused, RunState::Completed, RunState::Stopped, RunState::Failed, RunState::Interrupted] {
+            assert!(!state_uses_providers(s), "{s:?}");
+        }
+        assert!(!RunManager::new().uses_providers());
     }
 }

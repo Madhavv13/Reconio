@@ -38,7 +38,7 @@ export function ProgramCard({ view, onEdit }: { view: ProgramView; onEdit: () =>
       </div>
       <div className="panel-body stack">
         {view.scope_stale && view.scope_age_days != null && (
-          <div className="callout callout-warn banner" role="status">
+          <div className="callout callout-warn banner">
             <Clock {...ic} />
             <div className="grow">Program scope copied {view.scope_age_days} days ago. It may have changed.</div>
             <div className="callout-actions"><button type="button" className="btn btn-sm" onClick={onEdit}>Update the date</button></div>

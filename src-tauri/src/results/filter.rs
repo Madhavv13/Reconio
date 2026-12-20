@@ -401,6 +401,21 @@ fn status(s: &str) -> Option<Val> {
 
 // ---------- SQL ----------
 
+/// The text range that every address of an IPv4 network ends up in, when the network ends on a dot
+/// (/8, /16, /24): 203.0.10.0/24 is `203.0.10.` up to, not including, `203.0.10/`.
+fn dotted_range(n: &IpNet) -> Option<(String, String)> {
+    let IpNet::V4(v4) = n else { return None };
+    let octets = match v4.prefix_len() {
+        8 => 1,
+        16 => 2,
+        24 => 3,
+        _ => return None,
+    };
+    let a = v4.network().octets();
+    let head = a[..octets].iter().map(|o| o.to_string()).collect::<Vec<_>>().join(".");
+    Some((format!("{head}."), format!("{head}/")))
+}
+
 /// `%text%` for LIKE, with LIKE's own wildcards escaped so they match literally.
 fn like_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
@@ -466,10 +481,31 @@ fn frag(view: View, field: Option<Field>, v: &Val, cut: i64, p: &mut Vec<Value>)
             "h.web_server LIKE ? ESCAPE '\\'".into()
         }
         (Some(Field::Tech), Val::Contains(t)) => {
+            // Text that is in some element is also in the stored JSON, so a plain LIKE on the column first
+            // spares most rows the JSON parse. Not when the text holds a character JSON would escape.
+            let plain = t.chars().all(|c| c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\');
+            if plain {
+                push(contains(t));
+            }
             push(contains(t));
-            "EXISTS (SELECT 1 FROM json_each(h.tech) j WHERE j.value LIKE ? ESCAPE '\\')".into()
+            let exists = "EXISTS (SELECT 1 FROM json_each(h.tech) j WHERE j.value LIKE ? ESCAPE '\\')";
+            if plain { format!("h.tech LIKE ? ESCAPE '\\' AND {exists}") } else { exists.into() }
         }
         (Some(Field::Ip), Val::Net(n)) => {
+            if !live && let Some((lo, hi)) = dotted_range(n) {
+                // A range on d.value lets SQLite read the matching records from ix_dns_value and look their
+                // hosts up, where EXISTS would test every host (a CIDR filter over 250,000 hosts). The record
+                // cut goes in after the range: the order of the `?` in the text.
+                push(Value::Text(lo));
+                push(Value::Text(hi));
+                push(Value::Integer(cut));
+                push(Value::Integer(cut));
+                push(Value::Text(n.to_string()));
+                return Ok(format!(
+                    "s.id IN (SELECT d.subdomain_id FROM dns_record d WHERE d.value >= ? AND d.value < ? AND d.type IN ('A', 'AAAA') \
+                     AND {LATEST_ANSWERS} AND ip_in(d.value, ?))"
+                ));
+            }
             if live {
                 push(Value::Text(n.to_string()));
                 "ip_in(h.ip, ?)".into()
