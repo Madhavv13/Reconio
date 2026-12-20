@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { asAppError, uiLayoutGet, uiLayoutSet, type View, type ViewLayout } from "../../ipc";
 import { announce } from "../../ui/a11y";
 
-/** Narrowest and widest a column may be, in pixels. Rust clamps to its own range (RES-02), which
- *  is wider at the narrow end: a column this narrow could not show its resize handle. */
+/** Narrowest and widest a column may be, in pixels. Rust accepts 60 to 800 (results/layout.rs);
+ *  the webview keeps 80 to 800, so a column is never too narrow to show its resize handle and a
+ *  width it saves is always one Rust keeps as given. */
 export const MIN_WIDTH = 80;
 export const MAX_WIDTH = 800;
 
@@ -94,7 +95,11 @@ export function useColumnLayout<C extends Def>(view: View, defs: C[]): LayoutSta
 
   const edit = useCallback(
     (f: (cols: ViewLayout["columns"]) => ViewLayout["columns"]) => {
-      const base = latest.current ?? layout ?? defaults(defs);
+      // Until the saved layout is read there is nothing to edit: an edit made on the defaults
+      // would be overwritten when the saved layout arrives. The table and the Columns menu wait
+      // for `ready`, so this is only a guard.
+      const base = latest.current ?? layout;
+      if (!base) return;
       change({ columns: f(base.columns) });
     },
     [change, layout, defs],
@@ -120,7 +125,9 @@ export function useColumnLayout<C extends Def>(view: View, defs: C[]): LayoutSta
       }),
     [edit],
   );
-  const reset = useCallback(() => change(defaults(defs)), [change, defs]);
+  const reset = useCallback(() => {
+    if (layout || latest.current) change(defaults(defs));
+  }, [change, defs, layout]);
 
   return { ready: layout !== null, all, shown, setWidth, setHidden, move, reset };
 }

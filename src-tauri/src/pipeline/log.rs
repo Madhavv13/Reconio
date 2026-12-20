@@ -64,7 +64,7 @@ const MIN_SECRET: usize = 6;
 pub const REDACTED: &str = "••••";
 
 /// The strings to hide for a key: the key, and for `id:secret` pairs each part.
-fn secrets_of(keys: &[(String, String)]) -> Vec<String> {
+pub fn secrets_of(keys: &[(String, String)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (_, k) in keys {
         for part in std::iter::once(k.as_str()).chain(k.split(':')) {
@@ -76,6 +76,12 @@ fn secrets_of(keys: &[(String, String)]) -> Vec<String> {
     // Longest first, so a pair is hidden whole before its parts.
     out.sort_by_key(|s| std::cmp::Reverse(s.len()));
     out
+}
+
+/// Replaces every one of `secrets` (from `secrets_of`) in `msg`. The run log and Test key (SET-01)
+/// both scrub tool output with this, so there is one rule for what counts as a key.
+pub fn redact_with(secrets: &[String], msg: String) -> String {
+    secrets.iter().fold(msg, |m, s| if m.contains(s.as_str()) { m.replace(s.as_str(), REDACTED) } else { m })
 }
 
 impl RunLog {
@@ -102,8 +108,7 @@ impl RunLog {
     }
 
     fn redact(&self, msg: String) -> String {
-        let secrets = self.secrets.lock().unwrap_or_else(|p| p.into_inner());
-        secrets.iter().fold(msg, |m, s| if m.contains(s.as_str()) { m.replace(s.as_str(), REDACTED) } else { m })
+        redact_with(&self.secrets.lock().unwrap_or_else(|p| p.into_inner()), msg)
     }
 
     pub fn path(&self) -> &Path {

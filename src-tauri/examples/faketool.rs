@@ -33,10 +33,11 @@ fn input_log(args: &[String]) -> Option<std::path::PathBuf> {
 
 fn log_inputs(args: &[String], role: &str, input: &[String]) {
     let Some(path) = input_log(args) else { return };
+    // One write for the whole input: tools run at the same time append to the same file, and
+    // separate small writes would interleave their lines.
+    let text: String = input.iter().map(|line| format!("{role}\t{line}\n")).collect();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        for line in input {
-            let _ = writeln!(f, "{role}\t{line}");
-        }
+        let _ = f.write_all(text.as_bytes());
     }
 }
 
@@ -55,6 +56,24 @@ fn ip_for(host: &str) -> String {
     format!("192.0.2.{}", n % 200 + 1)
 }
 
+/// Prints `h<i>.<root>` lines: all 100,000 at once, or 1,000 a second (on average) for 10 s.
+fn flood(out: &mut impl Write, root: &str, burst: bool) {
+    let start = std::time::Instant::now();
+    let total: u64 = if burst { 100_000 } else { 10_000 };
+    let mut sent = 0u64;
+    while sent < total {
+        let due = if burst { total } else { ((start.elapsed().as_secs_f64() * 1000.0) as u64).min(total) };
+        while sent < due {
+            let _ = writeln!(out, r#"{{"host":"h{sent}.{root}","input":"{root}","sources":["fake","crtsh"]}}"#);
+            sent += 1;
+        }
+        let _ = out.flush();
+        if !burst {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -70,6 +89,12 @@ fn main() {
             if root.contains("fail") {
                 eprintln!("[ERR] fake failure");
                 std::process::exit(2);
+            }
+            // Performance tests (tests/perf.rs): `flood` streams 1,000 names a second for 10 s;
+            // `burst` prints 100,000 names as fast as the pipe takes them.
+            if root.contains("flood") || root.contains("burst") {
+                flood(&mut out, root, root.contains("burst"));
+                continue;
             }
             for w in ["www", "api", "mail", "vpn", "shop", "redir", "a.legacy", "status", "nx"] {
                 let _ = writeln!(out, r#"{{"host":"{w}.{root}","input":"{root}","sources":["fake","crtsh"]}}"#);

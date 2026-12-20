@@ -6,17 +6,14 @@ import {
 import { useEngagement } from "./engagement";
 import { announce } from "../ui/a11y";
 import { fmt } from "../ui/format";
+import { LOG_MAX, createLogStore, useLogSnapshot, type LogSnapshot, type LogStore } from "./logStore";
 
-/** The log keeps at most this many lines in the DOM (RUN-10); the full log is on disk. */
-export const LOG_MAX = 2000;
+export { LOG_MAX };
 
 type Ctx = {
   /** The open engagement's active run, or else its last run. Null before the first run. */
   view: RunView | null;
   history: RunSummary[] | null;
-  log: LogLine[];
-  /** Lines received so far for this run, including ones trimmed from `log`. */
-  logCount: number;
   start: (profile: ProfileName) => Promise<void>;
   /** The profile picked on the Pipeline screen; Run full pipeline from the palette or Ctrl+Enter uses it. */
   profile: ProfileName;
@@ -35,6 +32,11 @@ type Ctx = {
 };
 
 const RunContext = createContext<Ctx | null>(null);
+/** The live log has its own context, so a log batch re-renders only the components that read it. */
+const LogContext = createContext<LogStore | null>(null);
+
+/** How long lines of a run the core has not told us about yet are held, in ms. */
+const HOLD_MS = 5000;
 
 const ENDED: Record<string, string> = { completed: "completed", stopped: "stopped", failed: "failed", paused: "paused" };
 
@@ -45,8 +47,13 @@ export function RunProvider({ children }: { children: ReactNode }) {
   const engagementId = active?.engagement.id ?? null;
   const [view, setView] = useState<RunView | null>(null);
   const [history, setHistory] = useState<RunSummary[] | null>(null);
-  const [log, setLog] = useState<LogLine[]>([]);
-  const [logCount, setLogCount] = useState(0);
+  const logStore = useMemo(createLogStore, []);
+  // Lines of a run that is not the current one yet. The core can emit a new run's first log batch
+  // before run_start answers or before its run:state arrives; they wait here and are taken in when
+  // the run becomes the current one. Anything older than HOLD_MS is dropped.
+  const held = useRef(new Map<number, { at: number; lines: LogLine[] }>());
+  // Bumped by every refresh: an answer for an older engagement is dropped.
+  const generation = useRef(0);
   const [profile, setProfile] = useState<ProfileName>("default");
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
@@ -54,36 +61,53 @@ export function RunProvider({ children }: { children: ReactNode }) {
   const current = useRef<{ eng: string | null; run: number | null; state: string | null }>({ eng: null, run: null, state: null });
 
   const refresh = useCallback(async () => {
+    const g = ++generation.current;
     if (!engagementId) {
       setView(null);
       setHistory(null);
       return;
     }
     const [v, h] = await Promise.all([runCurrent(), runHistory()]);
+    if (g !== generation.current) return;
     setView(v);
     setHistory(h);
     current.current = { eng: engagementId, run: v?.run_id ?? null, state: v?.state ?? null };
+    held.current.clear();
     if (v && isActiveRun(v)) {
       const tail = await runLogTail(v.run_id);
-      setLog(tail.slice(-LOG_MAX));
-      setLogCount(tail.length);
+      if (g !== generation.current) return;
+      logStore.replace(tail);
     } else {
-      setLog([]);
-      setLogCount(0);
+      logStore.reset();
     }
-  }, [engagementId]);
+  }, [engagementId, logStore]);
 
   useEffect(() => {
     current.current = { eng: engagementId, run: null, state: null };
     refresh().catch(() => {});
   }, [refresh, engagementId]);
 
+  /** The run this view follows is now `v`. A different run starts with an empty log and takes in
+   *  the lines that arrived for it before the core said it exists. */
+  const follow = useCallback(
+    (v: RunView) => {
+      const changed = current.current.run !== v.run_id;
+      current.current = { eng: v.engagement_id, run: v.run_id, state: v.state };
+      if (!changed) return;
+      logStore.reset();
+      const early = held.current.get(v.run_id);
+      held.current.clear();
+      if (early) logStore.append(early.lines);
+    },
+    [logStore],
+  );
+
   useEffect(() => {
     const offState = onRunState((v) => {
       const c = current.current;
       if (v.engagement_id !== c.eng) return;
-      const prev = c.state;
-      current.current = { ...c, run: v.run_id, state: v.state };
+      const prev = c.run === v.run_id ? c.state : null;
+      follow(v);
       setView(v);
       if (prev !== v.state && ENDED[v.state]) {
         // NFR-A3: only the end of a run is announced; progress is on screen.
@@ -93,18 +117,23 @@ export function RunProvider({ children }: { children: ReactNode }) {
     });
     const offLog = onRunLog((e) => {
       const c = current.current;
-      if (e.engagement_id !== c.eng || (c.run !== null && e.run_id !== c.run)) return;
-      setLog((l) => {
-        const next = l.concat(e.lines);
-        return next.length > LOG_MAX ? next.slice(next.length - LOG_MAX) : next;
-      });
-      setLogCount((n) => n + e.lines.length);
+      if (e.engagement_id !== c.eng) return;
+      if (c.run === e.run_id) {
+        logStore.append(e.lines);
+        return;
+      }
+      // Not the run this view follows (yet): hold the lines for a moment, and let go of old ones.
+      const now = Date.now();
+      for (const [id, h] of held.current) if (now - h.at > HOLD_MS) held.current.delete(id);
+      const h = held.current.get(e.run_id) ?? { at: now, lines: [] };
+      h.lines = h.lines.concat(e.lines).slice(-LOG_MAX);
+      held.current.set(e.run_id, h);
     });
     return () => {
       offState.then((f) => f());
       offLog.then((f) => f());
     };
-  }, []);
+  }, [follow, logStore]);
 
   // Another engagement, another start: forget a refusal that belonged to the one just left.
   useEffect(() => setStartError(null), [engagementId]);
@@ -125,10 +154,9 @@ export function RunProvider({ children }: { children: ReactNode }) {
         setStarting(true);
         setStartError(null);
         try {
-          setLog([]);
-          setLogCount(0);
           const v = await runStart(profile);
-          current.current = { eng: v.engagement_id, run: v.run_id, state: v.state };
+          // The core may already have sent this run's first log lines: follow() takes them in.
+          follow(v);
           setView(v);
           announce(`Run ${v.run_id} started.`);
         } catch (e) {
@@ -141,14 +169,10 @@ export function RunProvider({ children }: { children: ReactNode }) {
         }
       },
       history,
-      log,
-      logCount,
       refresh,
       start: async (profile) => {
-        setLog([]);
-        setLogCount(0);
         const v = await runStart(profile);
-        current.current = { eng: v.engagement_id, run: v.run_id, state: v.state };
+        follow(v);
         setView(v);
         announce(`Run ${v.run_id} started.`);
       },
@@ -163,14 +187,14 @@ export function RunProvider({ children }: { children: ReactNode }) {
       resume: async () => {
         if (!view) return;
         const v = await runResume(view.run_id);
-        current.current = { eng: v.engagement_id, run: v.run_id, state: v.state };
+        follow(v);
         setView(v);
         announce(`Run ${v.run_id} resumed. Only the unfinished chunks run.`);
       },
       retry: async (stage, seq) => {
         const v = await runChunkRetry(stage, seq);
         if (v) {
-          current.current = { eng: v.engagement_id, run: v.run_id, state: v.state };
+          follow(v);
           setView(v);
         }
         announce(`Chunk ${seq} is running again.`);
@@ -181,10 +205,21 @@ export function RunProvider({ children }: { children: ReactNode }) {
         announce(`Chunk ${seq} skipped.`);
       },
     }),
-    [view, history, log, logCount, refresh, profile, starting, startError],
+    [view, history, refresh, follow, profile, starting, startError],
   );
 
-  return <RunContext.Provider value={value}>{children}</RunContext.Provider>;
+  return (
+    <RunContext.Provider value={value}>
+      <LogContext.Provider value={logStore}>{children}</LogContext.Provider>
+    </RunContext.Provider>
+  );
+}
+
+/** The live log. Only the component that calls this re-renders when lines arrive. */
+export function useRunLog(): LogSnapshot {
+  const store = useContext(LogContext);
+  if (!store) throw new Error("useRunLog outside RunProvider");
+  return useLogSnapshot(store);
 }
 
 export function useRun(): Ctx {

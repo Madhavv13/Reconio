@@ -35,7 +35,7 @@ idna = "1"
 ipnet = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 whoami = "1"
-keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
 tauri-plugin-dialog = "2"
 tempfile = "3"
 tauri-plugin-updater = "2"
@@ -44,10 +44,17 @@ base64 = "0.22"
 semver = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Linux keeps keys in the Secret Service (GNOME Keyring, KWallet), which persists across sessions (SET-01,
+# SET-02). keyring's kernel keyutils feature is not used: that store is session-scoped, so keys would
+# vanish at logout. `sync-secret-service` talks to the service through libdbus (the build needs libdbus-1-dev
+# and pkg-config); `crypto-rust` is the pure-Rust crypto for the encrypted session, so no OpenSSL is linked.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -58,6 +65,16 @@ opt-level = 3
 panic = "abort"
 strip = true
 
+# tests/perf.rs and the other opt-in benchmarks: an optimized build without the slow link-time optimization.
+#   cargo test --profile perf --test perf -- --ignored --nocapture --test-threads=1
+[profile.perf]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
+# The test harness needs unwinding; with the release profile's abort, cargo builds the library twice under one file name.
+panic = "unwind"
+
 # The tool check hashes ~110 MB of binaries; keep it fast in debug builds too.
 [profile.dev.package.sha2]
 opt-level = 3
@@ -65,3 +82,7 @@ opt-level = 3
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 proptest = "1"
+
+# tests/perf.rs reads the process's CPU time and peak memory (NFR-P5, NFR-P6).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus"] }

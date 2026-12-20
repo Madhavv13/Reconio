@@ -9,6 +9,7 @@ pub mod engagements;
 pub mod error;
 pub mod export;
 pub mod keys;
+pub mod keytest;
 pub mod licenses;
 pub mod limits;
 pub mod pipeline;
@@ -29,6 +30,7 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    commands::system::mark_start();
     crash::install();
     tauri::Builder::default()
         // The opener is for Rust only (results_open_url, program_open_url, run_open_log, the reveal
@@ -71,6 +73,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             tool_cmd::tools_status,
+            commands::system::system_prefs,
+            commands::system::app_ready,
             engagement::engagement_list,
             engagement::engagement_active,
             engagement::engagement_create,
@@ -91,6 +95,7 @@ pub fn run() {
             settings_cmd::keys_list,
             settings_cmd::keys_set,
             settings_cmd::keys_delete,
+            settings_cmd::key_test,
             settings_cmd::data_info,
             settings_cmd::data_folder_reveal,
             settings_cmd::terms_get,

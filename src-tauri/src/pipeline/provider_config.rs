@@ -45,6 +45,8 @@ pub fn clean(engagement_folder: &Path) {
 /// Removes the temporary files of every engagement. At start-up no run exists yet, so anything
 /// found is left over from a crash or a forced kill, and holds keys that should not stay on disk.
 pub fn clean_all(data_root: &Path) {
+    // A key test that was cut short leaves its file here (keytest.rs).
+    clean(&data_root.join("keytest"));
     let Ok(entries) = std::fs::read_dir(data_root.join("engagements")) else { return };
     for e in entries.flatten() {
         clean(&e.path());
@@ -133,7 +135,13 @@ mod tests {
             std::mem::forget(t);
             assert!(left.last().unwrap().1.is_file());
         }
+        // A key test that was cut short leaves its file in a folder of its own.
+        let keytest = root.path().join("keytest");
+        let t = write(&keytest, &[("github".to_string(), "ghp_secretsecretsecret".to_string())]).unwrap();
+        let stale = t.provider_config.clone();
+        std::mem::forget(t);
         clean_all(root.path());
+        assert!(!stale.exists() && !tmp_dir(&keytest).exists());
         for (c, p) in left {
             assert!(!c.exists() && !p.exists());
         }

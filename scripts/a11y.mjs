@@ -150,6 +150,73 @@ async function keyOn(page, where, re, key = "Enter", opts) {
   if (await tabTo(page, where, re, opts)) await page.keyboard.press(key);
 }
 const rowFocused = (page) => focusMoves(page, () => document.activeElement?.tagName === "TR" && document.activeElement.hasAttribute("aria-rowindex"));
+/** NFR-A4: the glass surfaces are solid with reduced transparency, and translucent without it. */
+async function checkTransparency(page, vp, reduced) {
+  const w = `${vp.label} ${reduced ? "reduced" : "normal"} transparency`;
+  await page.getByRole("heading", { name: "Results so far" }).waitFor();
+  const alpha = (c) => {
+    if (c.startsWith("rgba")) return parseFloat(c.split(",").pop());
+    const m = /\/\s*([\d.]+)\s*\)/.exec(c);
+    return m ? parseFloat(m[1]) : 1;
+  };
+  const surfaces = () =>
+    page.evaluate(() => {
+      // What the --ink-4 token paints, read from a probe so every colour syntax compares equal.
+      const probe = document.createElement("div");
+      probe.style.background = "var(--ink-4)";
+      document.body.append(probe);
+      const solid = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      const items = {};
+      for (const sel of [".sidebar", ".pipebar"]) {
+        const c = getComputedStyle(document.querySelector(sel));
+        items[sel] = { filter: c.backdropFilter || c.webkitBackdropFilter || "none", color: c.backgroundColor, image: c.backgroundImage };
+      }
+      return { solid, items };
+    });
+  const dialog = async () => {
+    await page.getByRole("button", { name: "Stop run 4" }).click();
+    await page.getByRole("alertdialog", { name: "Stop run 4" }).waitFor();
+    const r = await page.evaluate(() => {
+      const d = getComputedStyle(document.querySelector(".dialog"));
+      return { scrim: getComputedStyle(document.querySelector(".scrim")).backgroundColor, filter: d.backdropFilter || "none", image: d.backgroundImage };
+    });
+    await page.keyboard.press("Escape");
+    await page.getByRole("alertdialog").waitFor({ state: "detached" });
+    return r;
+  };
+  const hooked = () => page.evaluate(() => document.documentElement.dataset.reduceTransparency === "true");
+  const g = await surfaces();
+  const d = await dialog();
+  if (reduced) {
+    await expect(w, hooked(), "html has no data-reduce-transparency after the core reported the OS setting");
+    for (const [sel, s] of Object.entries(g.items)) {
+      await expect(w, Promise.resolve(s.filter === "none"), `${sel} still blurs the backdrop (${s.filter})`);
+      await expect(w, Promise.resolve(s.image === "none" && s.color === g.solid), `${sel} is not the solid --ink-4 surface (${s.color}, ${s.image}; wanted ${g.solid})`);
+    }
+    await expect(w, Promise.resolve(alpha(d.scrim) === 1), `the dialog scrim is still see-through (${d.scrim})`);
+    await expect(w, Promise.resolve(d.filter === "none" && d.image === "none"), `the dialog is still glass (${d.filter})`);
+  } else {
+    await expect(w, hooked().then((x) => !x), "data-reduce-transparency is set without the OS setting");
+    for (const [sel, s] of Object.entries(g.items)) {
+      await expect(w, Promise.resolve(/blur/.test(s.filter)), `control: ${sel} should blur the backdrop (${s.filter})`);
+      await expect(w, Promise.resolve(alpha(s.color) < 1 || s.image !== "none"), `control: ${sel} should be translucent`);
+    }
+    await expect(w, Promise.resolve(alpha(d.scrim) < 1), `control: the dialog scrim should be see-through (${d.scrim})`);
+    // A browser that implements the media feature gets the same result with no hook; ask Chromium for it.
+    const cdp = await page.context().newCDPSession(page);
+    const set = (value) => cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-transparency", value }] }).catch(() => {});
+    await set("reduce");
+    if (await page.evaluate(() => matchMedia("(prefers-reduced-transparency: reduce)").matches)) {
+      const m = await surfaces();
+      for (const [sel, s] of Object.entries(m.items)) {
+        await expect(w, Promise.resolve(s.filter === "none" && s.color === m.solid), `${sel} is still glass under the prefers-reduced-transparency media query`);
+      }
+    }
+    await set("no-preference");
+  }
+  await scan(page, vp, reduced ? "reduced-transparency" : "normal-transparency");
+}
 
 // ---------- scenarios ----------
 
@@ -1559,7 +1626,11 @@ const scenarios = [
       // The shipped set has no conflicts.
       await expect(w, page.getByText("Shortcut conflict").count().then((n) => n === 0), "the shipped shortcuts conflict with each other");
       const all = rows.filter((r) => r[1] && r[1] !== "Shortcut").map((r) => r[1]);
-      const keyed = all.slice(0, all.length - 4); // the last rows are the built-in keys of a control
+      const builtIn = rows.findIndex((r) => r[0] === "In a control");
+      const keyed = rows.slice(0, builtIn).filter((r) => r[1] && r[1] !== "Shortcut").map((r) => r[1].replace(/\s*Off$/, ""));
+      for (const [action, keys] of [["Go to the first or last row", "HomeorEnd"], ["Check every row of the view", "CtrlA"], ["Check or uncheck the highlighted row", "Space"], ["Go up or down one page of rows", "PageUporPageDown"], ["Check rows as you move", "Shift↑orShift↓"]]) {
+        await expect(w, Promise.resolve(rows.some((r) => r[0] === action && r[1].replace(/\s/g, "") === keys)), `the list of built-in keys is missing ${action}`);
+      }
       await expect(w, Promise.resolve(new Set(keyed).size === keyed.length), `a shortcut is listed twice: ${keyed.join(", ")}`);
     },
   },
@@ -1891,6 +1962,66 @@ const scenarios = [
     },
   },
   {
+    // SET-01: Test key. Works, Rejected and Could not check, each next to its key and announced; one test at a time.
+    name: "settings-keys-test",
+    state: "seeded",
+    query: "&keytest=on",
+    async run(page, vp) {
+      const w = `${vp.label} key test`;
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.getByRole("button", { name: "Test GitHub key" }).waitFor();
+      await scan(page, vp, "settings-keys-test-idle");
+
+      // Busy: the pressed button says so and keeps focus; the other Test buttons wait their turn.
+      await page.getByRole("button", { name: "Test GitHub key" }).click();
+      const busy = page.getByRole("button", { name: "Testing GitHub key" });
+      await busy.waitFor();
+      await expect(w, busy.getAttribute("aria-disabled").then((v) => v === "true"), "the Test button does not say it is busy (aria-disabled)");
+      await expect(w, page.getByRole("button", { name: "Test SecurityTrails key" }).getAttribute("aria-disabled").then((v) => v === "true"), "another key can be tested while one test runs");
+      await expect(w, focusMoves(page, () => document.activeElement?.textContent?.startsWith("Testing") ?? false), "focus left the Test button while it was busy");
+      await page.locator(".set-text").getByText("Testing the key with GitHub").waitFor();
+      await scan(page, vp, "settings-keys-test-busy");
+
+      // Works: shown next to the key, and read out politely.
+      await page.locator(".set-text").getByText("Works. The source accepted it.").waitFor();
+      await expect(w, announced(page, /^GitHub key: Works\.$/), "Works was not announced");
+      await expect(w, focusMoves(page, () => document.activeElement?.textContent?.startsWith("Test") ?? false), "focus left the Test button after the result");
+      await scan(page, vp, "settings-keys-test-works");
+
+      // Rejected, with the provider's name.
+      await page.getByRole("button", { name: "Test SecurityTrails key" }).click();
+      await page.locator(".set-text").getByText("Rejected by SecurityTrails").waitFor();
+      await expect(w, announced(page, /^SecurityTrails key: Rejected by SecurityTrails\.$/), "Rejected was not announced");
+      await scan(page, vp, "settings-keys-test-rejected");
+
+      // Could not check, with the reason.
+      await page.getByRole("button", { name: "Test VirusTotal key" }).click();
+      await page.locator(".set-text").getByText("Couldn't check: VirusTotal did not answer in time").waitFor();
+      await expect(w, announced(page, /^VirusTotal key: Couldn't check: VirusTotal did not answer in time\.$/), "Could not check was not announced");
+      await scan(page, vp, "settings-keys-test-unchecked");
+
+      // The webview never holds the key: only the masked form is on the page, results included.
+      const text = await page.locator("body").innerText();
+      await expect(w, Promise.resolve(!/abcdefghijklmnop|0123456789abcdef/.test(text)), "a key, or most of one, is on the page");
+    },
+  },
+  {
+    // SET-01: Test key is refused while a run uses the passive sources, and says why.
+    name: "settings-keys-test-refused",
+    state: "seeded",
+    query: "&keytest=busy",
+    async run(page, vp) {
+      const w = `${vp.label} key test refused`;
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.getByRole("button", { name: "Test GitHub key" }).click();
+      await page.getByRole("alert").filter({ hasText: "A run is using the passive sources" }).waitFor();
+      await expect(w, page.getByRole("button", { name: "Test GitHub key" }).getAttribute("aria-disabled").then((v) => v == null), "the Test button stayed busy after the refusal");
+      await scan(page, vp, "settings-keys-test-refused");
+    },
+  },
+  {
     // SET-03: the origin of each tool.
     name: "settings-tools-origin",
     state: "seeded",
@@ -1902,6 +2033,657 @@ const scenarios = [
       await expect(`${vp.label} tool origin`, page.getByRole("cell", { name: "Tool pack", exact: true }).count().then((n) => n === 3), "the origin of each tool is not shown");
       await page.getByText("Tool packs are not set up in this build").waitFor();
       await scan(page, vp, "settings-tools-origin");
+    },
+  },
+  // ---------- ONB-05: empty states that explain the next step (fixed outside the results screens) ----------
+  {
+    name: "empty-pipeline",
+    state: "seeded",
+    query: "&run=none&rules=none",
+    async run(page, vp) {
+      const w = `${vp.label} empty pipeline`;
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await page.getByText("No root domain in scope. Add a domain rule in Scope").waitFor();
+      await page.getByText("Nothing has run in this engagement yet.").waitFor();
+      await page.getByText("No runs yet").waitFor();
+      await scan(page, vp, "empty-pipeline");
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await page.getByText("No scope rules yet").waitFor();
+      await expect(w, page.getByRole("button", { name: "Add rule" }).first().isVisible(), "an empty scope has no Add rule action");
+      await scan(page, vp, "empty-scope");
+    },
+  },
+  {
+    name: "empty-scope-out",
+    state: "seeded",
+    query: "&rules=in",
+    async run(page, vp) {
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await page.getByText("No out-of-scope rules. Add the program's exclusions").waitFor();
+      await scan(page, vp, "empty-scope-out");
+    },
+  },
+  {
+    name: "empty-settings-data",
+    state: "seeded",
+    query: "&engagements=none",
+    async run(page, vp) {
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.locator(".subnav").getByRole("button", { name: "Data" }).click();
+      await page.getByText("No engagements yet, so nothing is stored.").waitFor();
+      await scan(page, vp, "empty-settings-data");
+    },
+  },
+  {
+    name: "empty-run-details",
+    state: "seeded",
+    query: "&run=queued&details=empty",
+    async run(page, vp) {
+      const w = `${vp.label} empty run details`;
+      await page.getByText("Run 4 is queued, position 1").waitFor();
+      await page.getByRole("button", { name: "Run details" }).click();
+      await page.getByRole("heading", { level: 1, name: "Run details" }).waitFor();
+      await page.getByText("No stage has started, so no tool has been used yet.").waitFor();
+      await page.getByText("No stage has started yet. The exact arguments").waitFor();
+      await page.getByText("No chunks yet.").waitFor();
+      await expect(w, page.getByRole("button", { name: "Copy all" }).getAttribute("aria-disabled").then((v) => v === "true"), "Copy all is available with nothing to copy");
+      await scan(page, vp, "empty-run-details");
+    },
+  },
+
+  // ---------- NFR-A4: reduced motion and reduced transparency ----------
+  {
+    name: "reduced-motion",
+    state: "seeded",
+    query: "&run=running",
+    async run(page, vp) {
+      const w = `${vp.label} reduced motion`;
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      // The longest animation or transition any element would run.
+      const longest = () =>
+        page.evaluate(() => {
+          let t = 0;
+          for (const el of document.querySelectorAll("*")) {
+            const c = getComputedStyle(el);
+            const ds = [...c.transitionDuration.split(","), ...(c.animationName === "none" ? [] : c.animationDuration.split(","))];
+            for (const d of ds) t = Math.max(t, parseFloat(d) * (d.trim().endsWith("ms") ? 0.001 : 1));
+          }
+          return t;
+        });
+      const looping = () =>
+        page.evaluate(
+          () => [...document.querySelectorAll(".pipe-stage .live, .progress.indeterminate > span, .skeleton")].filter((el) => getComputedStyle(el).animationName !== "none").length,
+        );
+      await page.getByRole("button", { name: "Run details" }).click();
+      await page.getByRole("heading", { level: 1, name: "Run details" }).waitFor();
+      // Clicks a stage button and samples the GSAP thumb on every frame for 700 ms: the positions it passed through.
+      const slide = (label) =>
+        page.evaluate(async (label) => {
+          const seg = document.querySelector('[role="group"][aria-label="Stage"]');
+          const btn = [...seg.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
+          const thumb = seg.querySelector(".seg-thumb");
+          const read = () => Math.round(new DOMMatrix(getComputedStyle(thumb).transform).m41);
+          const from = read();
+          const seen = new Set([from]);
+          btn.click();
+          const end = performance.now() + 700;
+          await new Promise((done) => {
+            const tick = () => {
+              seen.add(read());
+              if (performance.now() < end) requestAnimationFrame(tick);
+              else done(null);
+            };
+            requestAnimationFrame(tick);
+          });
+          return { from, to: btn.offsetLeft, steps: [...seen] };
+        }, label);
+      // Control: without the setting the app does animate, so the checks below mean something.
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      const normal = await longest();
+      await expect(w, Promise.resolve(normal >= 0.05), `control: without the setting nothing animates (longest ${normal}s)`);
+      const a = await slide("Resolve");
+      await expect(w, Promise.resolve(a.steps.length > 2), `control: the GSAP thumb should pass through positions on its way (${JSON.stringify(a)})`);
+      // Reduced motion: CSS transitions and animations are gone, and the GSAP thumb jumps.
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const max = await longest();
+      await expect(w, Promise.resolve(max <= 0.001), `with reduced motion an element still animates for ${max}s`);
+      await expect(w, looping().then((n) => n === 0), "a looping animation (live dot, indeterminate bar, skeleton) still runs under reduced motion");
+      const b = await slide("Probe");
+      await expect(w, Promise.resolve(b.steps.length === 2 && b.steps.includes(b.to)), `the GSAP thumb animated under reduced motion instead of jumping (${JSON.stringify(b)})`);
+      await scan(page, vp, "reduced-motion");
+      await page.getByRole("button", { name: "Back to pipeline" }).click();
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await expect(w, looping().then((n) => n === 0), "a looping animation still runs on the Pipeline screen under reduced motion");
+      await scan(page, vp, "reduced-motion-pipeline");
+    },
+  },
+  {
+    // Without the setting: the glass blurs and is see-through (the control for the next scenario).
+    name: "normal-transparency",
+    state: "seeded",
+    query: "&run=running",
+    async run(page, vp) {
+      await checkTransparency(page, vp, false);
+    },
+  },
+  {
+    // With the OS setting, which reaches the page through the core (system_prefs): solid surfaces.
+    name: "reduced-transparency",
+    state: "seeded",
+    query: "&run=running&transparency=reduce",
+    async run(page, vp) {
+      await checkTransparency(page, vp, true);
+    },
+  },
+  // ---------- S3 review fixes ----------
+  {
+    // WCAG 2.1.4: letter shortcuts can be turned off in Settings, Keyboard, and the choice is kept.
+    name: "settings-single-key",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} single-key shortcuts`;
+      const h1 = (name) => page.getByRole("heading", { level: 1, name });
+      const nav = (name) => page.getByRole("navigation", { name: "Main" }).getByRole("button", { name });
+      const sw = page.getByRole("checkbox", { name: "Single-key shortcuts" });
+      const openKeyboard = async () => {
+        await page.keyboard.press("Control+,");
+        await h1("Settings").waitFor();
+        await keyOn(page, w, /^Keyboard$/, "Enter");
+        await page.getByRole("heading", { level: 2, name: "Keyboard" }).waitFor();
+      };
+      await h1("Pipeline").waitFor();
+      await openKeyboard();
+      await expect(w, sw.isChecked(), "Single-key shortcuts is not on by default");
+      await expect(w, page.getByText(/fire by accident/).count().then((n) => n === 1), "the switch has no plain-words hint");
+      await scan(page, vp, "settings-keyboard-single-key-on");
+      await sw.focus();
+      await page.keyboard.press("Space");
+      await expect(w, sw.isChecked().then((x) => !x), "the switch did not turn off");
+      await expect(w, announced(page, /Single-key shortcuts are off/), "turning the switch off was not announced");
+      await scan(page, vp, "settings-keyboard-single-key-off");
+      // G then L does nothing now; a shortcut with Ctrl still works.
+      await nav(/^Pipeline/).click();
+      await h1("Pipeline").waitFor();
+      await page.locator("h1").focus();
+      await page.keyboard.press("g");
+      await page.keyboard.press("l");
+      await page.waitForTimeout(300);
+      await expect(w, h1("Live hosts").count().then((n) => n === 0), "G then L still navigated with single-key shortcuts off");
+      await page.keyboard.press("Control+,");
+      await h1("Settings").waitFor().catch(() => fail(w, "Ctrl+, stopped working with single-key shortcuts off"));
+      // The choice survives a reload.
+      await page.reload();
+      await h1("Pipeline").waitFor();
+      await page.locator("h1").focus();
+      await page.keyboard.press("g");
+      await page.keyboard.press("l");
+      await page.waitForTimeout(300);
+      await expect(w, h1("Live hosts").count().then((n) => n === 0), "the switch was not kept after a reload");
+      await openKeyboard();
+      await expect(w, sw.isChecked().then((x) => !x), "the switch shows on after a reload");
+      await sw.focus();
+      await page.keyboard.press("Space");
+      await nav(/^Pipeline/).click();
+      await h1("Pipeline").waitFor();
+      await page.locator("h1").focus();
+      await page.keyboard.press("g");
+      await page.keyboard.press("l");
+      await h1("Live hosts").waitFor().catch(() => fail(w, "G then L did not work after the switch was turned back on"));
+    },
+  },
+  {
+    // NFR-P3: a stream of log batches must not re-render the shell, the screen or the table.
+    // The dev build counts renders (src/ui/renderCount.ts); the counts are printed.
+    name: "perf-log-stream",
+    state: "seeded",
+    query: "&run=running",
+    async run(page, vp) {
+      const w = `${vp.label} log stream`;
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      // Log panel: keys stay with their lines while the 2,000-line cap trims the oldest.
+      await page.waitForFunction(() => document.querySelectorAll(".log-line").length > 5);
+      await page.evaluate(() => window.__mock.streamLog(100, 30, 2)); // 3,000 lines
+      await page.waitForTimeout(200);
+      const rows = await page.locator(".log-line").count();
+      await expect(w, Promise.resolve(rows <= 2000 && rows >= 1900), `the log holds ${rows} rows instead of about 2,000`);
+      await page.evaluate(() => {
+        const last = [...document.querySelectorAll(".log-line")].at(-1);
+        last.__probe = last.querySelector(".log-msg").textContent;
+      });
+      await page.evaluate(() => window.__mock.streamLog(1, 5, 0));
+      await page.waitForTimeout(150);
+      const kept = await page.evaluate(() => {
+        const mine = [...document.querySelectorAll(".log-line")].find((l) => l.__probe);
+        return !!mine && mine.querySelector(".log-msg").textContent === mine.__probe;
+      });
+      await expect(w, Promise.resolve(kept), "a log row's DOM node was reused for another line (index keys)");
+      // Results table: render counts while a run streams 20 batches in a second.
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Live hosts/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      await page.waitForTimeout(500);
+      await page.evaluate(() => { window.__renders = {}; });
+      await page.evaluate(() => window.__mock.streamLog(20, 10, 50));
+      await page.waitForTimeout(300);
+      const r = await page.evaluate(() => ({ ...window.__renders }));
+      console.log(`  render counts, 20 log batches, ${vp.label}: ${JSON.stringify(r)}`);
+      await expect(w, Promise.resolve((r.Shell ?? 0) <= 1), `the shell rendered ${r.Shell} times while the log streamed`);
+      // The results screen itself polls for new rows while a run goes (RES-10), so it may render a time or two.
+      await expect(w, Promise.resolve((r.ResultsView ?? 0) <= 2), `the results screen rendered ${r.ResultsView} times while the log streamed`);
+      await expect(w, Promise.resolve((r.ResultsTable ?? 0) <= 1), `the results table rendered ${r.ResultsTable} times while the log streamed`);
+    },
+  },
+  {
+    // L8: the first log batch of a new run can arrive before run_start answers.
+    name: "pipeline-log-early",
+    state: "seeded",
+    query: "&earlylog=1",
+    async run(page, vp) {
+      const w = `${vp.label} early log`;
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await page.getByText("Last run").waitFor();
+      await page.locator("h1").focus();
+      await page.keyboard.press("Control+Enter");
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await page.waitForTimeout(700);
+      const n = await page.locator(".log-line").filter({ hasText: "Run 4 started with the Default profile" }).count();
+      await expect(w, Promise.resolve(n === 1), `the first log batch of the new run shows ${n} times, not once`);
+    },
+  },
+  {
+    // M3: a failed startup call shows an error with Retry, not a blank window.
+    name: "startup-error",
+    state: "seeded",
+    query: "&fail=terms",
+    async run(page, vp) {
+      const w = `${vp.label} startup error`;
+      const title = page.getByRole("heading", { level: 1, name: "Reconio could not start" });
+      await title.waitFor();
+      await expect(w, page.getByRole("alert").getByText(/terms could not be read/).count().then((n) => n === 1), "the error does not say what failed");
+      await expect(w, focusMoves(page, () => document.activeElement?.id === "startup-error-title"), "focus is not on the error heading");
+      await scan(page, vp, "startup-error");
+      await page.evaluate(() => window.__mock.heal());
+      await keyOn(page, w, /^Retry$/, "Enter");
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await expect(w, focusLost(page).then((x) => !x), "focus fell to the page body after Retry");
+    },
+  },
+  {
+    name: "startup-error-engagements",
+    state: "seeded",
+    query: "&fail=engagements",
+    async run(page, vp) {
+      const w = `${vp.label} startup error, engagements`;
+      await page.getByRole("heading", { level: 1, name: "Reconio could not start" }).waitFor();
+      await expect(w, page.getByText(/engagement list could not be read/).count().then((n) => n === 1), "the error does not say what failed");
+      await page.evaluate(() => window.__mock.heal());
+      await page.getByRole("button", { name: "Retry" }).click();
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+    },
+  },
+  {
+    // M4: after one Enter-open, a later pointer-open must not steal focus to the inspector.
+    name: "results-inspector-focus",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} inspector focus`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Subdomains/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Subdomains" }).waitFor();
+      const row = (n) => page.locator(`tr[aria-rowindex="${n}"]`);
+      const sheet = page.getByRole("complementary", { name: "Inspector" });
+      await row(2).locator("td.host").waitFor();
+      await row(2).focus();
+      await page.keyboard.press("Enter");
+      await sheet.waitFor();
+      await expect(w, focusMoves(page, () => document.activeElement?.classList.contains("insp-title") === true), "Enter did not move focus to the inspector heading");
+      await page.keyboard.press("Escape");
+      await sheet.waitFor({ state: "detached" });
+      await expect(w, focusMoves(page, () => document.activeElement?.tagName === "TR"), "Esc did not return focus to the row");
+      if (vp.width < 760) return; // in a narrow window a click opens the inspector over the table, and focus moves in on purpose
+      await row(4).locator("td.host").click();
+      await sheet.waitFor();
+      await page.waitForTimeout(400);
+      await expect(w, activeIs(page, () => document.activeElement?.tagName === "TR" && document.activeElement.getAttribute("aria-rowindex") === "4"), "a click on a row moved focus away from the row");
+    },
+  },
+  {
+    // M5 and L10: the focused row stays in the DOM when scrolled away; Home, End and the page keys; Ctrl+A.
+    name: "results-keys",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} results keys`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Subdomains/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Subdomains" }).waitFor();
+      const row = (n) => page.locator(`tr[aria-rowindex="${n}"]`);
+      await row(2).locator("td.host").waitFor();
+      const total = Number((await page.locator("header.bar .count").textContent()).replace(/\D/g, ""));
+      const at = () => activeIs(page, () => (document.activeElement?.tagName === "TR" ? Number(document.activeElement.getAttribute("aria-rowindex")) : -1));
+      await row(2).focus();
+      // Scrolling far away must not drop focus to the body: the focused row stays rendered.
+      await page.locator(".table-view").evaluate((el) => { el.scrollTop = 30000; });
+      await page.waitForTimeout(400);
+      await expect(w, at().then((n) => n === 2), "the focused row was removed from the DOM and focus fell off when the table scrolled");
+      await page.keyboard.press("End");
+      await expect(w, focusMoves(page, `document.activeElement?.tagName === "TR" && document.activeElement.getAttribute("aria-rowindex") === "${total + 1}"`), "End did not focus the last row");
+      await page.keyboard.press("Home");
+      await expect(w, focusMoves(page, `document.activeElement?.tagName === "TR" && document.activeElement.getAttribute("aria-rowindex") === "2"`), "Home did not focus the first row");
+      await page.keyboard.press("PageDown");
+      await expect(w, focusMoves(page, `Number(document.activeElement?.getAttribute?.("aria-rowindex")) > 3`), "PageDown did not move down a page");
+      const afterDown = await at();
+      await page.keyboard.press("PageUp");
+      await expect(w, focusMoves(page, `Number(document.activeElement?.getAttribute?.("aria-rowindex")) < ${afterDown}`), "PageUp did not move up a page");
+      await scan(page, vp, "results-keys");
+      // Ctrl+A on the header or the scroll area checks every row and selects no page text.
+      await page.getByRole("button", { name: "Host", exact: true }).focus();
+      await page.keyboard.press("Control+A");
+      await expect(w, announced(page, new RegExp(`${total.toLocaleString("en-US")} selected`)), "Ctrl+A on the header did not check every row");
+      await expect(w, activeIs(page, () => window.getSelection()?.toString() === ""), "Ctrl+A selected the page text");
+      await page.keyboard.press("Escape");
+      await page.locator(".table-view").focus();
+      await page.keyboard.press("Control+A");
+      await expect(w, announced(page, new RegExp(`${total.toLocaleString("en-US")} selected`)), "Ctrl+A on the table region did not check every row");
+    },
+  },
+  {
+    // L1: focus after Clear filter and after Retry.
+    name: "results-empty-focus",
+    state: "seeded",
+    query: "&fail=results",
+    async run(page, vp) {
+      const w = `${vp.label} empty focus`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Live hosts/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.getByText("Results could not be loaded").waitFor();
+      await scan(page, vp, "results-load-error");
+      await page.evaluate(() => window.__mock.heal());
+      await keyOn(page, w, /^Retry$/, "Enter");
+      await expect(w, focusMoves(page, () => !!document.activeElement && document.activeElement !== document.body), "focus fell to the page body after Retry");
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      const q = page.getByRole("textbox", { name: "Filter query" });
+      await q.fill("host:nothing-like-this.example");
+      await q.press("Enter");
+      await page.getByText("No rows match this filter").waitFor();
+      await keyOn(page, w, /^Clear filter$/, "Enter");
+      await expect(w, focusMoves(page, () => document.activeElement?.id === "results-filter"), "focus did not move to the filter field after Clear filter");
+    },
+  },
+  {
+    // L2: a filter error that appears after a pause in typing is read out once.
+    name: "results-filter-announce",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} filter announce`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Live hosts/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      const q = page.getByRole("textbox", { name: "Filter query" });
+      await q.click();
+      await page.keyboard.type("nosuchfield:1");
+      await page.locator(".filter-error").waitFor();
+      await expect(w, announced(page, /Filter error at character 1: There is no field called/), "the typed filter error was not announced");
+      await page.evaluate(() => { document.querySelector("#announcer").textContent = ""; });
+      await page.keyboard.type("2");
+      await page.locator(".filter-error").waitFor();
+      await page.waitForTimeout(900);
+      await expect(w, activeIs(page, () => (document.querySelector("#announcer")?.textContent ?? "") === ""), "the same filter error was announced again on the next keystroke");
+    },
+  },
+  {
+    // L5: Table density changes the rows.
+    name: "results-density",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} density`;
+      const height = () => page.locator('tr[aria-rowindex="2"]').evaluate((el) => Math.round(el.getBoundingClientRect().height));
+      const live = () => page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Live hosts/ }).click();
+      await live();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      await expect(w, height().then((h) => h === 36), "comfortable rows are not 36 px");
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.locator(".subnav").getByRole("button", { name: "Performance" }).click();
+      await page.getByRole("group", { name: "Table density" }).getByRole("button", { name: "Compact" }).click();
+      await live();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      await expect(w, height().then((h) => h === 28), "compact rows are not 28 px");
+      await expect(w, page.locator("table.dt.compact").count().then((n) => n === 1), "the table does not carry the compact class");
+      await scan(page, vp, "results-compact");
+      await page.locator(".table-view").evaluate((el) => { el.scrollTop = 4000; });
+      await page.waitForTimeout(300);
+      await expect(w, page.locator("tbody tr[data-key]").count().then((n) => n > 10), "compact rows did not fill the screen after scrolling");
+    },
+  },
+  {
+    // M6: a start refused for scope, for the tool check or by the core takes the user to the Pipeline screen.
+    name: "run-refused-scope",
+    state: "seeded",
+    query: "&scopeblock=1",
+    async run(page, vp) {
+      const w = `${vp.label} refused, scope`;
+      const h1 = (name) => page.getByRole("heading", { level: 1, name });
+      await h1("Pipeline").waitFor();
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await h1("Scope").waitFor();
+      await page.waitForTimeout(300);
+      await openPalette(page);
+      const labels = await optionLabels(page);
+      await expect(w, Promise.resolve(labels.some((l) => l.includes("Run full pipeline") && l.includes("out-of-scope rule"))), "the palette does not give the scope reason next to Run full pipeline");
+      await page.keyboard.press("Escape");
+      await page.locator("h1").focus();
+      await page.keyboard.press("Control+Enter");
+      await h1("Pipeline").waitFor();
+      await expect(w, focusMoves(page, () => document.activeElement?.hasAttribute("data-run-alert") === true), "the reason did not take focus on the Pipeline screen");
+      await expect(w, announced(page, /The run cannot start/), "the refusal was not announced");
+      await scan(page, vp, "run-refused-scope");
+    },
+  },
+  {
+    name: "run-refused-tools",
+    state: "seeded",
+    query: "&toolbad=1",
+    async run(page, vp) {
+      const w = `${vp.label} refused, tools`;
+      const h1 = (name) => page.getByRole("heading", { level: 1, name });
+      await h1("Pipeline").waitFor();
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await h1("Scope").waitFor();
+      await page.waitForTimeout(300);
+      await page.locator("h1").focus();
+      await page.keyboard.press("Control+Enter");
+      await h1("Pipeline").waitFor();
+      await expect(w, focusMoves(page, () => document.activeElement?.hasAttribute("data-run-alert") === true && /httpx is missing/.test(document.activeElement.textContent ?? "")), "the tool reason did not take focus on the Pipeline screen");
+    },
+  },
+  {
+    name: "run-refused-core",
+    state: "seeded",
+    query: "&startfail=1",
+    async run(page, vp) {
+      const w = `${vp.label} refused, core`;
+      const h1 = (name) => page.getByRole("heading", { level: 1, name });
+      await h1("Pipeline").waitFor();
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await h1("Scope").waitFor();
+      await page.locator("h1").focus();
+      await page.keyboard.press("Control+Enter");
+      await h1("Pipeline").waitFor();
+      await expect(w, focusMoves(page, () => document.activeElement?.hasAttribute("data-run-alert") === true && /core refused/.test(document.activeElement.textContent ?? "")), "the core's refusal did not take focus on the Pipeline screen");
+    },
+  },
+  {
+    // L3: a button that works keeps focus (aria-disabled); a failure moves focus to the field or the error.
+    name: "busy-buttons-terms",
+    state: "seeded",
+    query: "&terms=new&slow=1",
+    async run(page, vp) {
+      const w = `${vp.label} busy, terms`;
+      await page.getByRole("heading", { level: 1, name: /Terms of Service/ }).waitFor();
+      await page.getByRole("checkbox").check();
+      const accept = page.getByRole("button", { name: /^Accept and continue/ });
+      await accept.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(200);
+      await expect(w, activeIs(page, () => document.activeElement?.textContent?.startsWith("Accept and continue") === true), "focus left the Accept button while it worked");
+      await expect(w, accept.getAttribute("aria-disabled").then((v) => v === "true"), "Accept is not aria-disabled while it works");
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+    },
+  },
+  {
+    name: "busy-buttons-forms",
+    state: "seeded",
+    query: "&slow=1",
+    async run(page, vp) {
+      const w = `${vp.label} busy, forms`;
+      const nav = (name) => page.getByRole("navigation", { name: "Main" }).getByRole("button", { name });
+      // Save filter: busy keeps focus; a refused name puts focus on the field.
+      await nav(/^Live hosts/).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      const q = page.getByRole("textbox", { name: "Filter query" });
+      await q.fill("status:2xx");
+      await q.press("Enter");
+      await page.locator("header.bar .count").getByText(/ of /).waitFor();
+      const dialog = page.getByRole("dialog", { name: "Save filter" });
+      const save = dialog.getByRole("button", { name: /^Sav/ });
+      for (const [name, wantError] of [["Twos", false], ["twos", true]]) {
+        await page.getByRole("button", { name: "Saved filters" }).click();
+        await page.getByRole("button", { name: "Save current filter" }).click();
+        await dialog.getByLabel("Name").fill(name);
+        await save.focus();
+        await page.keyboard.press("Enter");
+        await page.waitForTimeout(200);
+        await expect(w, activeIs(page, () => document.activeElement?.textContent?.startsWith("Saving") === true), "focus left Save filter while it worked");
+        await expect(w, save.getAttribute("aria-disabled").then((v) => v === "true"), "Save filter is not aria-disabled while it works");
+        if (wantError) {
+          await dialog.getByRole("alert").getByText(/already exists/).waitFor();
+          await expect(w, activeIs(page, () => document.activeElement?.id === "sf-name"), "after a refused name focus is not on the name field");
+          await dialog.getByRole("button", { name: "Cancel" }).click();
+        } else {
+          await dialog.waitFor({ state: "detached" });
+        }
+      }
+      // Create engagement: a name that is taken puts focus on the name field.
+      await page.keyboard.press("Control+K");
+      await paletteField(page).fill("New engagement");
+      await page.keyboard.press("Enter");
+      await page.getByRole("heading", { level: 2, name: "New engagement" }).waitFor();
+      await page.getByLabel("Name", { exact: true }).fill("globex.example");
+      await page.getByRole("checkbox", { name: /I am authorized/ }).check();
+      const create = page.getByRole("button", { name: /^Creat/ });
+      await create.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(200);
+      await expect(w, activeIs(page, () => document.activeElement?.textContent === "Creating"), "focus left Create engagement while it worked");
+      await expect(w, create.getAttribute("aria-disabled").then((v) => v === "true"), "Create engagement is not aria-disabled while it works");
+      await expect(w, focusMoves(page, () => document.activeElement?.id === "e-name"), "after a refused name focus is not on the name field");
+      await scan(page, vp, "engagement-new-name-taken");
+    },
+  },
+  {
+    // L4: no per-message role=status nodes; messages go through the announcer.
+    name: "status-nodes",
+    state: "seeded",
+    query: "&resolvers=partial&program=stale",
+    async run(page, vp) {
+      const w = `${vp.label} status nodes`;
+      const stray = () => page.evaluate(() => [...document.querySelectorAll('[role="status"]')].filter((e) => e.id !== "announcer").length);
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await page.getByText(/Program scope copied 92 days ago/).waitFor();
+      await expect(w, stray().then((n) => n === 0), "the program card inserts a role=status node");
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.locator(".subnav").getByRole("button", { name: "Resolvers" }).click();
+      await page.getByRole("button", { name: "Test resolvers" }).click();
+      await page.getByText("3 of 4 resolvers answered").first().waitFor();
+      await expect(w, announced(page, /3 of 4 resolvers answered/), "the resolver result was not announced");
+      await expect(w, stray().then((n) => n === 0), "Resolvers inserts a role=status node");
+      await page.locator(".subnav").getByRole("button", { name: "About" }).click();
+      await page.getByText("Updates are not set up in this build").first().waitFor();
+      await expect(w, stray().then((n) => n === 0), "Updates inserts a role=status node");
+    },
+  },
+  {
+    // Mock fidelity: the filter language (port, scheme, error, ip as CIDR) and the errors the UI shows.
+    name: "results-filter-language",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} filter language`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Live hosts/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      const q = page.getByRole("textbox", { name: "Filter query" });
+      const count = page.locator("header.bar .count");
+      /** How many rows a filter keeps: the number in the bar, or 0 for the no-match state. */
+      const rows = async (filter) => {
+        await q.fill(filter);
+        await q.press("Enter");
+        await page.waitForTimeout(500);
+        if (await page.getByText("No rows match this filter").count()) return 0;
+        return Number(((await count.textContent()) ?? "").split(" of ")[0].replace(/\D/g, ""));
+      };
+      await expect(w, rows("port:8443").then((n) => n > 0 && n < 200), "port:8443 does not match the second-port responses");
+      await expect(w, rows("scheme:https").then((n) => n > 500), "scheme:https matches too few rows");
+      await expect(w, rows("scheme:http").then((n) => n === 0), "scheme:http matches https rows");
+      await expect(w, rows("error:timeout").then((n) => n > 0), "error:timeout matches nothing");
+      await expect(w, page.locator("td .status").first().textContent().then((t) => /Timeout/.test(t ?? "")), "an error:timeout row does not say Timeout");
+      await expect(w, rows("ip:203.0.113.0/24").then((n) => n > 500), "ip:203.0.113.0/24 does not match the hosts in that range");
+      await expect(w, rows("ip:10.0.0.0/8").then((n) => n === 0), "ip:10.0.0.0/8 matches hosts outside the range");
+      for (const [bad, text] of [["port:99999", "port number from 1 to 65535"], ["scheme:ftp", "Use http or https"], ["ip:999.1.1.1", "CIDR range"]]) {
+        await q.fill(bad);
+        await q.press("Enter");
+        await page.locator(".filter-error").getByText(new RegExp(text)).waitFor({ timeout: 3000 }).catch(() => fail(w, `${bad} shows no error naming "${text}"`));
+      }
+      await scan(page, vp, "results-filter-language-error");
+    },
+  },
+  {
+    // Mock fidelity: saved filter limits, and Open in browser for a URL that is gone.
+    name: "results-saved-limits",
+    state: "seeded",
+    async run(page, vp) {
+      const w = `${vp.label} saved limits`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Live hosts/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Live hosts" }).waitFor();
+      await page.locator('tr[aria-rowindex="2"] td.host').waitFor();
+      const q = page.getByRole("textbox", { name: "Filter query" });
+      await q.fill("status:2xx");
+      await q.press("Enter");
+      await page.locator("header.bar .count").getByText(/ of /).waitFor();
+      const dialog = page.getByRole("dialog", { name: "Save filter" });
+      const openDialog = async () => {
+        await page.getByRole("button", { name: "Saved filters" }).click();
+        await page.getByRole("button", { name: "Save current filter" }).click();
+        await dialog.waitFor();
+      };
+      await openDialog();
+      await dialog.getByLabel("Name").fill("two\u0007x");
+      await dialog.getByRole("button", { name: "Save filter" }).click();
+      await dialog.getByRole("alert").getByText(/control characters/).waitFor({ timeout: 3000 }).catch(() => fail(w, "a name with a control character was accepted"));
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await page.evaluate(async () => {
+        for (let i = 0; i < 200; i++) await window.__TAURI_INTERNALS__.invoke("saved_filter_save", { view: "live", name: `filter ${i}`, query: "status:2xx" });
+      });
+      await openDialog();
+      await dialog.getByLabel("Name").fill("one too many");
+      await dialog.getByRole("button", { name: "Save filter" }).click();
+      await dialog.getByRole("alert").getByText(/200 saved filters/).waitFor({ timeout: 3000 }).catch(() => fail(w, "the 201st saved filter was accepted"));
+      await scan(page, vp, "dialog-save-filter-cap");
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      // Open in browser for a URL that has gone: the core's not_found message is announced.
+      await q.fill("");
+      await q.press("Enter");
+      await page.locator('tr[aria-rowindex="2"]').focus();
+      await page.keyboard.press("Enter");
+      const sheet = page.getByRole("complementary", { name: "Inspector" });
+      await sheet.getByRole("button", { name: /^Open in browser/ }).first().waitFor();
+      await page.evaluate(() => window.__mock.dropAllLive());
+      await sheet.getByRole("button", { name: /^Open in browser/ }).first().click();
+      await expect(w, announced(page, /no longer in the engagement/), "a URL that is gone gave no message");
     },
   },
 ];

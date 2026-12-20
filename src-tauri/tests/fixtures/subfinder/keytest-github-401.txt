@@ -1,0 +1,22 @@
+# subfinder 2.17.0, windows-msvc, args: -s github -d example.com -v -timeout 10 -max-time 1 -duc -nc; exit code 0
+E|
+E|               __    _____           __         
+E|   _______  __/ /_  / __(_)___  ____/ /__  _____
+E|  / ___/ / / / __ \/ /_/ / __ \/ __  / _ \/ ___/
+E| (__  ) /_/ / /_/ / __/ / / / / /_/ /  __/ /    
+E|/____/\__,_/_.___/_/ /_/_/ /_/\__,_/\___/_/
+E|
+E|		projectdiscovery.io
+E|
+E|[INF] Loading provider config from pc-github.yaml
+E|[DBG] Selected source(s) for this search: github
+E|[DBG] Selected source(s) for this search: github
+E|[INF] Enumerating subdomains for example.com
+E|[DBG] Response for failed request against https://api.github.com/search/code?per_page=100&q=example.com&sort=created&order=asc:
+E|{
+E|  "message": "Bad credentials",
+E|  "documentation_url": "https://docs.github.com/rest",
+E|  "status": "401"
+E|}
+E|[WRN] Encountered an error with source github: unexpected status code 401 received from https://api.github.com/search/code?per_page=100&q=example.com&sort=created&order=asc
+E|[INF] Found 0 subdomains for example.com in 667 milliseconds 666 microseconds

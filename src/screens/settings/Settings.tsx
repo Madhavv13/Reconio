@@ -5,6 +5,7 @@ import { asAppError, dataFolderReveal, dataInfo, settingsGet, settingsSet, type 
 import { Segmented } from "../../ui/Segmented";
 import { fmtBytes } from "../../ui/format";
 import { announce } from "../../ui/a11y";
+import { setDensityPref } from "../../state/prefs";
 import { TableWrap } from "../../ui/TableWrap";
 import { ApiKeys } from "./ApiKeys";
 import { KeyboardSection } from "./KeyboardSection";
@@ -160,6 +161,11 @@ function DataSection() {
           <span className="field-hint">Every engagement has its own folder and database here.</span>
         </div>
       </div>
+      {d && d.engagements.length === 0 ? (
+        <div className="state" style={{ padding: "var(--space-6)" }}>
+          <div className="state-text">No engagements yet, so nothing is stored. Open the engagement switcher in the sidebar and choose New engagement.</div>
+        </div>
+      ) : (
       <TableWrap label="Storage per engagement">
       <table className="dt">
         <thead><tr><th>Engagement</th><th>State</th><th className="num">Size</th></tr></thead>
@@ -170,6 +176,7 @@ function DataSection() {
         </tbody>
       </table>
       </TableWrap>
+      )}
     </Panel>
   );
 }
@@ -190,7 +197,10 @@ export function Settings({ start }: { start?: SettingsSection }) {
     setError(null);
     setSaved(false);
     try {
-      setS(await settingsSet(next));
+      const stored = await settingsSet(next);
+      setS(stored);
+      // The results tables follow the density at once.
+      setDensityPref(stored.performance.density);
       setSaved(true);
       announce("Saved.");
       return true;

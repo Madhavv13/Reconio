@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { Activity, AlertTriangle, Ban, Briefcase, Download, Globe, History, List, Network, Pause, Play, Plus, RotateCcw, Search, Settings as SettingsIcon, Shield, Square } from "lucide-react";
 import { Sidebar, type NavItem } from "./shell/Sidebar";
 import { Screen } from "./shell/Screen";
@@ -9,6 +9,7 @@ import { CommandsProvider, useCommands, type Command } from "./state/commands";
 import { PipelineBar, type RunDialog } from "./shell/PipelineBar";
 import { PaletteHost, openPalette } from "./shell/CommandPalette";
 import { IntegrityBanner } from "./shell/IntegrityBanner";
+import { StartupError } from "./shell/StartupError";
 import { PipelineScreen } from "./screens/pipeline/PipelineScreen";
 import { InterruptedDialog } from "./screens/pipeline/RunBanners";
 import { RunDetailsScreen } from "./screens/run-details/RunDetails";
@@ -16,7 +17,7 @@ import { DroppedScreen } from "./screens/dropped/Dropped";
 import { ThirdPartyScreen } from "./screens/third-party/ThirdParty";
 import { ResultsScreen } from "./screens/results/Results";
 import { ExportScreen } from "./screens/export/ExportScreen";
-import { asAppError, isActiveRun, onboardingDone, resultsCounts, termsGet, type ExportPreset, type ResultCounts, type RunView, type TermsView, type View } from "./ipc";
+import { appReady, asAppError, isActiveRun, onboardingDone, resultsCounts, scopeList, termsGet, type ExportPreset, type ResultCounts, type RunView, type TermsView, type View } from "./ipc";
 import { Onboarding } from "./screens/onboarding/Onboarding";
 import { Terms } from "./screens/terms/Terms";
 import { NewEngagement } from "./screens/engagement-new/NewEngagement";
@@ -25,7 +26,9 @@ import { EngagementSettings } from "./screens/engagement-settings/EngagementSett
 import { SECTIONS as SETTINGS_SECTIONS, Settings, type SettingsSection } from "./screens/settings/Settings";
 import { FILTER_INPUT_ID } from "./screens/results/FilterBar";
 import { fmt } from "./ui/format";
+import { useTools } from "./screens/settings/useTools";
 import { announce } from "./ui/a11y";
+import { countRender } from "./ui/renderCount";
 
 type ScreenId = "pipeline" | "run-details" | "third-party" | "subdomains" | "resolved" | "live" | "dropped" | "scope" | "export" | "engagement" | "settings" | "new";
 const RESULT_VIEWS: ScreenId[] = ["subdomains", "resolved", "live"];
@@ -59,12 +62,17 @@ function useResultCounts(engagementId: string | undefined, run: RunView | null):
 }
 
 function Shell() {
-  const { loaded, list, active, open } = useEngagement();
-  const { view: run, startPicked, starting, pause, resume, stop } = useRun();
+  countRender("Shell");
+  const { loaded, list, active, open, loadError, retryLoad } = useEngagement();
+  const { view: run, startPicked, starting, startError, pause, resume, stop } = useRun();
   const counts = useResultCounts(active?.engagement.id, run);
   const [onboarded, setOnboarded] = useState<boolean | null>(null);
   // PRD 15.3: the terms must be accepted before onboarding or anything else, and again if they change.
   const [terms, setTerms] = useState<TermsView | null>(null);
+  // M3: a failed startup call shows an error with Retry instead of a blank window.
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   // J1 step 5 and J2: the Pipeline screen, with Run full pipeline as its one primary action.
   const [screen, setScreen] = useState<ScreenId>("pipeline");
   // The run that Run details and Dropped by scope show; null means the latest.
@@ -101,6 +109,32 @@ function Shell() {
   const noEngagement = !active && (list?.length ?? 0) === 0;
   const current: ScreenId = noEngagement && screen !== "settings" ? "new" : screen;
   const running = isActiveRun(run);
+  // M6: why a run cannot start for scope or tools, the same reasons the Pipeline screen shows.
+  // The palette lists them next to Run full pipeline, and Ctrl+Enter takes the user to the
+  // Pipeline screen, where the error is visible and focused.
+  const { block: toolBlock } = useTools();
+  const [scopeBlock, setScopeBlock] = useState<string | null>(null);
+  const ruleCount = active?.rule_count;
+  useEffect(() => {
+    if (!engagementId) return setScopeBlock(null);
+    let live = true;
+    scopeList().then((v) => live && setScopeBlock(v.block?.message ?? null), () => {});
+    return () => { live = false; };
+  }, [engagementId, ruleCount, current]);
+  const [refusals, setRefusals] = useState(0);
+  const goPipelineWith = (reason: string) => {
+    announce(`The run cannot start. ${reason}`);
+    setPickedRun(null);
+    setProgramFocus(false);
+    setScreen("pipeline");
+    setRefusals((n) => n + 1);
+  };
+  // The core can still refuse a start the checks above allowed: show its reason on the Pipeline screen.
+  useEffect(() => {
+    if (!startError) return;
+    setScreen("pipeline");
+    setRefusals((n) => n + 1);
+  }, [startError]);
   // The pipeline bar, which owns the Pause, Resume and Stop buttons, shows on every screen but New engagement.
   const barShown = running && current !== "new";
   useEffect(() => {
@@ -115,6 +149,8 @@ function Shell() {
     [current === "new", "Finish or cancel the new engagement first."],
     [running, `Run ${rid} is already ${rstate === "queued" ? "queued" : "active"}.`],
     [starting, "A run is starting."],
+    [!!scopeBlock, scopeBlock ?? ""],
+    [!!toolBlock, `The tool check failed. ${toolBlock}`],
   );
   const pauseWhy = runWhy([!barShown, "No run is active."], [rstate !== "running", `Run ${rid} is ${rstate}, so it cannot be paused now.`]);
   const resumeWhy = runWhy([!barShown, "No run is active."], [rstate !== "paused" && rstate !== "interrupted", `Run ${rid} is ${rstate}. Only a paused or interrupted run can resume.`]);
@@ -136,7 +172,7 @@ function Shell() {
         },
       })),
     { id: "engagement.new", group: "Engagements", label: "New engagement", keywords: "create add", icon: Plus, run: go("new") },
-    { id: "run.start", group: "Run", label: "Run full pipeline", keywords: "start scan recon", keys: "Ctrl+Enter", typing: false, icon: Play, enabled: !startWhy, why: startWhy, run: () => void startPicked() },
+    { id: "run.start", group: "Run", label: "Run full pipeline", keywords: "start scan recon", keys: "Ctrl+Enter", typing: false, icon: Play, enabled: !startWhy, why: startWhy, run: () => void startPicked(), onRefused: () => (startWhy && (scopeBlock || toolBlock) ? goPipelineWith(startWhy) : startWhy && announce(startWhy)) },
     {
       id: "run.pause", group: "Run", label: "Pause run", keywords: "hold wait", icon: Pause, enabled: !pauseWhy, why: pauseWhy,
       run: () => pause().then(() => announce(`Pausing run ${rid}. Unfinished chunks wait for Resume.`), failed),
@@ -182,16 +218,44 @@ function Shell() {
   const signature = JSON.stringify(goTo.map((c) => [c.id, c.label, c.enabled, c.why]));
   useCommands(onboarded && termsOk ? goTo : [], [onboarded, termsOk, signature]);
 
+  const loadStartup = useCallback(
+    () =>
+      Promise.all([onboardingDone(), termsGet()]).then(
+        ([o, t]) => {
+          setOnboarded(o);
+          setTerms(t);
+          setBootError(null);
+        },
+        (e) => setBootError(asAppError(e).message),
+      ),
+    [],
+  );
   useEffect(() => {
-    onboardingDone().then(setOnboarded);
-    termsGet().then(setTerms);
-  }, []);
+    void loadStartup();
+  }, [loadStartup]);
+  const retryStartup = () => {
+    setRetrying(true);
+    announce("Retrying.");
+    Promise.all([loadError ? retryLoad() : null, bootError ? loadStartup() : null]).finally(() => {
+      setRetrying(false);
+      setAttempt((n) => n + 1);
+    });
+  };
+
+  // NFR-P1: once the first screen has painted, tell the core, which records the start-up time.
+  useEffect(() => {
+    if (!loaded || onboarded === null) return;
+    const id = requestAnimationFrame(() => requestAnimationFrame(() => void appReady().catch(() => {})));
+    return () => cancelAnimationFrame(id);
+  }, [loaded, onboarded]);
 
   // If the last engagement is gone (deleted), open the most recent remaining one.
   useEffect(() => {
     if (loaded && !active && list && list.length > 0) open(list[0].id);
   }, [loaded, active, list, open]);
 
+  const problem = loadError ?? bootError;
+  if (problem && (!loaded || onboarded === null || terms === null)) return <StartupError message={problem} busy={retrying} attempt={attempt} onRetry={retryStartup} />;
   if (!loaded || onboarded === null || terms === null) return null;
 
   if (terms.needs_acceptance) return <Terms view={terms} onAccepted={setTerms} />;
@@ -237,6 +301,7 @@ function Shell() {
     ),
     pipeline: () => (
       <PipelineScreen
+        focusError={refusals}
         onEditScope={() => setScreen("scope")}
         onCustomize={() => setScreen("settings")}
         onDetails={(id) => { setPickedRun(id); setScreen("run-details"); }}

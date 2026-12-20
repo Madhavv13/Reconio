@@ -29,6 +29,8 @@ pub enum ErrorCode {
     NotConfigured,
     /// The terms of use have not been accepted (PRD 15.3).
     TermsNotAccepted,
+    /// The same kind of action is already going (a key test), or a run holds what it needs.
+    Busy,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
