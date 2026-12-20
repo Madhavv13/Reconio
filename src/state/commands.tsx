@@ -5,6 +5,7 @@
 // handler runs a command when its shortcut is pressed. Nothing else listens for global keys.
 import { createContext, useContext, useEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
+import { singleKeyShortcuts } from "./prefs";
 
 /** "General" holds the palette's own shortcut: it appears in Settings → Keyboard, not in the palette. */
 export type CommandGroup = "General" | "Engagements" | "Run" | "Go to" | "Results" | "Saved filters" | "Export" | "Settings";
@@ -116,6 +117,14 @@ const typing = (t: EventTarget | null) => {
   return !!el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
 };
 
+/** A chord that needs Ctrl, Cmd or Alt. Shift alone does not count: "Shift+G" is still a letter key. */
+const hasModifier = (chord: string) => chord.startsWith("ctrl+") || chord.startsWith("alt+");
+
+/** True when a command's shortcut is made of keys that need no modifier (G then L, "/"). WCAG
+ *  2.1.4 lets the user turn these off, so the global handler skips them when the switch in
+ *  Settings → Keyboard is off. A sequence counts as plain when any of its chords has no modifier. */
+export const isSingleKey = (keys: string) => parseKeys(keys).some((k) => !hasModifier(k));
+
 /** How long the second chord of a sequence ("G" then "L") may take. */
 const SEQ_MS = 1200;
 
@@ -129,7 +138,7 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
       if (e.defaultPrevented || e.isComposing) return;
       const chord = chordOf(e);
       if (!chord) return;
-      const modified = chord.startsWith("ctrl+") || chord.startsWith("alt+");
+      const modified = hasModifier(chord);
       // A dialog, including the palette, keeps its own keys: nothing global fires behind it.
       // Plain keys belong to the field being typed in; modified ones such as Ctrl+K work there
       // unless the command says `typing: false`.
@@ -137,7 +146,8 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
       const inField = typing(e.target);
       if (!modified && inField) return;
       const seq = pending && Date.now() - at < SEQ_MS ? [pending, chord] : null;
-      const cmds = store.all().filter((c) => c.keys && c.enabled !== false && !(inField && c.typing === false));
+      const plainOk = singleKeyShortcuts();
+      const cmds = store.all().filter((c) => c.keys && c.enabled !== false && !(inField && c.typing === false) && (plainOk || !isSingleKey(c.keys)));
       const match = (want: string[]) => cmds.find((c) => {
         const k = parseKeys(c.keys!);
         return k.length === want.length && k.every((x, i) => x === want[i]);
