@@ -41,6 +41,8 @@ export function ColumnsMenu({ layout }: { layout: LayoutState<Col> }) {
       iconOnly
       panelLabel="Columns"
       width={320}
+      // The saved layout is still being read: an edit now would be overwritten when it arrives.
+      unavailable={!layout.ready}
     >
       {() => (
         <>
