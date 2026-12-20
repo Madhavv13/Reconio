@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { filterParse, type FilterError, type View } from "../../ipc";
+import { announce } from "../../ui/a11y";
+import { fmt } from "../../ui/format";
 
 /** Each view's filter for this session, per engagement. Saved filters (RES-05) come later. */
 const session = new Map<string, string>();
@@ -44,6 +46,8 @@ export function useFilter(view: View, scope: string): FilterState {
   const seq = useRef(0);
   const typing = useRef<number | undefined>(undefined);
   const showing = useRef<number | undefined>(undefined);
+  // The error last read out, so the same one is not read again on the next keystroke.
+  const said = useRef("");
 
   useEffect(() => () => {
     window.clearTimeout(typing.current);
@@ -58,9 +62,25 @@ export function useFilter(view: View, scope: string): FilterState {
       const e = await filterParse(view, t).catch(() => null);
       if (n !== seq.current) return e;
       if (e) {
-        if (errorDelay === 0) setError(e);
-        else showing.current = window.setTimeout(() => n === seq.current && setError(e), errorDelay);
+        const key = `${e.pos}:${e.len}:${e.message}`;
+        if (errorDelay === 0) {
+          // Enter, Escape, a chip: the caller reads the error out.
+          said.current = key;
+          setError(e);
+        } else {
+          showing.current = window.setTimeout(() => {
+            if (n !== seq.current) return;
+            setError(e);
+            // Typing: the error appears after a pause and nothing else says so (4.1.3). Read it
+            // once when it first shows or changes, not on every keystroke that leaves it as it was.
+            if (said.current !== key) {
+              said.current = key;
+              announce(`Filter error at character ${fmt(e.pos + 1)}: ${e.message}`);
+            }
+          }, errorDelay);
+        }
       } else {
+        said.current = "";
         setError(null);
         setActive(t.trim());
         session.set(key, t);

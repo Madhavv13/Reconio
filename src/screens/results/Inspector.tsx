@@ -90,7 +90,7 @@ type Props = {
   /** Known from the row, so the head shows at once while the details load. */
   host: string;
   view: View;
-  /** Bumped when Enter opens a row: focus moves to the inspector's heading. */
+  /** Bumped when Enter opens a row: focus moves to the inspector's heading. 0 means no request. */
   focusToken: number;
   onClose: () => void;
   onShowIn: (view: View, host: string) => void;
@@ -124,8 +124,13 @@ export function Inspector({ id, host, view, focusToken, onClose, onShowIn }: Pro
     };
   }, [id, tries]);
 
+  // Each request to focus the heading is acted on once. Results zeroes the token when the
+  // inspector closes, so a later opening by pointer does not repeat an old Enter (M4).
+  const handled = useRef(0);
   useEffect(() => {
-    if (focusToken) title.current?.focus();
+    if (!focusToken || focusToken === handled.current) return;
+    handled.current = focusToken;
+    title.current?.focus();
   }, [focusToken]);
 
   const cur = d && d.id === id ? d : null;
