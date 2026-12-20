@@ -12,7 +12,7 @@ const None = ({ text = "None" }: { text?: string }) => <span className="faint">{
 
 /** One value per line, so a long list never runs off the sheet. */
 const Lines = ({ items, empty = "None" }: { items: string[]; empty?: string }) =>
-  items.length ? <>{items.map((x, i) => <div key={`${i}-${x}`}>{x}</div>)}</> : <None text={empty} />;
+  items.length ? <>{items.map((x, i) => <div key={`${i}-${x}`}><bdi>{x}</bdi></div>)}</> : <None text={empty} />;
 
 const DECISION: Record<string, string> = { held: "Held, waiting for your choice", probe: "Probe", skip: "Skip, not probed" };
 
@@ -50,19 +50,19 @@ function Response({ h }: { h: LiveRow }) {
   return (
     <div className="well insp-response">
       <div className="insp-url">
-        <span className="data">{h.url}</span>
+        <span className="data"><bdi>{h.url}</bdi></span>
         <StatusChip status={h.status} error={h.error} />
       </div>
       <dl className="kv">
-        <dt>Title</dt><dd>{h.title || <None text={h.status == null ? "No response" : "No title"} />}</dd>
-        <dt>Server</dt><dd>{h.server || <None />}</dd>
+        <dt>Title</dt><dd>{h.title ? <bdi>{h.title}</bdi> : <None text={h.status == null ? "No response" : "No title"} />}</dd>
+        <dt>Server</dt><dd>{h.server ? <bdi>{h.server}</bdi> : <None />}</dd>
         <dt>Technologies</dt><dd><Lines items={h.tech} empty="None found" /></dd>
-        <dt>Content type</dt><dd>{h.content_type || <None />}</dd>
+        <dt>Content type</dt><dd>{h.content_type ? <bdi>{h.content_type}</bdi> : <None />}</dd>
         <dt>Length</dt><dd>{h.length != null ? `${fmt(h.length)} bytes` : <None />}</dd>
         <dt>Response time</dt><dd>{h.time_ms != null ? `${fmt(h.time_ms)} ms` : <None />}</dd>
-        <dt>IP</dt><dd>{h.ip || <None />}</dd>
-        <dt>CDN</dt><dd>{h.cdn || <None text="No" />}</dd>
-        {h.location && <><dt>Redirects to</dt><dd>{h.location}<div className="faint">Recorded, not followed</div></dd></>}
+        <dt>IP</dt><dd>{h.ip ? <bdi>{h.ip}</bdi> : <None />}</dd>
+        <dt>CDN</dt><dd>{h.cdn ? <bdi>{h.cdn}</bdi> : <None text="No" />}</dd>
+        {h.location && <><dt>Redirects to</dt><dd><bdi>{h.location}</bdi><div className="faint">Recorded, not followed</div></dd></>}
       </dl>
       <button type="button" className="btn btn-sm btn-plain insp-open" aria-label={`Open in browser: ${h.url}`} onClick={() => void open(h)}>
         <ExternalLink {...ic} />Open in browser
@@ -148,7 +148,7 @@ export function Inspector({ id, host, view, focusToken, onClose, onShowIn }: Pro
     >
       <div className="sheet-head">
         <div className="grow">
-          <h2 className="data insp-title" ref={title} tabIndex={-1}>{host}</h2>
+          <h2 className="data insp-title" ref={title} tabIndex={-1}><bdi>{host}</bdi></h2>
           {cur && (
             <div className="row wrap">
               {first && <StatusChip status={first.status} error={first.error} />}
@@ -156,7 +156,7 @@ export function Inspector({ id, host, view, focusToken, onClose, onShowIn }: Pro
               {first?.cdn && <span className="tag">CDN</span>}
               {cur.wildcard && <span className="tag">Wildcard</span>}
               {cur.pending && <span className="tag">Pending scope</span>}
-              {cur.third_party && <span className="tag">{cur.third_party.provider === "unknown" ? "Third party" : cur.third_party.provider}</span>}
+              {cur.third_party && <span className="tag">{cur.third_party.provider === "unknown" ? "Third party" : <bdi>{cur.third_party.provider}</bdi>}</span>}
             </div>
           )}
         </div>
@@ -211,8 +211,8 @@ export function Inspector({ id, host, view, focusToken, onClose, onShowIn }: Pro
             <Section title="Third party">
               <div className="well">
                 <dl className="kv">
-                  <dt>Provider</dt><dd>{cur.third_party.provider === "unknown" ? "Unknown third party" : cur.third_party.provider}</dd>
-                  <dt>Points to</dt><dd>{cur.third_party.target || <None />}</dd>
+                  <dt>Provider</dt><dd>{cur.third_party.provider === "unknown" ? "Unknown third party" : <bdi>{cur.third_party.provider}</bdi>}</dd>
+                  <dt>Points to</dt><dd>{cur.third_party.target ? <bdi>{cur.third_party.target}</bdi> : <None />}</dd>
                   <dt>Decision</dt><dd>{DECISION[cur.third_party.decision] ?? cur.third_party.decision}</dd>
                   {how(cur.third_party) && <><dt>How</dt><dd>{how(cur.third_party)}</dd></>}
                   {cur.third_party.decided_by && <><dt>Decided by</dt><dd>{cur.third_party.decided_by}</dd></>}
@@ -223,7 +223,7 @@ export function Inspector({ id, host, view, focusToken, onClose, onShowIn }: Pro
           )}
 
           <Section title="Sources">
-            {cur.sources.length ? <div className="row wrap">{cur.sources.map((s) => <span key={s} className="tag">{s}</span>)}</div> : <p className="muted">None recorded.</p>}
+            {cur.sources.length ? <div className="row wrap">{cur.sources.map((s) => <span key={s} className="tag"><bdi>{s}</bdi></span>)}</div> : <p className="muted">None recorded.</p>}
           </Section>
 
           <Section title="History">
