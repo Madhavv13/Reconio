@@ -1,0 +1,151 @@
+name: Release
+
+# Builds unsigned installers for every platform and publishes them, with SHA256SUMS.txt, as a GitHub
+# pre-release. Runs on a version tag (v0.1.0) or by hand. Signing and notarization come later, when
+# the keys exist; until then the website says the builds are unsigned and how to open them.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (for example v0.1.0)"
+        required: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+            artifact: windows-x64
+          - name: macOS Apple silicon
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg
+            artifact: macos-arm64
+          - name: macOS Intel
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: dmg
+            artifact: macos-x64
+          - name: Linux x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb,rpm
+            artifact: linux-x64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.target }}
+
+      - name: Install system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libdbus-1-dev pkg-config patchelf rpm xdg-utils
+
+      - name: Install packages
+        run: npm ci
+
+      - name: Fetch and verify pinned tools
+        run: npm run fetch-tools -- --target ${{ matrix.target }}
+
+      # linuxdeploy is itself an AppImage and the runner has no FUSE.
+      - name: Build installers (unsigned)
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm run tauri build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      # Gives every file a name that says its platform, so the release page is unambiguous.
+      - name: Collect installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="out"; mkdir -p "$out"
+          b="src-tauri/target/${{ matrix.target }}/release/bundle"
+          ver=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          case "${{ matrix.artifact }}" in
+            windows-x64)
+              cp "$b"/msi/*.msi   "$out/Reconio_${ver}_windows_x64.msi"
+              cp "$b"/nsis/*.exe  "$out/Reconio_${ver}_windows_x64-setup.exe" ;;
+            macos-arm64)
+              cp "$b"/dmg/*.dmg   "$out/Reconio_${ver}_macos_apple-silicon.dmg" ;;
+            macos-x64)
+              cp "$b"/dmg/*.dmg   "$out/Reconio_${ver}_macos_intel.dmg" ;;
+            linux-x64)
+              cp "$b"/appimage/*.AppImage "$out/Reconio_${ver}_linux_x86_64.AppImage"
+              cp "$b"/deb/*.deb           "$out/Reconio_${ver}_linux_amd64.deb"
+              cp "$b"/rpm/*.rpm           "$out/Reconio_${ver}_linux_x86_64.rpm" ;;
+          esac
+          ls -la "$out"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish pre-release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist-release
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          ver=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          notes="Unsigned beta builds of Reconio ${ver} for Windows, macOS (Apple silicon and Intel) and Linux. Verify each file against SHA256SUMS.txt. Use Reconio only against targets you are authorized to test."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            gh release create "$TAG" dist-release/* --prerelease --target "$GITHUB_SHA" \
+              --title "Reconio ${ver} (beta)" --notes "$notes"
+          fi
