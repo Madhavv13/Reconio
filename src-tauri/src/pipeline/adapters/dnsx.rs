@@ -133,7 +133,15 @@ mod tests {
         assert_eq!(a.host, "a.acme.example");
         assert_eq!(a.ips(), ["10.0.0.5", "203.0.113.5", "10.0.0.6"].map(|s| s.parse::<IpAddr>().unwrap()));
         assert_eq!(a.cname, ["evil.com/.x.example", "shop.myshopify.com"], "a CNAME target is kept so it can be flagged");
-        for bad in ["evil.com/.acme.example", "a\\\\b.acme.example", "x@acme.example", "a b.acme.example", "a\\u0000.acme.example", "*.acme.example", "a..acme.example"] {
+        for bad in [
+            "evil.com/.acme.example",
+            "a\\\\b.acme.example",
+            "x@acme.example",
+            "a b.acme.example",
+            "a\\u0000.acme.example",
+            "*.acme.example",
+            "a..acme.example",
+        ] {
             assert!(parse(&format!(r#"{{"host":"{bad}","a":["203.0.113.5"]}}"#), &mut st).is_none(), "{bad}");
         }
         assert_eq!(st.failures, 7);

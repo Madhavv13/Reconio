@@ -3,12 +3,13 @@
 //! as `evil.com/.acme.example`, which ends in an in-scope suffix, can never get through.
 
 use proptest::prelude::*;
-use reconio_lib::pipeline::adapters::{dnsx, httpx, subfinder, valid_host, ParseStats};
+use reconio_lib::pipeline::adapters::{ParseStats, dnsx, httpx, subfinder, valid_host};
 use reconio_lib::scope::{Effect, Matcher, Rule, Verdict};
 use std::net::IpAddr;
 
 fn ldh(h: &str) -> bool {
-    h.len() <= 253 && h.split('.').all(|l| (1..=63).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
+    h.len() <= 253
+        && h.split('.').all(|l| (1..=63).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
 }
 
 proptest! {

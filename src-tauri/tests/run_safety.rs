@@ -92,11 +92,7 @@ fn log_path(resolver: &str) -> PathBuf {
 /// What the fake tool was sent as `role` (`dnsx`, `httpx`), wildcard probe names left out.
 fn sent(resolver: &str, role: &str) -> Vec<String> {
     let text = std::fs::read_to_string(log_path(resolver)).unwrap_or_default();
-    text.lines()
-        .filter_map(|l| l.split_once('\t'))
-        .filter(|(r, h)| *r == role && !h.starts_with("rw-"))
-        .map(|(_, h)| h.to_string())
-        .collect()
+    text.lines().filter_map(|l| l.split_once('\t')).filter(|(r, h)| *r == role && !h.starts_with("rw-")).map(|(_, h)| h.to_string()).collect()
 }
 
 fn db(eng: &Eng) -> Connection {
@@ -133,7 +129,14 @@ async fn wait_for(ev: &Collect, limit: Duration, f: impl Fn(&RunView) -> bool) {
 async fn start(eng: &Eng, s: Settings) -> (Arc<RunManager>, Arc<Collect>) {
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: s, profile: ProfileName::Default, tools: Some(tools()), terms: terms() };
+    let req = StartRequest {
+        engagement_id: eng.id.clone(),
+        folder: eng.folder.clone(),
+        settings: s,
+        profile: ProfileName::Default,
+        tools: Some(tools()),
+        terms: terms(),
+    };
     m.start(req, ev.clone()).await.unwrap();
     (m, ev)
 }
@@ -281,7 +284,11 @@ async fn a_response_from_an_address_dnsx_did_not_record_is_dropped() {
     wait_done(&m, &eng.id, Duration::from_secs(60)).await;
     let c = db(&eng);
     assert_eq!(state_of(&c), "completed");
-    assert_eq!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url LIKE '%//drift.drift.example%'"), 0, "no row for the host that answered from another address");
+    assert_eq!(
+        count(&c, "SELECT COUNT(*) FROM http_service WHERE url LIKE '%//drift.drift.example%'"),
+        0,
+        "no row for the host that answered from another address"
+    );
     assert!(count(&c, "SELECT COUNT(*) FROM http_service WHERE url LIKE '%//www.drift.%'") == 1, "the others are kept");
     let probe: Vec<_> = drops(&c, "probe").into_iter().filter(|(_, r)| r == "dns_mismatch").collect();
     assert_eq!(probe.len(), 1, "{probe:?}");

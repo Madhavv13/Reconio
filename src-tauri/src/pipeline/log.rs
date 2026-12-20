@@ -90,7 +90,11 @@ impl RunLog {
     pub fn open(engagement_folder: &Path, run_id: i64) -> RunLog {
         let path = path(engagement_folder, run_id);
         let dir = path.parent().unwrap_or(engagement_folder);
-        let (file, problem) = match private::refuse_link(dir).and_then(|_| std::fs::create_dir_all(dir)).and_then(|_| private::refuse_link(dir)).and_then(|_| private::refuse_link(&path)) {
+        let (file, problem) = match private::refuse_link(dir)
+            .and_then(|_| std::fs::create_dir_all(dir))
+            .and_then(|_| private::refuse_link(dir))
+            .and_then(|_| private::refuse_link(&path))
+        {
             Ok(()) => (OpenOptions::new().create(true).append(true).open(&path).ok(), None),
             Err(e) => (None, Some(format!("The log is not written to disk: {e}"))),
         };

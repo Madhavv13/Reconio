@@ -65,7 +65,8 @@ async fn an_update_is_refused_while_a_run_is_active_and_allowed_after() {
         folder: folder.clone(),
         settings: Settings::default(),
         profile: ProfileName::Default,
-        tools: Some(tools()), terms: terms(),
+        tools: Some(tools()),
+        terms: terms(),
     };
     m.start(req, Arc::new(Quiet)).await.unwrap();
 

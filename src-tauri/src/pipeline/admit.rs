@@ -132,7 +132,14 @@ mod tests {
     #[test]
     fn a_name_with_a_newline_cannot_carry_a_second_host() {
         let m = matcher(&[rule("*.acme.example", false)]);
-        for bad in ["evil.example\nwww.acme.example", "www.acme.example\nevil.example", "WWW.acme.example", "www.acme.example:8080", "https://www.acme.example", " www.acme.example"] {
+        for bad in [
+            "evil.example\nwww.acme.example",
+            "www.acme.example\nevil.example",
+            "WWW.acme.example",
+            "www.acme.example:8080",
+            "https://www.acme.example",
+            " www.acme.example",
+        ] {
             let a = resolve(&m, &v(&[bad]));
             assert!(a.ok.is_empty(), "{bad:?} must not be sent");
             assert!(a.rejected[0].malformed);
@@ -144,7 +151,8 @@ mod tests {
     fn probe_judges_the_recorded_addresses_against_the_rules_of_now() {
         let mut m = matcher(&[rule("*.acme.example", false)]);
         let ips: HashMap<String, Vec<IpAddr>> =
-            [("www.acme.example".to_string(), vec!["203.0.113.5".parse().unwrap()]), ("api.acme.example".to_string(), vec!["198.51.100.9".parse().unwrap()])].into();
+            [("www.acme.example".to_string(), vec!["203.0.113.5".parse().unwrap()]), ("api.acme.example".to_string(), vec!["198.51.100.9".parse().unwrap()])]
+                .into();
         let hosts = v(&["www.acme.example", "api.acme.example"]);
         assert_eq!(probe(&m, &hosts, &ips).ok, hosts);
         m = matcher(&[rule("*.acme.example", false), rule("198.51.100.0/24", true)]);

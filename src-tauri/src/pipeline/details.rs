@@ -126,7 +126,8 @@ impl RunDb {
             let rows: Vec<(String, String, String)> = st.query_map([run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
             for stage in [Stage::Enumerate, Stage::Resolve, Stage::Probe] {
                 let Some((_, version, a)) = rows.iter().find(|(s, _, _)| s == stage.as_str()) else { continue };
-                let list: Vec<String> = serde_json::from_str(a).map_err(|e| AppError::new(ErrorCode::Db, format!("The saved arguments of run {run} are damaged: {e}")))?;
+                let list: Vec<String> =
+                    serde_json::from_str(a).map_err(|e| AppError::new(ErrorCode::Db, format!("The saved arguments of run {run} are damaged: {e}")))?;
                 if list.is_empty() {
                     continue;
                 }

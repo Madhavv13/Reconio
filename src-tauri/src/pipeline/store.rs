@@ -585,7 +585,9 @@ mod tests {
         db.chunk_state(id, "running", 1, None).unwrap();
         // The last statement of the recovery fails: nothing before it may stay changed.
         db.conn.execute_batch("CREATE TRIGGER no_stage_update BEFORE UPDATE ON run_stage BEGIN SELECT RAISE(ABORT, 'disk full'); END;").unwrap();
-        db.conn.execute("INSERT INTO run_stage (run_id, stage, state, tool, tool_version, args) VALUES (?1, 'resolve', 'running', 'dnsx', '1', '[]')", [run]).unwrap();
+        db.conn
+            .execute("INSERT INTO run_stage (run_id, stage, state, tool, tool_version, args) VALUES (?1, 'resolve', 'running', 'dnsx', '1', '[]')", [run])
+            .unwrap();
         assert!(db.recover(|_| 0).is_err());
         assert_eq!(db.run_state(run).unwrap(), Some(RunState::Running), "the run was not half recovered");
         let (state, _) = db.chunk_by_seq(run, Stage::Resolve, 1).unwrap().unwrap();
