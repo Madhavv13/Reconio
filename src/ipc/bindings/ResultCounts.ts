@@ -7,4 +7,13 @@ export type ResultCounts = { subdomains: number, resolved: number,
 /**
  * Resolved hosts hidden as wildcard answers.
  */
-wildcard: number, live: number, };
+wildcard: number, live: number, 
+/**
+ * Hosts in Subdomains still waiting for a scope decision (SCOPE-10). They are shown in the
+ * views and never copied or exported.
+ */
+pending: number, 
+/**
+ * Hosts hidden because a scope change put them out of scope (SCOPE-07).
+ */
+hidden: number, };

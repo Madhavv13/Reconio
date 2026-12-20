@@ -8,8 +8,11 @@
 
 pub mod copy;
 pub mod filter;
+pub mod hidden;
 pub mod layout;
 pub mod saved;
+#[cfg(test)]
+mod scope_tests;
 #[cfg(test)]
 pub(crate) mod testutil;
 
@@ -172,7 +175,11 @@ pub struct ResultsPage {
     pub total: u32,
     /// Rows in the view without the filter, for "312 of 4,180".
     pub unfiltered: u32,
+    /// Rows of this view hidden because a scope change put their host out of scope (SCOPE-07).
+    /// They are in no total and in no row; the screen says how many there are.
+    pub hidden: u32,
     /// The snapshot these rows and totals belong to. Pass it back as `as_of` to read the next page.
+    /// It names its view: another view refuses it.
     #[ts(type = "number")]
     pub snapshot: i64,
     pub rows: Rows,
@@ -187,15 +194,65 @@ pub struct ResultCounts {
     /// Resolved hosts hidden as wildcard answers.
     pub wildcard: u32,
     pub live: u32,
+    /// Hosts in Subdomains still waiting for a scope decision (SCOPE-10). They are shown in the
+    /// views and never copied or exported.
+    pub pending: u32,
+    /// Hosts hidden because a scope change put them out of scope (SCOPE-07).
+    pub hidden: u32,
 }
 
 /// The most rows one page may hold.
 pub const MAX_PAGE: u32 = 1000;
 
+// ---------- which rows a view holds ----------
+//
+// One definition of "visible" serves the views, the counts, copy and export, so they cannot drift
+// apart (EXP-01): a host hidden by a scope change (SCOPE-07) is in none of them. A host still
+// waiting for a scope decision (SCOPE-10) is shown in the views, with its "Pending scope" tag, so
+// the user can decide; it is left out of copy and export (`Audience::Shared`).
+
+/// The condition every view and every count starts from.
+macro_rules! shown {
+    () => {
+        "s.hidden_by_scope = 0"
+    };
+}
+
+/// What copy and export add: only hosts whose scope is decided.
+macro_rules! decided {
+    () => {
+        "s.scope_state = 'in'"
+    };
+}
+
 // Each view's rows. A filter adds `AND (...)` after the WHERE.
-const SUB_FROM: &str = "FROM subdomain s WHERE 1";
-const RES_FROM: &str = "FROM subdomain s WHERE s.resolved = 1 AND s.wildcard = 0";
-const LIVE_FROM: &str = "FROM http_service h JOIN subdomain s ON s.id = h.subdomain_id WHERE 1";
+macro_rules! sub_from {
+    () => {
+        concat!("FROM subdomain s WHERE ", shown!())
+    };
+}
+const SUB_FROM: &str = sub_from!();
+const RES_FROM: &str = concat!("FROM subdomain s WHERE s.resolved = 1 AND s.wildcard = 0 AND ", shown!());
+const LIVE_FROM: &str = concat!("FROM http_service h JOIN subdomain s ON s.id = h.subdomain_id WHERE ", shown!());
+
+/// Who reads the rows: the screen shows pending hosts, copy and export do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    Screen,
+    Shared,
+}
+
+/// SQL for a host's latest DNS answers at a snapshot, for `dns_record` aliased `d`: the records of
+/// the highest run that saw any of the host's records, counting only records up to the snapshot.
+/// It takes the snapshot twice (two `?`). Filters, record lists, copy and the inspector all use
+/// this one definition.
+pub(crate) const LATEST_ANSWERS: &str =
+    "d.id <= ? AND d.last_seen_run = (SELECT MAX(x.last_seen_run) FROM dns_record x WHERE x.subdomain_id = d.subdomain_id AND x.id <= ?)";
+
+/// The record cut of a view: Resolved is cut at its snapshot; the other views read every record.
+fn record_cut(view: View, snapshot: i64) -> i64 {
+    if view == View::Resolved { snapshot } else { i64::MAX }
+}
 
 /// The SQL expression a column sorts by in a view, or None if the view has no such column.
 fn sort_expr(view: View, col: SortCol) -> Option<&'static str> {
@@ -229,15 +286,139 @@ fn order_by(view: View, sort: Option<Sort>) -> AppResult<String> {
     let Some(sort) = sort else { return Ok(format!("ORDER BY {tiebreak}")) };
     let expr = sort_expr(view, sort.col).ok_or_else(|| AppError::new(ErrorCode::Invalid, "That column can't be sorted in this view."))?;
     let dir = if sort.desc { "DESC" } else { "ASC" };
-    Ok(format!("ORDER BY ({expr}) IS NULL, {expr} {dir}, {tiebreak} {dir}"))
+    // NULLS LAST evaluates the expression once per row (a correlated subquery for the DNS columns).
+    Ok(format!("ORDER BY {expr} {dir} NULLS LAST, {tiebreak} {dir}"))
 }
 
 fn json_list(s: Option<String>) -> Vec<String> {
     s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+// ---------- snapshots (RES-10) ----------
+//
+// A snapshot is the highest id the view's driving table had when it was taken; ids only grow (schema
+// v4 uses AUTOINCREMENT, so a deleted row's id is never handed out again). The token the webview
+// holds carries its view, so a token from one view is refused by another. Rows updated in place
+// (a new status code, a record seen again in a later run) keep their id, so a sort by a column
+// that a run changes can still move such a row between pages of one snapshot; rows added after
+// the snapshot never appear in it.
+
+/// Ids are below 2^48; the view's tag sits above them. The token stays below 2^53, so it is exact
+/// as a JavaScript number.
+const TAG_SHIFT: u32 = 48;
+
+fn view_tag(view: View) -> i64 {
+    match view {
+        View::Subdomains => 1,
+        View::Resolved => 2,
+        View::Live => 3,
+    }
+}
+
+/// The token for a view's highest id.
+fn token(view: View, id: i64) -> i64 {
+    (view_tag(view) << TAG_SHIFT) | id.clamp(0, (1 << TAG_SHIFT) - 1)
+}
+
+/// The id inside a token, or an error if the token belongs to another view or is not a token.
+fn untoken(view: View, token: i64) -> AppResult<i64> {
+    if token <= 0 || token >> TAG_SHIFT != view_tag(view) {
+        return Err(AppError::new(ErrorCode::Invalid, "These rows belong to a different view. Reload the view to read them."));
+    }
+    Ok(token & ((1 << TAG_SHIFT) - 1))
+}
+
+/// The condition that keeps a view to the rows that existed at a snapshot, with one `?` for the
+/// snapshot id. A host joins Resolved when it is resolved, so Resolved is cut by its DNS records.
+fn snapshot_sql(view: View) -> &'static str {
+    match view {
+        View::Subdomains => "s.id <= ?",
+        View::Resolved => "EXISTS (SELECT 1 FROM dns_record k WHERE k.subdomain_id = s.id AND k.id <= ?)",
+        View::Live => "h.id <= ?",
+    }
+}
+
+/// The newest snapshot id of a view: the highest id its rows have now.
+fn newest(c: &Connection, view: View) -> AppResult<i64> {
+    let table = match view {
+        View::Subdomains => "subdomain",
+        View::Resolved => "dns_record",
+        View::Live => "http_service",
+    };
+    Ok(c.query_row(&format!("SELECT COALESCE(MAX(id), 0) FROM {table}"), [], |r| r.get(0))?)
+}
+
+/// The snapshot token to read a view at: the one given (checked against the view), or the newest.
+pub fn snapshot(c: &Connection, view: View, as_of: Option<i64>) -> AppResult<i64> {
+    match as_of {
+        Some(t) => untoken(view, t).map(|id| token(view, id)),
+        None => Ok(token(view, newest(c, view)?)),
+    }
+}
+
+// ---------- scoped rows ----------
+
+/// A view's rows at a snapshot, narrowed by a filter: the FROM clause (with its WHERE) and the
+/// parameters in order. Paging, copying and exporting all start from this, so they see the same rows.
+struct Scoped {
+    from: String,
+    params: Vec<Value>,
+    /// The same rows without the filter, and its one parameter.
+    base: String,
+    /// The snapshot token.
+    snapshot: i64,
+    /// The snapshot id inside the token.
+    id: i64,
+    /// The filter keeps some condition (an empty or blank filter keeps every row).
+    filtered: bool,
+}
+
+fn scoped(c: &Connection, view: View, filter_text: &str, as_of: Option<i64>, audience: Audience) -> AppResult<Scoped> {
+    let token = snapshot(c, view, as_of)?;
+    let id = untoken(view, token)?;
+    let f = filter::compile(view, filter_text, record_cut(view, id))
+        .map_err(|e| AppError::new(ErrorCode::Invalid, format!("The filter has an error: {}", e.message)))?;
+    // Every query is cut at the snapshot, even the one that takes it: rows a run adds between
+    // this read and the next page must not shift the pages after it (RES-10).
+    let cut = snapshot_sql(view);
+    let who = if audience == Audience::Shared { concat!(" AND ", decided!()) } else { "" };
+    let base = format!("{}{who} AND {cut}", from_of(view));
+    if f.is_empty() {
+        return Ok(Scoped { from: base.clone(), params: vec![Value::Integer(id)], base, snapshot: token, id, filtered: false });
+    }
+    filter::register(c)?;
+    // The cut goes after the filter: Resolved's cut looks at the host's DNS records, and SQLite
+    // tests the terms in the order written, so it should run only on the rows the filter keeps.
+    let mut params = f.params;
+    params.push(Value::Integer(id));
+    Ok(Scoped { from: format!("{}{who} AND {} AND {cut}", from_of(view), f.sql), params, base, snapshot: token, id, filtered: true })
+}
+
+/// Which rows a read covers: a view at a snapshot, narrowed by a filter, for an audience, with fixed
+/// extra conditions (`extra` is `'static`, so no user text can reach the SQL through it).
+#[derive(Debug, Clone, Copy)]
+pub struct Source<'a> {
+    pub view: View,
+    pub filter: &'a str,
+    /// A snapshot token from `snapshot`; None reads the newest rows.
+    pub as_of: Option<i64>,
+    pub audience: Audience,
+    pub extra: &'a [&'static str],
+}
+
+fn scoped_source(c: &Connection, src: &Source) -> AppResult<Scoped> {
+    let mut s = scoped(c, src.view, src.filter, src.as_of, src.audience)?;
+    s.from = restricted(std::mem::take(&mut s.from), src.extra);
+    Ok(s)
+}
+
 fn count(c: &Connection, from: &str, params: &[Value]) -> AppResult<u32> {
     let n: i64 = c.query_row(&format!("SELECT COUNT(*) {from}"), params_from_iter(params.iter()), |r| r.get(0))?;
+    Ok(n.max(0) as u32)
+}
+
+fn count_distinct_hosts(c: &Connection, from: &str, params: &[Value]) -> AppResult<u32> {
+    let n: i64 = c.query_row(&format!("SELECT COUNT(DISTINCT s.host) {from}"), params_from_iter(params.iter()), |r| r.get(0))?;
     Ok(n.max(0) as u32)
 }
 
@@ -249,74 +430,50 @@ fn page_params(filter: &[Value], limit: u32, offset: u32) -> Vec<Value> {
     p
 }
 
-/// The condition that keeps a view to the rows that existed at a snapshot, with one `?` for the
-/// snapshot. A snapshot is the highest id the view's driving table had: new rows get higher ids.
-/// A host joins Resolved when it is resolved, so Resolved is cut by its DNS records instead.
-fn snapshot_sql(view: View) -> &'static str {
-    match view {
-        View::Subdomains => "s.id <= ?",
-        View::Resolved => "EXISTS (SELECT 1 FROM dns_record k WHERE k.subdomain_id = s.id AND k.id <= ?)",
-        View::Live => "h.id <= ?",
-    }
-}
-
-/// The newest snapshot of a view: the highest id its rows have now.
-fn newest(c: &Connection, view: View) -> AppResult<i64> {
-    let table = match view {
-        View::Subdomains => "subdomain",
-        View::Resolved => "dns_record",
-        View::Live => "http_service",
-    };
-    Ok(c.query_row(&format!("SELECT COALESCE(MAX(id), 0) FROM {table}"), [], |r| r.get(0))?)
-}
-
-/// A view's rows at a snapshot, narrowed by a filter: the FROM clause (with its WHERE) and the
-/// parameters in order. Paging and copying both start from this, so they see the same rows.
-struct Scoped {
-    from: String,
-    params: Vec<Value>,
-    /// The same rows without the filter, and its one parameter.
-    base: String,
-    snapshot: i64,
-    /// The filter keeps some condition (an empty or blank filter keeps every row).
-    filtered: bool,
-}
-
-fn scoped(c: &Connection, view: View, filter_text: &str, as_of: Option<i64>) -> AppResult<Scoped> {
-    let f = filter::compile(view, filter_text).map_err(|e| AppError::new(ErrorCode::Invalid, format!("The filter has an error: {}", e.message)))?;
-    // Every query is cut at the snapshot, even the one that takes it: rows a run adds between
-    // this read and the next page must not shift the pages after it (RES-10).
-    let snapshot = match as_of {
-        Some(s) => s,
-        None => newest(c, view)?,
-    };
-    let cut = snapshot_sql(view);
-    let base = format!("{} AND {cut}", from_of(view));
-    if f.is_empty() {
-        return Ok(Scoped { from: base.clone(), params: vec![Value::Integer(snapshot)], base, snapshot, filtered: false });
-    }
-    filter::register(c)?;
-    // The cut goes after the filter: Resolved's cut looks at the host's DNS records, and SQLite
-    // tests the terms in the order written, so it should run only on the rows the filter keeps.
-    let mut params = f.params;
-    params.push(Value::Integer(snapshot));
-    Ok(Scoped { from: format!("{} AND {} AND {cut}", from_of(view), f.sql), params, base, snapshot, filtered: true })
-}
-
 /// One page of a view, with the view's totals (RES-01, RES-03, RES-04).
 pub fn query(c: &Connection, q: &ResultsQuery) -> AppResult<ResultsPage> {
     let limit = q.limit.clamp(1, MAX_PAGE);
     let order = order_by(q.view, q.sort)?;
-    let s = scoped(c, q.view, &q.filter, q.as_of)?;
+    let s = scoped(c, q.view, &q.filter, q.as_of, Audience::Screen)?;
     let p = page_params(&s.params, limit, q.offset);
+    let cut = record_cut(q.view, s.id);
     let rows = match q.view {
         View::Subdomains => Rows::Subdomains(subdomains(c, &s.from, &order, &p)?),
-        View::Resolved => Rows::Resolved(resolved(c, &s.from, &order, &p)?),
+        View::Resolved => Rows::Resolved(resolved(c, &s.from, &order, &p, cut)?),
         View::Live => Rows::Live(live(c, &s.from, &order, &p)?),
     };
     let total = count(c, &s.from, &s.params)?;
-    let unfiltered = if s.filtered { count(c, &s.base, &[Value::Integer(s.snapshot)])? } else { total };
-    Ok(ResultsPage { total, unfiltered, snapshot: s.snapshot, rows })
+    let unfiltered = if s.filtered { count(c, &s.base, &[Value::Integer(s.id)])? } else { total };
+    Ok(ResultsPage { total, unfiltered, hidden: count_hidden(c, q.view)?, snapshot: s.snapshot, rows })
+}
+
+/// How many rows of a view the filter and the extra conditions keep (see `stream`).
+pub fn count_rows(c: &Connection, src: &Source) -> AppResult<u32> {
+    let s = scoped_source(c, src)?;
+    count(c, &s.from, &s.params)
+}
+
+/// How many different hosts those rows hold (a Live host with three URLs counts once).
+pub fn count_hosts(c: &Connection, src: &Source) -> AppResult<u32> {
+    let s = scoped_source(c, src)?;
+    count_distinct_hosts(c, &s.from, &s.params)
+}
+
+/// How many hosts in the same rows are still waiting for a scope decision. They are in the view
+/// and not in a copy or an export, which is why the export screen names them (EXP-01).
+pub fn count_pending(c: &Connection, src: &Source) -> AppResult<u32> {
+    let s = scoped_source(c, &Source { audience: Audience::Screen, ..*src })?;
+    count_distinct_hosts(c, &format!("{} AND s.scope_state = 'pending'", s.from), &s.params)
+}
+
+/// How many rows of a view are hidden because a scope change put them out of scope (SCOPE-07).
+pub fn count_hidden(c: &Connection, view: View) -> AppResult<u32> {
+    let from = match view {
+        View::Subdomains => "FROM subdomain s WHERE s.hidden_by_scope = 1",
+        View::Resolved => "FROM subdomain s WHERE s.resolved = 1 AND s.wildcard = 0 AND s.hidden_by_scope = 1",
+        View::Live => "FROM http_service h JOIN subdomain s ON s.id = h.subdomain_id WHERE s.hidden_by_scope = 1",
+    };
+    count(c, from, &[])
 }
 
 /// How many rows `stream` hands over at a time.
@@ -328,27 +485,39 @@ fn restricted(from: String, extra: &[&'static str]) -> String {
     extra.iter().fold(from, |f, e| format!("{f} AND ({e})"))
 }
 
-/// How many rows of a view the filter and the extra conditions keep (see `stream`).
-pub fn count_rows(c: &Connection, view: View, filter: &str, extra: &[&'static str]) -> AppResult<u32> {
-    let s = scoped(c, view, filter, None)?;
-    count(c, &restricted(s.from, extra), &s.params)
+/// `LIMIT ?` takes a negative number for "no limit".
+fn limit_value(limit: Option<u32>) -> Value {
+    Value::Integer(limit.map_or(-1, i64::from))
 }
 
 /// Every row of a view that the filter and the extra SQL conditions keep, in the view's natural
 /// order, handed over in chunks of up to 1,000 rows so a large view never sits in memory whole.
 /// These are the rows `query` pages through, so an export holds what the view shows (EXP-01).
-pub fn stream(c: &Connection, view: View, filter: &str, extra: &[&'static str], mut each: impl FnMut(Rows) -> AppResult<()>) -> AppResult<()> {
-    let s = scoped(c, view, filter, None)?;
-    let (from, params) = (restricted(s.from, extra), s.params);
+/// `limit` stops after that many rows.
+pub fn stream(c: &Connection, src: &Source, limit: Option<u32>, mut each: impl FnMut(Rows) -> AppResult<()>) -> AppResult<()> {
+    let s = scoped_source(c, src)?;
+    let view = src.view;
+    let cut = record_cut(view, s.id);
+    let (from, mut params) = (s.from, s.params);
+    params.push(limit_value(limit));
     let order = order_by(view, None)?;
     match view {
-        View::Subdomains => each_chunk(c, &format!("SELECT {} {from} {order}", sub_cols()), &params, sub_row, |v| each(Rows::Subdomains(v))),
-        View::Resolved => each_chunk(c, &format!("SELECT {} {from} {order}", res_cols()), &params, resolved_row, |mut v| {
-            fill_records(c, &mut v)?;
+        View::Subdomains => each_chunk(c, &format!("SELECT {} {from} {order} LIMIT ?", sub_cols()), &params, sub_row, |v| each(Rows::Subdomains(v))),
+        View::Resolved => each_chunk(c, &format!("SELECT {} {from} {order} LIMIT ?", res_cols()), &params, resolved_row, |mut v| {
+            fill_records(c, &mut v, cut)?;
             each(Rows::Resolved(v))
         }),
-        View::Live => each_chunk(c, &format!("SELECT {} {from} {order}", live_cols()), &params, live_row, |v| each(Rows::Live(v))),
+        View::Live => each_chunk(c, &format!("SELECT {} {from} {order} LIMIT ?", live_cols()), &params, live_row, |v| each(Rows::Live(v))),
     }
+}
+
+/// The distinct host names of those rows, sorted, in chunks (a host list). A Live host with three
+/// URLs is listed once, and the database does the sorting and de-duplication.
+pub fn stream_hosts(c: &Connection, src: &Source, limit: Option<u32>, mut each: impl FnMut(Vec<String>) -> AppResult<()>) -> AppResult<()> {
+    let s = scoped_source(c, src)?;
+    let (from, mut params) = (s.from, s.params);
+    params.push(limit_value(limit));
+    each_chunk(c, &format!("SELECT DISTINCT s.host {from} ORDER BY s.host LIMIT ?"), &params, |r| r.get::<_, String>(0), &mut each)
 }
 
 /// Runs a query and passes its rows on in chunks.
@@ -418,16 +587,17 @@ fn resolved_row(r: &rusqlite::Row) -> rusqlite::Result<ResolvedRow> {
     Ok(ResolvedRow { id: r.get(0)?, host: r.get(1)?, a: vec![], aaaa: vec![], cname: vec![], third_party: r.get(2)?, first_seen_at: r.get(3)?, new: r.get(4)? })
 }
 
-fn resolved(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<ResolvedRow>> {
+fn resolved(c: &Connection, from: &str, order: &str, p: &[Value], cut: i64) -> AppResult<Vec<ResolvedRow>> {
     let mut st = c.prepare(&format!("SELECT {} {from} {order} LIMIT ? OFFSET ?", res_cols()))?;
     let mut rows: Vec<ResolvedRow> = st.query_map(params_from_iter(p.iter()), resolved_row)?.collect::<Result<_, _>>()?;
-    fill_records(c, &mut rows)?;
+    fill_records(c, &mut rows, cut)?;
     Ok(rows)
 }
 
 /// Adds the DNS records to a batch of rows in one query. A host keeps the records of earlier
-/// runs, so only its latest answers (the highest run that saw any of its records) are shown.
-fn fill_records(c: &Connection, rows: &mut [ResolvedRow]) -> AppResult<()> {
+/// runs, so only its latest answers (the highest run that saw any of its records) are shown, among
+/// the records up to `cut`, the snapshot's record id.
+fn fill_records(c: &Connection, rows: &mut [ResolvedRow], cut: i64) -> AppResult<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -435,11 +605,12 @@ fn fill_records(c: &Connection, rows: &mut [ResolvedRow]) -> AppResult<()> {
     let marks = vec!["?"; ids.len()].join(",");
     let mut st = c.prepare(&format!(
         "SELECT d.subdomain_id, d.type, d.value FROM dns_record d
-         WHERE d.subdomain_id IN ({marks}) AND {LATEST_ANSWERS}
+         WHERE {LATEST_ANSWERS} AND d.subdomain_id IN ({marks})
          ORDER BY d.subdomain_id, d.type, d.id"
     ))?;
     let at: HashMap<i64, usize> = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
-    let recs = st.query_map(params_from_iter(ids.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+    let params: Vec<i64> = [cut, cut].into_iter().chain(ids.iter().copied()).collect();
+    let recs = st.query_map(params_from_iter(params.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
     for rec in recs {
         let (id, kind, value) = rec?;
         let Some(&i) = at.get(&id) else { continue };
@@ -452,10 +623,6 @@ fn fill_records(c: &Connection, rows: &mut [ResolvedRow]) -> AppResult<()> {
     }
     Ok(())
 }
-
-/// A host's latest DNS answers: the records of the highest run that saw any of them, for rows
-/// of `dns_record` aliased `d`. A host keeps the records of earlier runs.
-pub(crate) const LATEST_ANSWERS: &str = "d.last_seen_run = (SELECT MAX(x.last_seen_run) FROM dns_record x WHERE x.subdomain_id = d.subdomain_id)";
 
 /// The columns `live_row` reads, in order.
 fn live_cols() -> String {
@@ -568,7 +735,7 @@ pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
                         {},
                         s.third_party, s.third_party_target, s.probe_decision, s.decided_how, s.decided_by, s.decided_at,
                         s.first_seen_at, s.last_seen_at, s.first_seen_run, s.last_seen_run
-                 FROM subdomain s WHERE s.id = ?1",
+                 FROM subdomain s WHERE s.id = ?1 AND s.hidden_by_scope = 0",
                 filter::is_new("s")
             ),
             [id],
@@ -623,8 +790,8 @@ pub fn host(c: &Connection, id: i64) -> AppResult<HostDetail> {
         last_seen_run: last_run,
     };
     // The latest answers only, as in Resolved; record order keeps the CNAME chain in order.
-    let mut st = c.prepare(&format!("SELECT d.type, d.value FROM dns_record d WHERE d.subdomain_id = ?1 AND {LATEST_ANSWERS} ORDER BY d.id"))?;
-    for rec in st.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+    let mut st = c.prepare(&format!("SELECT d.type, d.value FROM dns_record d WHERE {LATEST_ANSWERS} AND d.subdomain_id = ?3 ORDER BY d.id"))?;
+    for rec in st.query_map(rusqlite::params![i64::MAX, i64::MAX, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (kind, value) = rec?;
         match kind.as_str() {
             "A" => d.a.push(value),
@@ -654,8 +821,10 @@ pub fn counts(c: &Connection) -> AppResult<ResultCounts> {
     Ok(ResultCounts {
         subdomains: count(c, SUB_FROM, &[])?,
         resolved: count(c, RES_FROM, &[])?,
-        wildcard: count(c, "FROM subdomain s WHERE s.resolved = 1 AND s.wildcard = 1", &[])?,
+        wildcard: count(c, concat!("FROM subdomain s WHERE s.resolved = 1 AND s.wildcard = 1 AND ", shown!()), &[])?,
         live: count(c, LIVE_FROM, &[])?,
+        pending: count(c, concat!(sub_from!(), " AND s.scope_state = 'pending'"), &[])?,
+        hidden: count_hidden(c, View::Subdomains)?,
     })
 }
 
@@ -665,6 +834,10 @@ mod tests {
     use crate::pipeline::RunState;
     use crate::pipeline::store::RunDb;
     use crate::results::testutil::*;
+
+    fn src<'a>(view: View, filter: &'a str, extra: &'a [&'static str]) -> Source<'a> {
+        Source { view, filter, as_of: None, audience: Audience::Shared, extra }
+    }
 
     fn q(view: View, sort: Option<(SortCol, bool)>, offset: u32, limit: u32) -> ResultsQuery {
         ResultsQuery { view, sort: sort.map(|(col, desc)| Sort { col, desc }), filter: String::new(), offset, limit, as_of: None }
@@ -682,7 +855,7 @@ mod tests {
         let (_d, db) = db();
         seed(&db);
         let c = &db.conn;
-        assert_eq!(counts(c).unwrap(), ResultCounts { subdomains: 4, resolved: 2, wildcard: 1, live: 3 });
+        assert_eq!(counts(c).unwrap(), ResultCounts { subdomains: 4, resolved: 2, wildcard: 1, live: 3, pending: 0, hidden: 0 });
 
         let p = query(c, &q(View::Subdomains, None, 0, 100)).unwrap();
         assert_eq!(p.total, 4);
@@ -816,7 +989,7 @@ mod tests {
         RunDb::set_resolved(&db.conn, run, "h0007.acme.example", "acme.example", &[ip("203.0.113.7")], &[], &[], false).unwrap();
         let mut chunks = Vec::new();
         let mut hosts = Vec::new();
-        stream(&db.conn, View::Subdomains, "", &[], |rows| {
+        stream(&db.conn, &src(View::Subdomains, "", &[]), None, |rows| {
             let Rows::Subdomains(r) = rows else { unreachable!() };
             chunks.push(r.len());
             hosts.extend(r.into_iter().map(|x| x.host));
@@ -829,18 +1002,27 @@ mod tests {
 
         // A filter and an extra condition both apply, and the records come with each chunk.
         let mut seen = Vec::new();
-        stream(&db.conn, View::Resolved, "host:h0007.acme.example", &["s.resolved = 1"], |rows| {
+        stream(&db.conn, &src(View::Resolved, "host:h0007.acme.example", &["s.resolved = 1"]), None, |rows| {
             let Rows::Resolved(r) = rows else { unreachable!() };
             seen.extend(r.into_iter().map(|x| (x.host, x.a)));
             Ok(())
         })
         .unwrap();
         assert_eq!(seen, [("h0007.acme.example".to_string(), vec!["203.0.113.7".to_string()])]);
-        assert_eq!(count_rows(&db.conn, View::Subdomains, "", &[]).unwrap(), 2500);
-        assert_eq!(count_rows(&db.conn, View::Subdomains, "host:h00*", &["s.resolved = 1"]).unwrap(), 1);
+        assert_eq!(count_rows(&db.conn, &src(View::Subdomains, "", &[])).unwrap(), 2500);
+        assert_eq!(count_rows(&db.conn, &src(View::Subdomains, "host:h00*", &["s.resolved = 1"])).unwrap(), 1);
+        // A limit stops the stream early.
+        let mut n = 0;
+        stream(&db.conn, &src(View::Subdomains, "", &[]), Some(50), |rows| {
+            let Rows::Subdomains(r) = rows else { unreachable!() };
+            n += r.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 50);
         // Nothing to stream is not an error, and a bad filter still is.
-        stream(&db.conn, View::Live, "", &[], |_| panic!("no rows")).unwrap();
-        assert!(matches!(count_rows(&db.conn, View::Subdomains, "status:200", &[]).unwrap_err().code, ErrorCode::Invalid));
+        stream(&db.conn, &src(View::Live, "", &[]), None, |_| panic!("no rows")).unwrap();
+        assert!(matches!(count_rows(&db.conn, &src(View::Subdomains, "status:200", &[])).unwrap_err().code, ErrorCode::Invalid));
     }
 
     #[test]
@@ -1135,7 +1317,9 @@ mod tests {
         assert_eq!(counts(&db.conn).unwrap().subdomains, 4, "the table is still there");
     }
 
-    /// RES-03: a filter or sort over 50,000 rows answers in under 150 ms (release build).
+    /// RES-03: a filter or sort over 50,000 rows answers in under 150 ms (release build). It reads
+    /// the way the app does: a connection of its own (not the one that wrote the rows), every query
+    /// cut at a snapshot taken first, and a deep page at offset 20,000.
     /// Opt-in: `cargo test --release --lib filters_over_50k_rows -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -1165,6 +1349,7 @@ mod tests {
             .unwrap();
         }
         tx.commit().unwrap();
+        let reader = RunDb::open(_d.path()).unwrap();
         let cases = [
             (View::Live, "", None),
             (View::Live, "", Some((SortCol::Title, false))),
@@ -1175,6 +1360,9 @@ mod tests {
             (View::Live, "status:2xx,4xx tech:react -title:\"page 1\"", Some((SortCol::Title, false))),
             (View::Live, "ip:203.0.0.0/16 page", None),
             (View::Resolved, "ip:203.0.10.0/24", Some((SortCol::A, true))),
+            (View::Resolved, "", None),
+            (View::Resolved, "", Some((SortCol::A, false))),
+            (View::Resolved, "", Some((SortCol::Records, true))),
             (View::Subdomains, "host:*.acme.example source:crtsh new:true", Some((SortCol::Host, true))),
         ];
         for (view, f, sort) in cases {
@@ -1182,13 +1370,16 @@ mod tests {
             for offset in [0, 20_000] {
                 let mut times = Vec::new();
                 for _ in 0..10 {
+                    // A page asked with a snapshot, as every page after the first is (RES-10).
+                    let as_of = Some(snapshot(&reader.conn, view, None).unwrap());
                     let t = std::time::Instant::now();
-                    query(
-                        &db.conn,
-                        &ResultsQuery { view, sort: sort.map(|(col, desc)| Sort { col, desc }), filter: f.into(), offset, limit: 200, as_of: None },
+                    let page = query(
+                        &reader.conn,
+                        &ResultsQuery { view, sort: sort.map(|(col, desc)| Sort { col, desc }), filter: f.into(), offset, limit: 200, as_of },
                     )
                     .unwrap();
                     times.push(t.elapsed());
+                    assert!(page.total > 0, "{view:?} {f:?}: no rows");
                 }
                 times.sort();
                 let p95 = times[9];

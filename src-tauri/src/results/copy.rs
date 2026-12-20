@@ -1,10 +1,13 @@
 //! Copying results to the clipboard (RES-08). The text is built here, in SQL, from the same
 //! rows and the same compiled filter that `results_query` pages through, so "select all" means
 //! every row the filter keeps, not just the rows the table has loaded. Hidden and wildcard rows
-//! are left out exactly as the views leave them out. Each value appears once, in a stable order.
+//! are left out exactly as the views leave them out, and so are hosts still waiting for a scope
+//! decision, as in an export (`Audience::Shared`). Each value appears once, in a stable order, on
+//! one line (a line break or control character in a value is replaced or dropped).
 
-use super::{LATEST_ANSWERS, View, scoped};
+use super::{Audience, LATEST_ANSWERS, View, scoped};
 use crate::error::{AppError, AppResult, ErrorCode};
+use crate::text::one_line;
 use rusqlite::Connection;
 use rusqlite::params_from_iter;
 use rusqlite::types::Value;
@@ -51,7 +54,7 @@ pub const MAX_IDS: usize = 200_000;
 /// The text of the chosen rows (RES-08). `as_of` is the snapshot the table shows (RES-10): rows a
 /// run added since are not copied, so the text matches the count the user selected.
 pub fn copy(c: &Connection, view: View, filter_text: &str, what: CopyWhat, selection: &Selection, as_of: Option<i64>) -> AppResult<CopyResult> {
-    let mut s = scoped(c, view, filter_text, as_of)?;
+    let mut s = scoped(c, view, filter_text, as_of, Audience::Shared)?;
     let id = if view == View::Live { "h.id" } else { "s.id" };
     let (ids, op) = match selection {
         Selection::All => (None, ""),
@@ -70,20 +73,28 @@ pub fn copy(c: &Connection, view: View, filter_text: &str, what: CopyWhat, selec
     }
 
     let from = &s.from;
+    // Resolved IPs read the latest answers at the snapshot; the cut's two `?` come first in the SQL.
+    let mut head: Vec<Value> = Vec::new();
     let sql = match (view, what) {
         (_, CopyWhat::Hosts) => format!("SELECT DISTINCT s.host {from} ORDER BY s.host"),
         (View::Live, CopyWhat::Urls) => format!("SELECT h.url {from} ORDER BY h.url"),
         (View::Live, CopyWhat::Ips) => format!("SELECT DISTINCT h.ip {from} AND h.ip IS NOT NULL"),
-        (View::Resolved, CopyWhat::Ips) => format!(
-            "SELECT DISTINCT d.value FROM dns_record d
-             WHERE d.type IN ('A', 'AAAA') AND {LATEST_ANSWERS} AND d.subdomain_id IN (SELECT s.id {from})"
-        ),
+        (View::Resolved, CopyWhat::Ips) => {
+            head = vec![Value::Integer(s.id), Value::Integer(s.id)];
+            format!(
+                "SELECT DISTINCT d.value FROM dns_record d
+                 WHERE d.type IN ('A', 'AAAA') AND {LATEST_ANSWERS} AND d.subdomain_id IN (SELECT s.id {from})"
+            )
+        }
         (view, what) => {
             return Err(AppError::new(ErrorCode::Invalid, format!("{} can't be copied from {}.", noun(what), view_name(view))));
         }
     };
     let mut st = c.prepare(&sql)?;
-    let mut lines: Vec<String> = st.query_map(params_from_iter(s.params.iter()), |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut lines: Vec<String> = st
+        .query_map(params_from_iter(head.iter().chain(s.params.iter())), |r| r.get::<_, String>(0))?
+        .map(|v| v.map(|v| one_line(&v)))
+        .collect::<Result<_, _>>()?;
     if what == CopyWhat::Ips {
         // Addresses in numeric order, IPv4 first. Text order would put 10.0.0.9 after 10.0.0.10.
         lines.sort_by_cached_key(|x| (x.parse::<IpAddr>().ok(), x.clone()));
@@ -112,7 +123,7 @@ mod tests {
     use super::*;
     use crate::pipeline::RunState;
     use crate::pipeline::store::RunDb;
-    use crate::results::newest;
+    use crate::results::snapshot;
     use crate::results::tests::id_of;
     use crate::results::testutil::{db, seed_more};
 
@@ -218,7 +229,7 @@ mod tests {
         let (_d, db) = db();
         seed_more(&db);
         let c = &db.conn;
-        let snapshot = newest(c, View::Live).unwrap();
+        let snapshot = snapshot(c, View::Live, None).unwrap();
         c.execute(
             "INSERT INTO http_service (subdomain_id, url, scheme, port, first_seen_run, last_seen_run, last_seen_at)
              VALUES (?1, 'https://c.acme.example', 'https', 443, 1, 1, 0)",
