@@ -29,7 +29,22 @@ pub fn sanitize(name: &str) -> String {
 
 /// `<engagement>-<view>-<preset>.<format>`, such as `acme.example-live-urls.txt` (EXP-01).
 pub fn default_name(engagement: &str, spec: &Spec) -> String {
-    format!("{}-{}-{}.{}", sanitize(engagement), spec.view_slug(), spec.preset.slug(), spec.format.ext())
+    format!("{}-{}-{}.{}", sanitize(engagement), spec.view.as_str(), spec.preset.slug(), spec.format.ext())
+}
+
+/// The temporary file. A plain temporary file is private to its owner (0600), and the rename would
+/// carry that over to the export, which people open from other accounts and tools. An export is an
+/// ordinary document: 0644 narrowed by the umask, the same as a file any program creates (the
+/// kernel applies the umask when the file is made, so no process-wide state is touched).
+fn temp_in(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut b = tempfile::Builder::new();
+    b.prefix(".reconio-export-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        b.permissions(std::fs::Permissions::from_mode(0o644));
+    }
+    b.tempfile_in(dir)
 }
 
 /// Writes to a temporary file in the target folder and renames it over `path` when the write
@@ -37,7 +52,7 @@ pub fn default_name(engagement: &str, spec: &Spec) -> String {
 /// never damages one that was already there.
 pub fn write_atomic<T>(path: &Path, write: impl FnOnce(&mut dyn Write) -> AppResult<T>) -> AppResult<T> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut tmp = tempfile::Builder::new().prefix(".reconio-export-").suffix(".tmp").tempfile_in(dir)?;
+    let mut tmp = temp_in(dir)?;
     let result = {
         let mut out = BufWriter::with_capacity(64 * 1024, tmp.as_file_mut());
         let result = write(&mut out)?;

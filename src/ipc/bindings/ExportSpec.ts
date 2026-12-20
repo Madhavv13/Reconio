@@ -11,4 +11,9 @@ export type ExportSpec = { view: View,
 /**
  * The view's filter in the §13 language; the core checks it again.
  */
-filter: string, preset: ExportPreset, format: ExportFormat, };
+filter: string, preset: ExportPreset, format: ExportFormat, 
+/**
+ * The snapshot to read, as `ResultsPage::snapshot` and `Preview::snapshot` give it (it names its
+ * view). None reads the newest rows and pins them with `pinned`.
+ */
+as_of?: number | null, };

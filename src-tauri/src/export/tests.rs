@@ -8,7 +8,7 @@ fn ctx() -> Context {
 }
 
 fn spec(view: View, filter: &str, preset: Preset, format: Format) -> Spec {
-    Spec { view, filter: filter.into(), preset, format }
+    Spec { view, filter: filter.into(), preset, format, as_of: None }
 }
 
 fn run(c: &Connection, s: &Spec) -> (String, u32) {
@@ -560,6 +560,69 @@ fn the_preview_keeps_50_lines_and_counts_the_rest() {
     assert_eq!((p.lines.len(), p.total_lines), (50, 1234 + 12));
 }
 
+/// EXP-03: the preview counts rows and lines with COUNT queries and writes only its first 50 rows,
+/// and what it says is exactly what the file holds, in every format and preset.
+#[test]
+fn the_preview_agrees_with_the_file_in_every_combination() {
+    let (_d, db) = seeded();
+    many_hosts(&db, 120);
+    let c = &db.conn;
+    let views = [View::Subdomains, View::Resolved, View::Live];
+    let presets = [Preset::Hosts, Preset::Urls, Preset::Nuclei, Preset::Csv];
+    let formats = [Format::Txt, Format::Csv, Format::Json, Format::Jsonl, Format::Md];
+    let mut checked = 0;
+    for view in views {
+        for preset in presets {
+            for format in formats {
+                for filter in ["", "h1"] {
+                    let s = spec(view, filter, preset, format);
+                    if s.check().is_err() {
+                        continue;
+                    }
+                    let (file, records) = run(c, &s);
+                    let p = preview(c, &s, &ctx()).unwrap_or_else(|e| panic!("{s:?}: {e}"));
+                    let all: Vec<&str> = file.split_terminator('\n').map(|l| l.trim_end_matches('\r')).collect();
+                    assert_eq!(p.records, records, "{s:?}");
+                    assert_eq!(p.total_lines as usize, all.len(), "{s:?}");
+                    assert_eq!(p.lines, all[..all.len().min(50)], "{s:?}");
+                    assert_eq!(p.pending, 0);
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 70, "{checked} combinations");
+    // An empty export has the lines of its frame and no rows.
+    let p = preview(c, &spec(View::Live, "zzz", Preset::Csv, Format::Json), &ctx()).unwrap();
+    assert_eq!((p.records, p.total_lines), (0, 11));
+}
+
+/// EXP-01 and the snapshot: the preview, the clipboard and the file of one choice read one snapshot,
+/// so rows a run adds between them are in none of them until the preview is asked for again.
+#[test]
+fn preview_clipboard_and_file_read_one_snapshot() {
+    let (_d, db) = seeded();
+    let c = &db.conn;
+    let s = spec(View::Live, "", Preset::Urls, Format::Txt);
+    let p = preview(c, &s, &ctx()).unwrap();
+    assert_eq!(p.records, 3);
+
+    // A run adds a probed URL after the preview.
+    let run_id = db.create_run("{\"name\":\"default\"}", crate::pipeline::RunState::Running).unwrap();
+    RunDb::upsert_http(c, run_id, &http("a.acme.example", "https://a.acme.example:8443", Some(200), Some("New"), Some(1))).unwrap();
+
+    let pinned = Spec { as_of: Some(p.snapshot), ..s.clone() };
+    assert_eq!(clipboard(c, &pinned, &ctx()).unwrap().records, 3, "the clipboard holds what the preview counted");
+    assert_eq!(run(c, &pinned).1, 3, "so does the file");
+    ensure_rows(c, &pinned).unwrap();
+    // Without a snapshot the export is of the newest rows, and is pinned once for all of it.
+    assert_eq!(run(c, &s).1, 4);
+    let again = preview(c, &s, &ctx()).unwrap();
+    assert_eq!((again.records, again.snapshot > p.snapshot), (4, true));
+    // The preview of the old snapshot still says 3.
+    assert_eq!(preview(c, &pinned, &ctx()).unwrap().records, 3);
+}
+
 #[test]
 fn the_clipboard_takes_50000_lines_and_no_more() {
     let (_d, db) = db();
@@ -703,5 +766,21 @@ fn export_100k_rows() {
             p.total_lines
         );
         assert!(took.as_millis() < 3000, "{view:?} {preset:?} {format:?}: {took:?}");
+        // The preview does not read the whole export: it is quick whatever the size.
+        assert!(t.elapsed().as_millis() < 1000, "{view:?} {preset:?} {format:?}: preview {:?}", t.elapsed());
     }
+}
+
+/// An export is an ordinary file: 0644 less the umask, never the 0600 of a bare temporary file.
+#[cfg(unix)]
+#[test]
+fn a_saved_file_is_readable_like_any_other() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.txt");
+    file::write_atomic(&path, |w| Ok(w.write_all(b"a\n")?)).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode & !0o644, 0, "no more than 0644: {mode:o}");
+    assert_eq!(mode & 0o600, 0o600, "the owner can read and write: {mode:o}");
 }
