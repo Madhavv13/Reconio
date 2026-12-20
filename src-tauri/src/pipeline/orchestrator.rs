@@ -101,6 +101,7 @@ pub fn reason_str(r: Reason) -> &'static str {
     match r {
         Reason::OutRule => "out_rule",
         Reason::IpOutRule => "ip_out_rule",
+        Reason::PrivateAddress => "private_address",
         _ => "no_in_scope_match",
     }
 }
@@ -111,7 +112,11 @@ struct DropTally(BTreeMap<String, u32>);
 
 impl DropTally {
     fn add(&mut self, d: &Decision) {
-        let label = d.rule.as_ref().map(|r| r.pattern.clone()).unwrap_or_else(|| "no in-scope rule".into());
+        let label = match (&d.rule, d.reason) {
+            (Some(r), _) => r.pattern.clone(),
+            (None, Reason::PrivateAddress) => "private or local address".into(),
+            (None, _) => "no in-scope rule".into(),
+        };
         *self.0.entry(label).or_default() += 1;
     }
     fn summary(&self, check: u8, what: &str) -> Option<String> {
@@ -783,12 +788,9 @@ fn accept_answers(ctx: &Ctx, answers: Vec<dnsx::Answer>, to_probe: &Option<Unbou
             }
             let d = ctx.matcher.decide(Some(&a.host), &ips);
             if d.verdict != Verdict::In {
-                let value = match (d.reason, d.rule.as_ref()) {
-                    (Reason::IpOutRule, Some(rule)) => match ips.iter().find(|ip| rule_contains(rule, ip)).or(ips.first()) {
-                        Some(ip) => format!("{} → {ip}", a.host),
-                        None => a.host.clone(),
-                    },
-                    _ => a.host.clone(),
+                let value = match ctx.matcher.blamed_ip(&d, &ips) {
+                    Some(ip) => format!("{} → {ip}", a.host),
+                    None => a.host.clone(),
                 };
                 if ctx.drop_item(c, Stage::Resolve, &value, &d) {
                     lock(tally).add(&d);
@@ -1028,9 +1030,18 @@ fn accept_responses(ctx: &Ctx, rs: Vec<httpx::Response>, st: &Mutex<ProbeChunk>,
                 let server = r.web_server.as_deref().map(|s| format!(" {s}")).unwrap_or_default();
                 lines.push(format!("{} {}{title}{server}", r.url, r.status.unwrap_or(0)));
             }
-            if let Some(target) = r.location.as_deref().and_then(httpx::location_host)
+            if let Some(target) = r.redirect.clone()
                 && target != r.input
             {
+                // A redirect to an address, not a name: judged by the IP rules. It is not a host to
+                // resolve, so an in-scope one is only recorded in the `location` column.
+                if let Ok(ip) = target.parse::<IpAddr>() {
+                    let d = ctx.matcher.decide(None, &[ip]);
+                    if d.verdict != Verdict::In && ctx.drop_item(c, Stage::Probe, &format!("{target} (redirect from {})", r.url), &d) {
+                        lock(tally).add(&d);
+                    }
+                    continue;
+                }
                 let d = ctx.matcher.decide_host(&target);
                 if d.verdict == Verdict::Out {
                     if ctx.drop_item(c, Stage::Probe, &format!("{target} (redirect from {})", r.url), &d) {
@@ -1390,12 +1401,4 @@ pub async fn run(ctx: Arc<Ctx>, plan: Plan) -> RunState {
     ctx.publish();
     provider_config::clean(&ctx.folder);
     state
-}
-
-/// True when an IP or CIDR rule covers `ip`.
-fn rule_contains(rule: &crate::scope::Rule, ip: &IpAddr) -> bool {
-    match rule.normalized.parse::<ipnet::IpNet>() {
-        Ok(n) => n.contains(ip),
-        Err(_) => rule.normalized.parse::<IpAddr>().is_ok_and(|r| r == *ip),
-    }
 }

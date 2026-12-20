@@ -95,6 +95,8 @@ pub enum DropFilter {
 /// The reason in words, for the Dropped by scope table.
 pub fn reason_text(stage: Stage, reason: &str, value: &str) -> String {
     match (reason, stage) {
+        ("private_address", Stage::Probe) => "Address httpx reached is a private or local address".into(),
+        ("private_address", _) => "Answer points to a private or local address".into(),
         ("out_rule", Stage::Probe) if value.contains("(redirect from") => "Redirect target matches an out-of-scope rule".into(),
         ("out_rule", _) => "Hostname matches an out-of-scope rule".into(),
         ("ip_out_rule", Stage::Probe) => "Address httpx reached matches an out-of-scope rule".into(),

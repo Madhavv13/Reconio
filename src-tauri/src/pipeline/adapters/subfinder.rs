@@ -1,6 +1,6 @@
 //! subfinder adapter: enumerate stage (§11.2). Input: one root domain on stdin.
 
-use super::{ParseStats, clean_host, object, str_field, str_list};
+use super::{ParseStats, object, str_field, str_list, valid_host};
 use crate::pipeline::profile::Profile;
 use std::path::Path;
 
@@ -43,7 +43,8 @@ pub struct Found {
 pub fn parse(line: &str, stats: &mut ParseStats) -> Option<Found> {
     let o = object(line, stats)?;
     stats.note_unknown(&o, KNOWN);
-    let Some(host) = str_field(&o, "host").map(|h| clean_host(&h)) else {
+    // A name that is not a valid hostname is a parse failure and goes no further (`valid_host`).
+    let Some(host) = str_field(&o, "host").and_then(|h| valid_host(&h)) else {
         stats.failures += 1;
         return None;
     };
@@ -66,6 +67,18 @@ mod tests {
         assert_eq!(found.len(), 150);
         assert_eq!((st.failures, st.unknown.len()), (0, 0), "{st:?}");
         assert!(found.iter().all(|f| f.host.ends_with(".example.com") && !f.sources.is_empty()));
+    }
+
+    #[test]
+    fn names_that_are_not_hostnames_are_parse_failures() {
+        let mut st = ParseStats::default();
+        let long = "a".repeat(64);
+        for bad in ["evil.com/.acme.example", "a\\\\b.acme.example", "x@acme.example", "a b.acme.example", "*.acme.example", "a.acme.example\\u0007", &long] {
+            assert!(parse(&format!(r#"{{"host":"{bad}","input":"acme.example","sources":["x"]}}"#), &mut st).is_none(), "{bad}");
+        }
+        assert_eq!(st.failures, 7);
+        let f = parse(r#"{"host":"WWW.Acme.Example.","input":"acme.example","sources":["x"]}"#, &mut st).unwrap();
+        assert_eq!(f.host, "www.acme.example");
     }
 
     #[test]

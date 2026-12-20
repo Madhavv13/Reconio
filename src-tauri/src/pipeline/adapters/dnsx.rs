@@ -3,7 +3,7 @@
 //! Reconio never passes `-wd`: dnsx then prints nothing, and wildcard hosts must be kept and
 //! marked instead (§11.2), so wildcard DNS is detected by `pipeline::wildcard`.
 
-use super::{ParseStats, clean_host, object, str_field, str_list};
+use super::{ParseStats, clean_host, object, str_field, str_list, valid_host};
 use crate::pipeline::profile::Profile;
 use std::net::IpAddr;
 
@@ -83,12 +83,17 @@ impl Answer {
 pub fn parse(line: &str, stats: &mut ParseStats) -> Option<Answer> {
     let o = object(line, stats)?;
     stats.note_unknown(&o, KNOWN);
-    let Some(host) = str_field(&o, "host").map(|h| clean_host(&h)) else {
+    // A name that is not a valid hostname is a parse failure and goes no further (`valid_host`).
+    let Some(host) = str_field(&o, "host").and_then(|h| valid_host(&h)) else {
         stats.failures += 1;
         return None;
     };
-    let ips = |k: &str| str_list(&o, k).iter().filter_map(|s| s.parse().ok()).collect::<Vec<IpAddr>>();
-    Some(Answer { host, a: ips("a"), aaaa: ips("aaaa"), cname: str_list(&o, "cname").iter().map(|c| clean_host(c)).collect() })
+    // Every address is canonical, so `::ffff:10.0.0.5` is judged as the IPv4 address it carries.
+    let ips = |k: &str| str_list(&o, k).iter().filter_map(|s| s.parse::<IpAddr>().ok()).map(|ip| ip.to_canonical()).collect::<Vec<IpAddr>>();
+    // A CNAME target is only compared and shown, never sent to a tool, so one that is not a valid
+    // hostname is kept as printed: dropping it would hide a third-party target (SCOPE-11).
+    let cname = str_list(&o, "cname").iter().map(|c| valid_host(c).unwrap_or_else(|| clean_host(c))).collect();
+    Some(Answer { host, a: ips("a"), aaaa: ips("aaaa"), cname })
 }
 
 #[cfg(test)]
@@ -115,6 +120,24 @@ mod tests {
         assert_eq!(ans.len(), 1);
         assert_eq!(st.failures, 2);
         assert!(st.unknown.contains("new_field"));
+    }
+
+    #[test]
+    fn addresses_are_canonical_and_bad_hosts_are_parse_failures() {
+        let mut st = ParseStats::default();
+        let a = parse(
+            r#"{"host":"A.Acme.Example.","a":["::ffff:10.0.0.5","203.0.113.5"],"aaaa":["::ffff:10.0.0.6"],"cname":["Evil.com/.x.example","Shop.MyShopify.com."]}"#,
+            &mut st,
+        )
+        .unwrap();
+        assert_eq!(a.host, "a.acme.example");
+        assert_eq!(a.ips(), ["10.0.0.5", "203.0.113.5", "10.0.0.6"].map(|s| s.parse::<IpAddr>().unwrap()));
+        assert_eq!(a.cname, ["evil.com/.x.example", "shop.myshopify.com"], "a CNAME target is kept so it can be flagged");
+        for bad in ["evil.com/.acme.example", "a\\\\b.acme.example", "x@acme.example", "a b.acme.example", "a\\u0000.acme.example", "*.acme.example", "a..acme.example"] {
+            assert!(parse(&format!(r#"{{"host":"{bad}","a":["203.0.113.5"]}}"#), &mut st).is_none(), "{bad}");
+        }
+        assert_eq!(st.failures, 7);
+        assert_eq!(parse(r#"{"host":"bücher.example","a":["203.0.113.5"]}"#, &mut st).unwrap().host, "xn--bcher-kva.example");
     }
 
     #[test]
