@@ -35,7 +35,7 @@ idna = "1"
 ipnet = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 whoami = "1"
-keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
 tauri-plugin-dialog = "2"
 tempfile = "3"
 tauri-plugin-updater = "2"
@@ -48,6 +48,13 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Linux keeps keys in the Secret Service (GNOME Keyring, KWallet), which persists across sessions (SET-01,
+# SET-02). keyring's kernel keyutils feature is not used: that store is session-scoped, so keys would
+# vanish at logout. `sync-secret-service` talks to the service through libdbus (the build needs libdbus-1-dev
+# and pkg-config); `crypto-rust` is the pure-Rust crypto for the encrypted session, so no OpenSSL is linked.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
