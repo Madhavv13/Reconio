@@ -123,6 +123,14 @@ const DESTINATIONS: &[Destination] = &[
         gate: Gate::UserAction,
     },
     Destination {
+        id: "key_test",
+        name: "The passive source behind a key you test",
+        endpoint: None,
+        purpose: "Test key makes subfinder ask that one source's own API for subdomains of example.com, using only that key. It runs only when you press Test.",
+        sends: "The key you are testing, to its own source, and the reserved name example.com. No target names. It does not depend on Check for updates.",
+        gate: Gate::UserAction,
+    },
+    Destination {
         id: "passive_sources",
         name: "The passive sources you enable in subfinder",
         endpoint: None,
@@ -252,6 +260,12 @@ mod tests {
         assert_eq!((s.state, s.switch.as_deref()), (DestState::DuringRuns, None));
         let r = v.iter().find(|d| d.id == "resolvers").unwrap();
         assert_eq!((r.state, r.switch.as_deref()), (DestState::OnRequest, None));
+        // Test key contacts a key's own source when the user presses Test, whatever the switches say.
+        for p in [off(), on()] {
+            let k = destinations(&p).into_iter().find(|d| d.id == "key_test").unwrap();
+            assert_eq!((k.state, k.switch.as_deref()), (DestState::OnRequest, None));
+            assert!(k.purpose.contains("only when you press Test") && k.sends.contains("example.com"));
+        }
     }
 
     #[test]

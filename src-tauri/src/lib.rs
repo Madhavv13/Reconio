@@ -9,6 +9,7 @@ pub mod engagements;
 pub mod error;
 pub mod export;
 pub mod keys;
+pub mod keytest;
 pub mod licenses;
 pub mod limits;
 pub mod pipeline;
@@ -91,6 +92,7 @@ pub fn run() {
             settings_cmd::keys_list,
             settings_cmd::keys_set,
             settings_cmd::keys_delete,
+            settings_cmd::key_test,
             settings_cmd::data_info,
             settings_cmd::data_folder_reveal,
             settings_cmd::terms_get,

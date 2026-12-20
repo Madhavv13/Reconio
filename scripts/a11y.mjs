@@ -1891,6 +1891,66 @@ const scenarios = [
     },
   },
   {
+    // SET-01: Test key. Works, Rejected and Could not check, each next to its key and announced; one test at a time.
+    name: "settings-keys-test",
+    state: "seeded",
+    query: "&keytest=on",
+    async run(page, vp) {
+      const w = `${vp.label} key test`;
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.getByRole("button", { name: "Test GitHub key" }).waitFor();
+      await scan(page, vp, "settings-keys-test-idle");
+
+      // Busy: the pressed button says so and keeps focus; the other Test buttons wait their turn.
+      await page.getByRole("button", { name: "Test GitHub key" }).click();
+      const busy = page.getByRole("button", { name: "Testing GitHub key" });
+      await busy.waitFor();
+      await expect(w, busy.getAttribute("aria-disabled").then((v) => v === "true"), "the Test button does not say it is busy (aria-disabled)");
+      await expect(w, page.getByRole("button", { name: "Test SecurityTrails key" }).getAttribute("aria-disabled").then((v) => v === "true"), "another key can be tested while one test runs");
+      await expect(w, focusMoves(page, () => document.activeElement?.textContent?.startsWith("Testing") ?? false), "focus left the Test button while it was busy");
+      await page.locator(".set-text").getByText("Testing the key with GitHub").waitFor();
+      await scan(page, vp, "settings-keys-test-busy");
+
+      // Works: shown next to the key, and read out politely.
+      await page.locator(".set-text").getByText("Works. The source accepted it.").waitFor();
+      await expect(w, announced(page, /^GitHub key: Works\.$/), "Works was not announced");
+      await expect(w, focusMoves(page, () => document.activeElement?.textContent?.startsWith("Test") ?? false), "focus left the Test button after the result");
+      await scan(page, vp, "settings-keys-test-works");
+
+      // Rejected, with the provider's name.
+      await page.getByRole("button", { name: "Test SecurityTrails key" }).click();
+      await page.locator(".set-text").getByText("Rejected by SecurityTrails").waitFor();
+      await expect(w, announced(page, /^SecurityTrails key: Rejected by SecurityTrails\.$/), "Rejected was not announced");
+      await scan(page, vp, "settings-keys-test-rejected");
+
+      // Could not check, with the reason.
+      await page.getByRole("button", { name: "Test VirusTotal key" }).click();
+      await page.locator(".set-text").getByText("Couldn't check: VirusTotal did not answer in time").waitFor();
+      await expect(w, announced(page, /^VirusTotal key: Couldn't check: VirusTotal did not answer in time\.$/), "Could not check was not announced");
+      await scan(page, vp, "settings-keys-test-unchecked");
+
+      // The webview never holds the key: only the masked form is on the page, results included.
+      const text = await page.locator("body").innerText();
+      await expect(w, Promise.resolve(!/abcdefghijklmnop|0123456789abcdef/.test(text)), "a key, or most of one, is on the page");
+    },
+  },
+  {
+    // SET-01: Test key is refused while a run uses the passive sources, and says why.
+    name: "settings-keys-test-refused",
+    state: "seeded",
+    query: "&keytest=busy",
+    async run(page, vp) {
+      const w = `${vp.label} key test refused`;
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.getByRole("button", { name: "Test GitHub key" }).click();
+      await page.getByRole("alert").filter({ hasText: "A run is using the passive sources" }).waitFor();
+      await expect(w, page.getByRole("button", { name: "Test GitHub key" }).getAttribute("aria-disabled").then((v) => v == null), "the Test button stayed busy after the refusal");
+      await scan(page, vp, "settings-keys-test-refused");
+    },
+  },
+  {
     // SET-03: the origin of each tool.
     name: "settings-tools-origin",
     state: "seeded",

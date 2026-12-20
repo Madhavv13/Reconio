@@ -72,7 +72,9 @@ export const scopeImport = (text: string, fileName: string, list: Effect) =>
 import type { Settings } from "./bindings/Settings";
 import type { KeyStatus } from "./bindings/KeyStatus";
 import type { DataInfo } from "./bindings/DataInfo";
-export type { Settings, KeyStatus, DataInfo };
+import type { KeyTestResult } from "./bindings/KeyTestResult";
+export type { Settings, KeyStatus, DataInfo, KeyTestResult };
+export type { KeyVerdict } from "./bindings/KeyVerdict";
 export type { Density } from "./bindings/Density";
 
 export const settingsGet = () => call<Settings>("settings_get");
@@ -82,6 +84,8 @@ export const onboardingComplete = () => call<void>("onboarding_complete");
 export const keysList = () => call<KeyStatus[]>("keys_list");
 export const keysSet = (source: string, value: string) => call<KeyStatus>("keys_set", { source, value });
 export const keysDelete = (source: string) => call<void>("keys_delete", { source });
+/** SET-01: asks the key's own source whether it accepts the saved key, through the bundled subfinder. The key never leaves the core. */
+export const keyTest = (source: string) => call<KeyTestResult>("key_test", { source });
 export const dataInfo = () => call<DataInfo>("data_info");
 
 // ---------- terms, privacy, updates, resolvers, licenses (PRD 15.3, SET-02, SET-04, SET-08, SET-09, UPD) ----------

@@ -9,6 +9,7 @@
 // ?program=none (default) |set|stale  the engagement's program profile, with run caps when set
 // ?terms=new  the terms are not accepted yet (first launch); ?terms=changed  an older version was accepted
 // ?keychain=none  no keychain is available (Linux with no Secret Service)
+// ?keytest=on  the keys for GitHub, SecurityTrails and VirusTotal are saved; Test key answers Works, Rejected and Could not check; ?keytest=busy  Test key is refused because a run is active
 // ?origin=pack|custom  the tools come from a tool pack or a custom binary; ?resolvers=partial|none  some or no resolver answers
 import { emit } from "@tauri-apps/api/event";
 import type { ExportSpec, FilterError, LiveRow, ResolvedRow, ResultsQuery, SortCol, SubRow, View } from "../../src/ipc";
@@ -356,6 +357,8 @@ const termsView = () => ({
 let sessionOnly = false;
 const keychainGone = query.get("keychain") === "none";
 if (keychainGone) st.keys = {};
+const keyTestMode = query.get("keytest");
+if (keyTestMode && !keychainGone) st.keys = { github: "ghp_abcdefghijklmnop3f2a", securitytrails: "st_0123456789abcdefWXYZ", virustotal: "vt_0123456789abcdefQRST" };
 const keyStorage = () => keychainGone && !sessionOnly
   ? { kind: "unavailable", os_name: "the Secret Service keyring", can_use_session_only: true, message: "the Secret Service keyring is not available, so Reconio cannot save keys. Reconio never stores keys in plain text. Start a keyring such as GNOME Keyring or KWallet and reopen Reconio, or keep keys for this session only: they are held in memory and are gone when you close Reconio." }
   : sessionOnly
@@ -367,6 +370,7 @@ const destinations = () => [
   { id: "crash_reports", name: "Crash report service", host: null, purpose: "Receives crash reports.", sends: "The crash report, with host names, URLs, IP addresses, folder paths and keys removed.", switch: "Send crash reports", state: "not_set_up" },
   { id: "usage_statistics", name: "Usage statistics service", host: null, purpose: "Receives anonymous counts of which features are used.", sends: "Feature counts. No targets, results or identifiers.", switch: "Send anonymous usage statistics", state: "not_set_up" },
   { id: "resolvers", name: "The resolvers in your list", host: null, purpose: "Test resolvers sends one DNS question, for example.com, to each resolver in Settings → Resolvers.", sends: "One DNS question for example.com. No target names.", switch: null, state: "on_request" },
+  { id: "key_test", name: "The passive source behind a key you test", host: null, purpose: "Test key makes subfinder ask that one source's own API for subdomains of example.com, using only that key. It runs only when you press Test.", sends: "The key you are testing, to its own source, and the reserved name example.com. No target names. It does not depend on Check for updates.", switch: null, state: "on_request" },
   { id: "passive_sources", name: "The passive sources you enable in subfinder", host: null, purpose: "subfinder asks them for subdomains of your root domains.", sends: "The root domains being enumerated, and your API key for that source.", switch: null, state: "during_runs" },
 ];
 const updateStatus = () => ({
@@ -753,6 +757,14 @@ export function handler(cmd: string, a: any = {}): unknown {
       }));
     case "keys_set": st.keys[a.source] = a.value; return { source: a.source, label: a.source, placeholder: "", masked: mask(a.value) };
     case "keys_delete": st.keys[a.source] = null; return null;
+    case "key_test": {
+      if (keyTestMode === "busy") throw { code: "busy", message: "A run is using the passive sources right now. Wait for it to pause or finish, then test the key: both use the same provider rate limit." };
+      const label = SOURCES.find(([s]) => s === a.source)?.[1] ?? a.source;
+      const verdict = a.source === "securitytrails" ? "rejected" : a.source === "virustotal" ? "could_not_check" : "works";
+      const reason = verdict === "could_not_check" ? `${label} did not answer in time` : null;
+      // Slow enough for the busy state to be seen and measured.
+      return new Promise((done) => setTimeout(() => done({ source: a.source, label, verdict, reason }), 600));
+    }
     case "data_info":
       return { folder: "C:\\Users\\pentester\\AppData\\Roaming\\Reconio", engagements: st.engagements.map((e) => ({ id: e.id, name: e.name, size_bytes: 196608 })) };
     case "plugin:app|version": return "0.1.0";
