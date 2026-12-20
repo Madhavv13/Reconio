@@ -178,9 +178,9 @@ fn sort_expr(view: View, col: SortCol) -> Option<&'static str> {
         (View::Subdomains, Resolved) => "s.resolved",
         (View::Subdomains | View::Resolved, FirstSeen) => "s.first_seen_at",
         (View::Subdomains, LastSeen) => "s.last_seen_at",
-        (View::Resolved, A) => "(SELECT MIN(d.value) FROM dns_record d WHERE d.subdomain_id = s.id AND d.type = 'A')",
-        (View::Resolved, Aaaa) => "(SELECT MIN(d.value) FROM dns_record d WHERE d.subdomain_id = s.id AND d.type = 'AAAA')",
-        (View::Resolved, Cname) => "(SELECT MIN(d.value) FROM dns_record d WHERE d.subdomain_id = s.id AND d.type = 'CNAME')",
+        (View::Resolved, A) => "(SELECT d.value FROM dns_record d WHERE d.subdomain_id = s.id AND d.type = 'A' ORDER BY d.value LIMIT 1)",
+        (View::Resolved, Aaaa) => "(SELECT d.value FROM dns_record d WHERE d.subdomain_id = s.id AND d.type = 'AAAA' ORDER BY d.value LIMIT 1)",
+        (View::Resolved, Cname) => "(SELECT d.value FROM dns_record d WHERE d.subdomain_id = s.id AND d.type = 'CNAME' ORDER BY d.value LIMIT 1)",
         (View::Resolved, Records) => "(SELECT COUNT(*) FROM dns_record d WHERE d.subdomain_id = s.id)",
         (View::Live, Host) => "s.host",
         (View::Live, Url) => "h.url",
@@ -201,7 +201,56 @@ fn order_by(view: View, sort: Option<Sort>) -> AppResult<String> {
     let Some(sort) = sort else { return Ok(format!("ORDER BY {tiebreak}")) };
     let expr = sort_expr(view, sort.col).ok_or_else(|| AppError::new(ErrorCode::Invalid, "That column can't be sorted in this view."))?;
     let dir = if sort.desc { "DESC" } else { "ASC" };
-    Ok(format!("ORDER BY ({expr}) IS NULL, {expr} {dir}, {tiebreak} {dir}"))
+    // The unique column itself: walk its index, in either direction.
+    if expr == tiebreak {
+        return Ok(format!("ORDER BY {tiebreak} {dir}"));
+    }
+    let nulls = if never_empty(sort.col) { String::new() } else { format!("({expr}) IS NULL, ") };
+    Ok(format!("ORDER BY {nulls}{expr} {dir}, {tiebreak} {dir}"))
+}
+
+/// Columns that always have a value, so no empty values sort last and the order needs no NULL test.
+fn never_empty(col: SortCol) -> bool {
+    use SortCol::*;
+    matches!(col, Host | Sources | Resolved | FirstSeen | LastSeen | Records | Url)
+}
+
+/// A value that sorts after every real value of the column in the given direction.
+fn beyond(col: SortCol, desc: bool) -> &'static str {
+    use SortCol::*;
+    match (col, desc) {
+        (Status | Length | Time, false) => "9223372036854775807",
+        (Status | Length | Time, true) => "-9223372036854775808",
+        (_, false) => "char(1114111)",
+        (_, true) => "''",
+    }
+}
+
+/// How a page is ordered: for the outer query that reads the rows, and for the inner one that picks them.
+struct PageOrder {
+    outer: String,
+    /// The sort value as an extra column of the inner query, so it is worked out once per row.
+    sort_key: Option<String>,
+    inner: String,
+}
+
+/// `hint`: the filter looks at hosts only, so the rows are found by scanning those and sorting the few
+/// that match. Without the unary +, SQLite walks the URL index to skip a sort, and reads every row of
+/// a view with 250,000 rows to find a handful (Live hosts).
+fn page_order(view: View, sort: Option<Sort>, hint: bool) -> AppResult<PageOrder> {
+    let outer = order_by(view, sort)?;
+    let tiebreak = if view == View::Live { "h.url" } else { "s.host" };
+    let tb = if hint { format!("+{tiebreak}") } else { tiebreak.to_string() };
+    let Some(sort) = sort else { return Ok(PageOrder { inner: format!("ORDER BY {tb}"), outer, sort_key: None }) };
+    let expr = sort_expr(view, sort.col).ok_or_else(|| AppError::new(ErrorCode::Invalid, "That column can't be sorted in this view."))?;
+    let dir = if sort.desc { "DESC" } else { "ASC" };
+    if expr == tiebreak {
+        return Ok(PageOrder { inner: format!("ORDER BY {tb} {dir}"), outer, sort_key: None });
+    }
+    // Empty values go last either way by taking a value that sorts after (or before) every real one,
+    // so the sorter compares one key, not "is empty" and then the value: half the time on 250,000 rows.
+    let key = if never_empty(sort.col) { format!("({expr}) AS k") } else { format!("COALESCE(({expr}), {}) AS k", beyond(sort.col, sort.desc)) };
+    Ok(PageOrder { inner: format!("ORDER BY k {dir}, {tb} {dir}"), outer, sort_key: Some(key) })
 }
 
 fn json_list(s: Option<String>) -> Vec<String> {
@@ -235,16 +284,20 @@ fn scoped(c: &Connection, view: View, text: &str) -> AppResult<(String, filter::
 /// One page of a view, with the view's totals (RES-01, RES-03, RES-04).
 pub fn query(c: &Connection, q: &ResultsQuery) -> AppResult<ResultsPage> {
     let limit = q.limit.clamp(1, MAX_PAGE);
-    let order = order_by(q.view, q.sort)?;
     let (from, f) = scoped(c, q.view, &q.filter)?;
+    let hint = q.view == View::Live && !f.is_empty() && !f.sql.contains("h.");
+    let order = page_order(q.view, q.sort, hint)?;
     let p = page_params(&f.params, limit, q.offset);
     let rows = match q.view {
         View::Subdomains => Rows::Subdomains(subdomains(c, &from, &order, &p)?),
         View::Resolved => Rows::Resolved(resolved(c, &from, &order, &p)?),
         View::Live => Rows::Live(live(c, &from, &order, &p)?),
     };
-    let total = count(c, &from, &f.params)?;
-    let unfiltered = if f.is_empty() { total } else { count(c, from_of(q.view), &[])? };
+    // The view's own count needs no join: every http_service row belongs to a subdomain (a foreign
+    // key), so Live hosts are counted from their table alone. It is a scan of one index, where
+    // counting through the join costs a lookup per row. Without a filter it is also the page's total.
+    let unfiltered = count(c, view_count_from(q.view), &[])?;
+    let total = if f.is_empty() { unfiltered } else { count(c, &from, &f.params)? };
     Ok(ResultsPage { total, unfiltered, rows })
 }
 
@@ -300,6 +353,14 @@ fn each_chunk<T>(
     if chunk.is_empty() { Ok(()) } else { flush(chunk) }
 }
 
+/// A FROM clause that counts a whole view without a join.
+fn view_count_from(view: View) -> &'static str {
+    match view {
+        View::Live => "FROM http_service h",
+        _ => from_of(view),
+    }
+}
+
 fn from_of(view: View) -> &'static str {
     match view {
         View::Subdomains => SUB_FROM,
@@ -326,8 +387,23 @@ fn sub_row(r: &rusqlite::Row) -> rusqlite::Result<SubRow> {
     })
 }
 
-fn subdomains(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<SubRow>> {
-    let mut st = c.prepare(&format!("SELECT {SUB_COLS} {from} {order} LIMIT ? OFFSET ?"))?;
+/// The SQL for one page, in two steps: the inner query sorts and pages bare row ids (so the sorter
+/// carries a key and an id, not a whole row, and the sort value is worked out once per row), and the
+/// outer one reads the columns of just those rows. On a deep page of a sorted 50,000-row view this is
+/// several times faster than sorting whole rows. `from` is the view with its filter; the outer query
+/// uses the view alone, so only the inner one has parameters (the filter's, then LIMIT and OFFSET).
+fn page_sql(cols: &str, view: View, from: &str, order: &PageOrder) -> String {
+    let (base, key) = match view {
+        View::Subdomains => (SUB_FROM, "s.id"),
+        View::Resolved => (RES_FROM, "s.id"),
+        View::Live => (LIVE_FROM, "h.id"),
+    };
+    let extra = order.sort_key.as_ref().map(|k| format!(", {k}")).unwrap_or_default();
+    format!("SELECT {cols} {base} AND {key} IN (SELECT id FROM (SELECT {key} AS id{extra} {from} {} LIMIT ? OFFSET ?)) {}", order.inner, order.outer)
+}
+
+fn subdomains(c: &Connection, from: &str, order: &PageOrder, p: &[Value]) -> AppResult<Vec<SubRow>> {
+    let mut st = c.prepare(&page_sql(SUB_COLS, View::Subdomains, from, order))?;
     let rows = st.query_map(params_from_iter(p.iter()), sub_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -340,8 +416,8 @@ fn resolved_row(r: &rusqlite::Row) -> rusqlite::Result<ResolvedRow> {
     Ok(ResolvedRow { id: r.get(0)?, host: r.get(1)?, a: vec![], aaaa: vec![], cname: vec![], third_party: r.get(2)?, first_seen_at: r.get(3)? })
 }
 
-fn resolved(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<ResolvedRow>> {
-    let mut st = c.prepare(&format!("SELECT {RES_COLS} {from} {order} LIMIT ? OFFSET ?"))?;
+fn resolved(c: &Connection, from: &str, order: &PageOrder, p: &[Value]) -> AppResult<Vec<ResolvedRow>> {
+    let mut st = c.prepare(&page_sql(RES_COLS, View::Resolved, from, order))?;
     let mut rows: Vec<ResolvedRow> = st.query_map(params_from_iter(p.iter()), resolved_row)?.collect::<Result<_, _>>()?;
     fill_records(c, &mut rows)?;
     Ok(rows)
@@ -401,8 +477,8 @@ fn live_row(r: &rusqlite::Row) -> rusqlite::Result<LiveRow> {
     })
 }
 
-fn live(c: &Connection, from: &str, order: &str, p: &[Value]) -> AppResult<Vec<LiveRow>> {
-    let mut st = c.prepare(&format!("SELECT {LIVE_COLS} {from} {order} LIMIT ? OFFSET ?"))?;
+fn live(c: &Connection, from: &str, order: &PageOrder, p: &[Value]) -> AppResult<Vec<LiveRow>> {
+    let mut st = c.prepare(&page_sql(LIVE_COLS, View::Live, from, order))?;
     let rows = st.query_map(params_from_iter(p.iter()), live_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -573,7 +649,7 @@ pub fn counts(c: &Connection) -> AppResult<ResultCounts> {
         subdomains: count(c, SUB_FROM, &[])?,
         resolved: count(c, RES_FROM, &[])?,
         wildcard: count(c, "FROM subdomain s WHERE s.resolved = 1 AND s.wildcard = 1", &[])?,
-        live: count(c, LIVE_FROM, &[])?,
+        live: count(c, view_count_from(View::Live), &[])?,
     })
 }
 
@@ -868,6 +944,13 @@ mod tests {
         assert_eq!(hosts(c, View::Resolved, "cname:CDN"), ["b.acme.example"]);
         assert_eq!(hosts(c, View::Resolved, "ip:2001:db8::/32"), ["b.acme.example"]);
         assert_eq!(hosts(c, View::Resolved, "ip:203.0.113.5"), ["a.acme.example"]);
+        // Networks that end on a dot are read from the records by a text range; the others test every host.
+        for net in ["203.0.0.0/8", "203.0.0.0/16", "203.0.113.0/24"] {
+            assert_eq!(hosts(c, View::Resolved, &format!("ip:{net}")), ["a.acme.example", "b.acme.example"], "{net}");
+        }
+        assert_eq!(hosts(c, View::Resolved, "ip:203.0.114.0/24"), Vec::<String>::new());
+        assert_eq!(hosts(c, View::Resolved, "ip:203.0.113.4/30"), ["a.acme.example"], "an unaligned network still tests each address");
+        assert_eq!(hosts(c, View::Resolved, "-ip:203.0.113.0/24"), Vec::<String>::new());
         // Wildcard answers stay hidden from Resolved whatever the filter says.
         assert_eq!(hosts(c, View::Resolved, "ip:198.51.100.0/24"), Vec::<String>::new());
     }
@@ -906,6 +989,40 @@ mod tests {
         .unwrap();
         let Rows::Live(r) = p.rows else { unreachable!() };
         assert_eq!((p.total, r[0].url.as_str()), (2, B8080));
+    }
+
+    /// Text sorts ignoring case with empty values last, and the unique columns sort in both directions,
+    /// on a page read in two steps (ids first, then rows) with the sort value taken once per row.
+    #[test]
+    fn text_and_host_sorts_hold_on_a_two_step_page() {
+        let (_d, db) = db();
+        seed(&db);
+        let c = &db.conn;
+        c.execute_batch("UPDATE http_service SET title = 'apple' WHERE url = 'https://b.acme.example'").unwrap();
+        let titles = |desc| {
+            let p = query(c, &q(View::Live, Some((SortCol::Title, desc)), 0, 100)).unwrap();
+            let Rows::Live(r) = p.rows else { unreachable!() };
+            r.into_iter().map(|x| x.title).collect::<Vec<_>>()
+        };
+        assert_eq!(titles(false), [Some("apple".to_string()), Some("Home".to_string()), None]);
+        assert_eq!(titles(true), [Some("Home".to_string()), Some("apple".to_string()), None]);
+        for (desc, want) in [
+            (false, ["a.acme.example", "b.acme.example", "c.acme.example", "w.dev.acme.example"]),
+            (true, ["w.dev.acme.example", "c.acme.example", "b.acme.example", "a.acme.example"]),
+        ] {
+            let p = query(c, &q(View::Subdomains, Some((SortCol::Host, desc)), 0, 100)).unwrap();
+            assert_eq!(sub_hosts(&p), want);
+        }
+        // A host with no CNAME sorts last whichever way the column is ordered.
+        for desc in [false, true] {
+            let p = query(c, &q(View::Resolved, Some((SortCol::Cname, desc)), 0, 100)).unwrap();
+            let Rows::Resolved(r) = p.rows else { unreachable!() };
+            assert_eq!(r.iter().map(|x| x.host.as_str()).collect::<Vec<_>>(), ["b.acme.example", "a.acme.example"], "desc {desc}");
+        }
+        // A host filter on Live hosts, whose rows are found by sorting (see `page_order`), still pages in URL order.
+        let p = query(c, &ResultsQuery { view: View::Live, sort: None, filter: "host:*.acme.example".into(), offset: 1, limit: 1 }).unwrap();
+        let Rows::Live(r) = p.rows else { unreachable!() };
+        assert_eq!((p.total, r[0].url.as_str()), (3, A), "http://b.acme.example:8080 sorts first");
     }
 
     #[test]

@@ -259,7 +259,8 @@ impl RunDb {
     pub fn upsert_subdomain(c: &Connection, run: i64, host: &str, root: &str, sources: &[String], pending: bool) -> rusqlite::Result<()> {
         let now = db::now();
         let src = serde_json::to_string(sources).unwrap_or_else(|_| "[]".into());
-        c.execute(
+        // Cached: parsing this statement for every host cost more than running it (NFR-P6).
+        c.prepare_cached(
             "INSERT INTO subdomain (host, root_domain, sources, scope_state, first_seen_run, last_seen_run, first_seen_at, last_seen_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?6)
              ON CONFLICT (host) DO UPDATE SET
@@ -268,8 +269,8 @@ impl RunDb {
                            UNION SELECT value FROM json_each(excluded.sources))),
                scope_state = CASE WHEN subdomain.scope_state = 'in' OR excluded.scope_state = 'in' THEN 'in' ELSE 'pending' END,
                last_seen_run = excluded.last_seen_run, last_seen_at = excluded.last_seen_at",
-            params![host, root, src, if pending { "pending" } else { "in" }, run, now],
-        )?;
+        )?
+        .execute(params![host, root, src, if pending { "pending" } else { "in" }, run, now])?;
         Ok(())
     }
 
@@ -286,8 +287,9 @@ impl RunDb {
         wildcard: bool,
     ) -> rusqlite::Result<()> {
         Self::upsert_subdomain(c, run, host, root, &[], false)?;
-        let id: i64 = c.query_row("SELECT id FROM subdomain WHERE host = ?1", [host], |r| r.get(0))?;
-        c.execute("UPDATE subdomain SET resolved = 1, wildcard = ?2, scope_state = 'in' WHERE id = ?1", params![id, wildcard as i64])?;
+        let id: i64 = c
+            .prepare_cached("UPDATE subdomain SET resolved = 1, wildcard = ?2, scope_state = 'in' WHERE host = ?1 RETURNING id")?
+            .query_row(params![host, wildcard as i64], |r| r.get(0))?;
         let mut st = c.prepare_cached(
             "INSERT INTO dns_record (subdomain_id, type, value, last_seen_run) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (subdomain_id, type, value) DO UPDATE SET last_seen_run = excluded.last_seen_run",
@@ -306,7 +308,7 @@ impl RunDb {
 
     /// The host was in scope by name but did not resolve in this run.
     pub fn set_unresolved(c: &Connection, host: &str) -> rusqlite::Result<()> {
-        c.execute("UPDATE subdomain SET resolved = 0, wildcard = 0 WHERE host = ?1", [host])?;
+        c.prepare_cached("UPDATE subdomain SET resolved = 0, wildcard = 0 WHERE host = ?1")?.execute([host])?;
         Ok(())
     }
 
@@ -322,18 +324,22 @@ impl RunDb {
     }
 
     pub fn record_drop(c: &Connection, run: i64, stage: Stage, value: &str, reason: &str, rule_id: Option<i64>) -> rusqlite::Result<()> {
-        c.execute(
-            "INSERT INTO scope_drop (run_id, stage, value, reason, rule_id, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![run, stage.as_str(), value, reason, rule_id, db::now()],
-        )?;
+        c.prepare_cached("INSERT INTO scope_drop (run_id, stage, value, reason, rule_id, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?.execute(params![
+            run,
+            stage.as_str(),
+            value,
+            reason,
+            rule_id,
+            db::now()
+        ])?;
         Ok(())
     }
 
     pub fn upsert_http(c: &Connection, run: i64, r: &HttpRow) -> rusqlite::Result<bool> {
-        let id: Option<i64> = c.query_row("SELECT id FROM subdomain WHERE host = ?1", [r.host], |x| x.get(0)).optional()?;
+        let id: Option<i64> = c.prepare_cached("SELECT id FROM subdomain WHERE host = ?1")?.query_row([r.host], |x| x.get(0)).optional()?;
         let Some(sub) = id else { return Ok(false) };
         let tech = (!r.tech.is_empty()).then(|| serde_json::to_string(r.tech).unwrap_or_default());
-        c.execute(
+        c.prepare_cached(
             "INSERT INTO http_service (subdomain_id, url, scheme, port, status_code, title, web_server, content_type,
                content_length, response_ms, tech, ip, cdn, location, error, first_seen_run, last_seen_run, last_seen_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16, ?17)
@@ -342,26 +348,26 @@ impl RunDb {
                response_ms = excluded.response_ms, tech = excluded.tech, ip = excluded.ip, cdn = excluded.cdn,
                location = excluded.location, error = excluded.error, last_seen_run = excluded.last_seen_run,
                last_seen_at = excluded.last_seen_at",
-            params![
-                sub,
-                r.url,
-                r.scheme,
-                r.port,
-                r.status,
-                r.title,
-                r.web_server,
-                r.content_type,
-                r.content_length,
-                r.response_ms,
-                tech,
-                r.ip.map(|i| i.to_string()),
-                r.cdn,
-                r.location,
-                r.error,
-                run,
-                db::now()
-            ],
-        )?;
+        )?
+        .execute(params![
+            sub,
+            r.url,
+            r.scheme,
+            r.port,
+            r.status,
+            r.title,
+            r.web_server,
+            r.content_type,
+            r.content_length,
+            r.response_ms,
+            tech,
+            r.ip.map(|i| i.to_string()),
+            r.cdn,
+            r.location,
+            r.error,
+            run,
+            db::now()
+        ])?;
         Ok(true)
     }
 
