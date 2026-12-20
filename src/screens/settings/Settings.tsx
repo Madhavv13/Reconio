@@ -5,6 +5,7 @@ import { asAppError, dataFolderReveal, dataInfo, settingsGet, settingsSet, type 
 import { Segmented } from "../../ui/Segmented";
 import { fmtBytes } from "../../ui/format";
 import { announce } from "../../ui/a11y";
+import { setDensityPref } from "../../state/prefs";
 import { TableWrap } from "../../ui/TableWrap";
 import { ApiKeys } from "./ApiKeys";
 import { KeyboardSection } from "./KeyboardSection";
@@ -196,7 +197,10 @@ export function Settings({ start }: { start?: SettingsSection }) {
     setError(null);
     setSaved(false);
     try {
-      setS(await settingsSet(next));
+      const stored = await settingsSet(next);
+      setS(stored);
+      // The results tables follow the density at once.
+      setDensityPref(stored.performance.density);
       setSaved(true);
       announce("Saved.");
       return true;

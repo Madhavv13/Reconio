@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Bookmark, BookmarkPlus, Trash2 } from "lucide-react";
 import { asAppError, type SavedFilter } from "../../ipc";
 import { announce } from "../../ui/a11y";
@@ -90,10 +90,12 @@ export function SaveFilterDialog({ query, saved, onClose }: DialogProps) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const canSave = name.trim() !== "" && !busy;
+  const field = useRef<HTMLInputElement>(null);
+  const named = name.trim() !== "";
 
   const save = async () => {
-    if (!canSave) return;
+    // While it works the button is aria-disabled, not disabled, so focus stays on it (2.4.3).
+    if (!named || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -103,6 +105,8 @@ export function SaveFilterDialog({ query, saved, onClose }: DialogProps) {
     } catch (e) {
       setError(asAppError(e).message);
       setBusy(false);
+      // Back to the field the message is about.
+      field.current?.focus();
     }
   };
 
@@ -113,7 +117,7 @@ export function SaveFilterDialog({ query, saved, onClose }: DialogProps) {
       actions={
         <>
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
-          <button type="button" className="btn btn-primary" disabled={!canSave} onClick={save}>Save filter</button>
+          <button type="button" className="btn btn-primary" disabled={!named} aria-disabled={busy || undefined} onClick={save}>{busy ? "Saving" : "Save filter"}</button>
         </>
       }
     >
@@ -122,6 +126,7 @@ export function SaveFilterDialog({ query, saved, onClose }: DialogProps) {
         <input
           className="input"
           id="sf-name"
+          ref={field}
           value={name}
           maxLength={80}
           onChange={(e) => setName(e.target.value)}

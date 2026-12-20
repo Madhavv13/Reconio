@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, Play } from "lucide-react";
 import { Screen } from "../../shell/Screen";
 import type { FilterError, SavedFilter, Sort, View } from "../../ipc";
@@ -6,6 +6,7 @@ import { useEngagement } from "../../state/engagement";
 import { useCommands, type Command } from "../../state/commands";
 import { useRun } from "../../state/run";
 import { announce, keepFocus } from "../../ui/a11y";
+import { countRender } from "../../ui/renderCount";
 import { fmt } from "../../ui/format";
 import { ColumnsMenu } from "./ColumnsMenu";
 import { DEFS, type Col } from "./columns";
@@ -43,27 +44,39 @@ type Row = { id: number; host: string };
 const NARROW = "(max-width: 760px)";
 
 function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: string; onPipeline: () => void; onView: (v: View) => void }) {
+  countRender("ResultsView");
   const d = DEFS[view];
   const run = useRun().view;
+  // The shell hands over a new onPipeline on every render; the table gets a stable one.
+  const pipelineRef = useRef(onPipeline);
+  pipelineRef.current = onPipeline;
   // RES-06: the host open in the inspector, by subdomain id, so new rows never move it (RES-10).
   // It is a different thing from the checked rows (RES-08), which are kept by row id.
   const [sel, setSel] = useState<{ id: number; host: string } | null>(null);
   const [focusSheet, setFocusSheet] = useState(0);
   const rowKey = d.key as (r: Row) => number;
 
-  const select = (r: Row, how: "pointer" | "arrow" | "enter") => {
-    const id = rowKey(r);
-    if (sel?.id !== id) {
-      setSel({ id, host: r.host });
-      if (how !== "arrow") announce(`Inspector shows ${r.host}.`);
-    }
-    // In a narrow window the inspector replaces the table, so focus has to move into it.
-    if (how === "enter" || (how === "pointer" && window.matchMedia(NARROW).matches)) setFocusSheet((n) => n + 1);
-  };
+  const selId = sel?.id;
+  const select = useCallback(
+    (r: Row, how: "pointer" | "arrow" | "enter") => {
+      const id = rowKey(r);
+      if (selId !== id) {
+        setSel({ id, host: r.host });
+        if (how !== "arrow") announce(`Inspector shows ${r.host}.`);
+      }
+      // In a narrow window the inspector replaces the table, so focus has to move into it.
+      if (how === "enter" || (how === "pointer" && window.matchMedia(NARROW).matches)) setFocusSheet((n) => n + 1);
+    },
+    [selId, rowKey],
+  );
 
-  const close = () => {
-    const id = sel?.id;
+  const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
+  const close = useCallback(() => {
+    const id = selId;
     setSel(null);
+    // The request to focus the inspector was for that opening; the next opening starts without it
+    // (a later click on a row must not pull focus into the inspector, M4).
+    setFocusSheet(0);
     // 2.4.3: back to the host's row (the one in the Tab order, when the host has several), or
     // to the table if it has scrolled away. A table that was hidden needs a few frames to render.
     let tries = 0;
@@ -74,14 +87,13 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
       else scroller?.focus();
     };
     requestAnimationFrame(back);
-  };
+  }, [selId, scroller]);
 
   const showIn = (v: View, host: string) => {
     presetFilter(scope, v, `host:${host}`);
     onView(v);
   };
 
-  const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const [totals, setTotals] = useState<Totals | null>(null);
   const [sort, setSort] = useState<Sort | null>(null);
   const f = useFilter(view, scope);
@@ -113,7 +125,14 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
     else speak.current = true;
   };
 
-  const clear = () => void f.apply("").then((e) => onApplied(e, ""));
+  const appliedRef = useRef(onApplied);
+  appliedRef.current = onApplied;
+  // The "Clear filter" button goes with the empty result: focus goes to the filter field first (2.4.3).
+  const applyFilter = f.apply;
+  const clear = useCallback(() => {
+    input.current?.focus();
+    void applyFilter("").then((e) => appliedRef.current(e, ""));
+  }, [applyFilter]);
   const apply = (s: SavedFilter) => void f.apply(s.query).then((e) => onApplied(e, s.query));
 
   // "/" jumps to the filter (NAV-03): the shell registers that shortcut and focuses #results-filter.
@@ -125,6 +144,19 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
   const actions = useResultActions({ view, filter: f.active, snapshot: pager.snapshot, selection });
   // The row that last had focus: Ctrl+O opens its URL.
   const [cursor, setCursor] = useState<{ id: number; name: string } | null>(null);
+  const name = d.name as (r: Row) => string;
+  const onCursor = useCallback((r: Row | null) => setCursor(r && { id: r.id, name: name(r) }), [name]);
+  const empty = useMemo(
+    () => ({
+      ...d.empty,
+      action: (
+        <button type="button" className={view === "live" ? "btn btn-lg" : "btn"} onClick={() => pipelineRef.current()}>
+          {view === "live" && <Play {...ic} />}Go to pipeline
+        </button>
+      ),
+    }),
+    [d, view],
+  );
   const [focusFirst, setFocusFirst] = useState(0);
 
   // Rows checked under another filter are not the rows the count and the copy describe.
@@ -205,6 +237,7 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
     >
       {f.error && <FilterErrorNote id={errorId} text={f.text} error={f.error} />}
       <ResultsTable
+        ready={layout.ready}
         cols={layout.shown}
         pager={pager}
         sort={sort}
@@ -213,22 +246,15 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
         scroller={scroller}
         onClearFilter={clear}
         rowKey={rowKey}
-        rowName={d.name as (r: Row) => string}
+        rowName={name}
         selected={sel?.id ?? null}
         onSelect={select}
         onClose={close}
         selection={selection}
         onResize={layout.setWidth}
         focusToken={focusFirst}
-        onCursor={(r) => setCursor(r && { id: r.id, name: (d.name as (r: Row) => string)(r) })}
-        empty={{
-          ...d.empty,
-          action: (
-            <button type="button" className={view === "live" ? "btn btn-lg" : "btn"} onClick={onPipeline}>
-              {view === "live" && <Play {...ic} />}Go to pipeline
-            </button>
-          ),
-        }}
+        onCursor={onCursor}
+        empty={empty}
       />
       {saving && <SaveFilterDialog query={f.active} saved={saved} onClose={() => setSaving(false)} />}
     </Screen>

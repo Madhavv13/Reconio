@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { asAppError, resultsQuery, type Sort, type View } from "../../ipc";
 
 /** Rows fetched per request. The view asks only for the pages it shows (RES-03). */
@@ -37,7 +37,7 @@ export function usePagedRows<R>(view: View, sort: Sort | null, filter: string, o
   const [stale, setStale] = useState(false);
   const [epoch, setEpoch] = useState(0);
   // Re-renders the table when a page arrives: the pages themselves live in a ref.
-  const [, setArrived] = useState(0);
+  const [arrived, setArrived] = useState(0);
   const pages = useRef(new Map<number, R[]>());
   const loading = useRef(new Set<number>());
   const snapshot = useRef<number | null>(null);
@@ -110,5 +110,8 @@ export function usePagedRows<R>(view: View, sort: Sort | null, filter: string, o
 
   const rowAt = useCallback((i: number): R | undefined => pages.current.get(Math.floor(i / PAGE))?.[i % PAGE], []);
 
-  return { total, unfiltered, snapshot: snapshot.current, error, stale, epoch, rowAt, ensure, restart, retry };
+  // One object per change, so a table that is memoised on it redraws only when rows, totals or
+  // state really changed. `arrived` counts the pages that came in.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  return useMemo(() => ({ total, unfiltered, snapshot: snapshot.current, error, stale, epoch, rowAt, ensure, restart, retry }), [total, unfiltered, error, stale, epoch, arrived, rowAt, ensure, restart, retry]);
 }

@@ -9,6 +9,8 @@ export function usePreview(inText: string, outText: string, fresh = false, onErr
   useEffect(() => {
     if (!inText.trim() && !outText.trim()) {
       setPreview(null);
+      // A refusal (such as text over the size limit) belonged to the text that was just cleared.
+      onError?.(null);
       return;
     }
     let live = true;

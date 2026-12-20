@@ -72,10 +72,10 @@ export function ResolversSection({ s, save }: { s: S; save: (n: S) => Promise<bo
         <textarea ref={box} className="textarea" rows={8} aria-label="Resolvers, one per line" spellCheck={false} value={text} onChange={(e) => { setText(e.target.value); setResult(null); }} />
         {failure && <div className="callout callout-err" role="alert"><CircleAlert {...ic} /><div>{failure}</div></div>}
         {result && silent.length === 0 && (
-          <div className="callout callout-ok" role="status"><CircleCheck {...ic} /><div className="grow"><div className="callout-title">{result.length === 1 ? "The resolver answered" : `All ${result.length} resolvers answered`}</div></div></div>
+          <div className="callout callout-ok"><CircleCheck {...ic} /><div className="grow"><div className="callout-title">{result.length === 1 ? "The resolver answered" : `All ${result.length} resolvers answered`}</div></div></div>
         )}
         {result && silent.length > 0 && answered.length > 0 && (
-          <div className="callout callout-warn" role="status">
+          <div className="callout callout-warn">
             <TriangleAlert {...ic} />
             <div className="grow">
               <div className="callout-title">{answered.length} of {result.length} resolvers answered</div>
@@ -85,7 +85,7 @@ export function ResolversSection({ s, save }: { s: S; save: (n: S) => Promise<bo
           </div>
         )}
         {result && answered.length === 0 && (
-          <div className="callout callout-err" role="status">
+          <div className="callout callout-err">
             <CircleAlert {...ic} />
             <div className="grow">
               <div className="callout-title">No resolver answered</div>

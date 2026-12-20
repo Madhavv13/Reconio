@@ -14,6 +14,8 @@ type Props = {
   iconOnly?: boolean;
   /** Panel width in pixels. */
   width?: number;
+  /** Not available yet: the button stays in the Tab order (aria-disabled) and does nothing. */
+  unavailable?: boolean;
   /** The panel's content. `close` closes it and returns focus to the button, which is also where
    *  focus is when a choice opens a dialog, so the dialog gives focus back to a real control. */
   children: (close: () => void) => ReactNode;
@@ -22,7 +24,7 @@ type Props = {
 // A button that opens a panel of controls (the disclosure pattern, not an ARIA menu: the panel
 // holds checkboxes and buttons, which Tab reaches). Esc, a click outside or Tab out of the
 // panel closes it; Esc and a choice made in the panel return focus to the button (2.4.3).
-export function Popover({ trigger, label, panelLabel, iconOnly, width = 280, children }: Props) {
+export function Popover({ trigger, label, panelLabel, iconOnly, width = 280, unavailable, children }: Props) {
   const [open, setOpen] = useState(false);
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
@@ -73,7 +75,8 @@ export function Popover({ trigger, label, panelLabel, iconOnly, width = 280, chi
         aria-label={label}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
-        onClick={() => setOpen((o) => !o)}
+        aria-disabled={unavailable || undefined}
+        onClick={() => !unavailable && setOpen((o) => !o)}
       >
         {trigger}
       </button>
