@@ -1,7 +1,7 @@
 //! Normalization (PRD §12.1): one entered value → kind + canonical form.
 
 use super::Kind;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +18,21 @@ pub struct Normalized {
 pub struct Target {
     pub host: Option<String>,
     pub ip: Option<IpAddr>,
+}
+
+/// A network in its one canonical form: an IPv4-mapped IPv6 network of /96 or longer
+/// (`::ffff:10.0.0.0/104`) is the IPv4 network it carries (`10.0.0.0/8`). Addresses are made
+/// canonical the same way (`matcher::canonical_ip`), so a rule and an answer always compare in
+/// the same family.
+pub fn canonical_net(n: IpNet) -> IpNet {
+    if let IpNet::V6(v6) = n
+        && v6.prefix_len() >= 96
+        && let Some(v4) = v6.addr().to_ipv4_mapped()
+        && let Ok(net) = Ipv4Net::new(v4, v6.prefix_len() - 96)
+    {
+        return IpNet::V4(net);
+    }
+    n
 }
 
 fn strip_brackets(s: &str) -> &str {
@@ -102,14 +117,14 @@ pub fn normalize_rule(token: &str) -> Result<Normalized, String> {
         && let (Ok(ip), Ok(prefix)) = (strip_brackets(a).parse::<IpAddr>(), b.parse::<u8>())
     {
         let net = IpNet::new(ip, prefix).map_err(|_| format!("Prefix /{prefix} is too long for this address"))?;
-        return Ok(Normalized { kind: Kind::Cidr, value: net.trunc().to_string(), dropped_path: None });
+        return Ok(Normalized { kind: Kind::Cidr, value: canonical_net(net.trunc()).to_string(), dropped_path: None });
     }
     let (host, dropped_path) = split_host(t);
     if host.is_empty() {
         return Err("No host in this line".into());
     }
     if let Ok(ip) = strip_brackets(host).parse::<IpAddr>() {
-        return Ok(Normalized { kind: Kind::Ip, value: ip.to_string(), dropped_path });
+        return Ok(Normalized { kind: Kind::Ip, value: ip.to_canonical().to_string(), dropped_path });
     }
     let host = host.trim_end_matches('.').to_lowercase();
     let stars = host.matches('*').count();
@@ -193,6 +208,10 @@ mod tests {
         assert_eq!(n("2001:DB8::1"), (Kind::Ip, "2001:db8::1".into()));
         assert_eq!(n("2001:db8:0:0::/32"), (Kind::Cidr, "2001:db8::/32".into()));
         assert_eq!(n("[2001:db8::5]:8443"), (Kind::Ip, "2001:db8::5".into()));
+        // IPv4-mapped IPv6 is the IPv4 address it carries, as an address and as a network.
+        assert_eq!(n("::ffff:10.0.0.5"), (Kind::Ip, "10.0.0.5".into()));
+        assert_eq!(n("::ffff:10.1.2.3/104"), (Kind::Cidr, "10.0.0.0/8".into()));
+        assert_eq!(n("::ffff:0:0/80"), (Kind::Cidr, "::/80".into()), "a network wider than the mapped block stays IPv6");
         assert_eq!(n("bücher.example"), (Kind::Domain, "xn--bcher-kva.example".into()));
         assert_eq!(n("_dmarc.acme.example"), (Kind::Domain, "_dmarc.acme.example".into()));
     }

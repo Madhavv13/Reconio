@@ -11,8 +11,35 @@
 //! - httpx (`-probe`): every host answers 200 on https, `redir.*` answers 301 to
 //!   https://login.partner.example/, and `api.*` also times out on http. A chunk with hosts under
 //!   a `big` root takes 2 s, so a test can pause in the middle of the probe stage.
+//!
+//! Test hooks that change nothing for the other tests:
+//!
+//! - Input log: when the first resolver after `-r` (dnsx, httpx) is in 198.18.0.0/15, every input
+//!   line is appended as `role<TAB>input` to `<temp dir>/reconio-faketool-<resolver>.log`. A test
+//!   gives its run a resolver of its own and reads the file to see exactly what each tool was sent.
+//! - A root containing `drift` also lists `drift.<root>`, which httpx reaches at an address other
+//!   than the one dnsx gave (DNS changed between the two lookups).
+//! - dnsx answers the wildcard probe names of a root containing `lagwild` only after 700 ms, so
+//!   a chunk that does not wait for the wildcard detection is visibly ahead of it.
 
 use std::io::{BufRead, Write};
+
+/// The test hook: where this run's input log goes, when its resolver asks for one.
+fn input_log(args: &[String]) -> Option<std::path::PathBuf> {
+    let i = args.iter().position(|a| a == "-r")?;
+    let first = args.get(i + 1)?.split(',').next()?.to_string();
+    first.starts_with("198.18.").then(|| std::env::temp_dir().join(format!("reconio-faketool-{first}.log")))
+}
+
+fn log_inputs(args: &[String], role: &str, input: &[String]) {
+    let Some(path) = input_log(args) else { return };
+    // One write for the whole input: tools run at the same time append to the same file, and
+    // separate small writes would interleave their lines.
+    let text: String = input.iter().map(|line| format!("{role}\t{line}\n")).collect();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
 
 fn ip_for(host: &str) -> String {
     if host.starts_with("vpn.") {
@@ -72,6 +99,9 @@ fn main() {
             for w in ["www", "api", "mail", "vpn", "shop", "redir", "a.legacy", "status", "nx"] {
                 let _ = writeln!(out, r#"{{"host":"{w}.{root}","input":"{root}","sources":["fake","crtsh"]}}"#);
             }
+            if root.contains("drift") {
+                let _ = writeln!(out, r#"{{"host":"drift.{root}","input":"{root}","sources":["fake"]}}"#);
+            }
             if root.contains("big") {
                 for i in 1..=250 {
                     let _ = writeln!(out, r#"{{"host":"w{i}.{root}","input":"{root}","sources":["fake"]}}"#);
@@ -79,6 +109,10 @@ fn main() {
             }
         }
     } else if has("-cname") {
+        log_inputs(&args, "dnsx", &input);
+        if input.iter().any(|h| h.starts_with("rw-") && h.contains("lagwild")) {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
         for h in &input {
             if h.starts_with("nx.") || (h.starts_with("rw-") && !h.contains("wild")) {
                 continue;
@@ -87,11 +121,13 @@ fn main() {
             let _ = writeln!(out, r#"{{"host":"{h}","a":["{}"]{cname},"status_code":"NOERROR"}}"#, ip_for(h));
         }
     } else if has("-probe") {
+        log_inputs(&args, "httpx", &input);
         if input.iter().any(|h| h.contains("big.")) {
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
         for h in &input {
-            let ip = ip_for(h);
+            // `drift.*`: httpx's own lookup gave another address than dnsx's.
+            let ip = if h.starts_with("drift.") { "192.0.2.251".to_string() } else { ip_for(h) };
             if h.starts_with("redir.") {
                 let _ = writeln!(
                     out,

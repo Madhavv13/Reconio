@@ -3,9 +3,11 @@
 //! host that passed a check but never reached its next stage. Nothing found so far is lost, and
 //! repeated output is removed by deduplication.
 
+use super::admit::{self, Rejected};
 use super::store::RunDb;
 use super::{Stage, StageState};
 use crate::error::AppResult;
+use crate::scope::Matcher;
 use std::collections::HashSet;
 
 /// The work a pass of the pipeline does.
@@ -24,6 +26,9 @@ pub struct Plan {
     pub probe_hosts: Vec<String>,
     /// Failed chunks are run again too (a user's Resume; not the automatic final pass).
     pub retried_failed: bool,
+    /// Hosts left out of this plan because the rules as they are now do not allow them (SCOPE-08).
+    /// The run records them as scope drops when it starts.
+    pub rejected: Vec<(Stage, Rejected)>,
 }
 
 impl Plan {
@@ -87,7 +92,12 @@ fn counts(chunks: &[(u32, String, Vec<String>)]) -> StageCounts {
 }
 
 /// Builds the plan for `roots` (from the current scope) and what the run already knows.
-pub fn build(db: &RunDb, run: i64, roots: &[String], probe_on: bool, include_failed: bool) -> AppResult<(Plan, Loaded)> {
+///
+/// Hosts that were found or resolved before are judged again against the rules as they are now
+/// (`matcher`): a rule added while the run was paused, or after a crash, keeps its hosts out of
+/// the plan. The chunks are kept as they were (Resume runs "exactly" those), and `exec_chunk`
+/// judges their inputs again when each one starts.
+pub fn build(db: &RunDb, run: i64, roots: &[String], probe_on: bool, include_failed: bool, matcher: &Matcher) -> AppResult<(Plan, Loaded)> {
     let mut plan = Plan { retried_failed: include_failed, ..Default::default() };
     let mut l = Loaded::default();
 
@@ -116,7 +126,9 @@ pub fn build(db: &RunDb, run: i64, roots: &[String], probe_on: bool, include_fai
     plan.resolve_chunks = reruns(&resolve_chunks, include_failed);
     let mut rh: Vec<String> = l.seen.iter().filter(|h| !resolve_chunked.contains(h)).cloned().collect();
     rh.sort();
-    plan.resolve_hosts = rh;
+    let a = admit::resolve(matcher, &rh);
+    plan.resolve_hosts = a.ok;
+    plan.rejected.extend(a.rejected.into_iter().map(|r| (Stage::Resolve, r)));
 
     for (host, wild) in db.resolved_hosts(run)? {
         if wild {
@@ -130,7 +142,9 @@ pub fn build(db: &RunDb, run: i64, roots: &[String], probe_on: bool, include_fai
         plan.probe_chunks = reruns(&probe_chunks, include_failed);
         let mut ph: Vec<String> = l.resolved.iter().filter(|h| !probe_chunked.contains(*h)).cloned().collect();
         ph.sort();
-        plan.probe_hosts = ph;
+        let a = admit::probe(matcher, &ph, &db.host_ips(run, &ph)?);
+        plan.probe_hosts = a.ok;
+        plan.rejected.extend(a.rejected.into_iter().map(|r| (Stage::Probe, r)));
     }
     l.probed = probe_chunked;
     l.probed.extend(plan.probe_hosts.iter().cloned());
@@ -151,6 +165,11 @@ pub fn build(db: &RunDb, run: i64, roots: &[String], probe_on: bool, include_fai
 mod tests {
     use super::*;
     use crate::pipeline::RunState;
+    use crate::scope::{Effect, Rule};
+
+    fn everything() -> Matcher {
+        Matcher::new(&[Rule::from_input("*.acme.example", Effect::In).unwrap(), Rule::from_input("other.example", Effect::In).unwrap()])
+    }
 
     #[test]
     fn plans_only_unfinished_work() {
@@ -174,7 +193,7 @@ mod tests {
         let p1 = db.insert_chunk(run, Stage::Probe, 1, &["a.acme.example".into()]).unwrap();
         db.chunk_state(p1, "pending", 1, None).unwrap();
 
-        let (plan, l) = build(&db, run, &roots, true, false).unwrap();
+        let (plan, l) = build(&db, run, &roots, true, false, &everything()).unwrap();
         assert_eq!(plan.roots, vec![(None, "other.example".to_string())], "the done root is not enumerated again");
         assert!(plan.resolve_chunks.is_empty(), "failed chunks wait for the user");
         assert_eq!(plan.resolve_hosts, vec!["d.acme.example"], "the host that was never chunked");
@@ -183,7 +202,7 @@ mod tests {
         assert_eq!(l.stages[Stage::Resolve as usize].chunks_failed, 1);
         assert_eq!(l.stages[Stage::Resolve as usize].max_seq, 2);
 
-        let (plan, _) = build(&db, run, &roots, true, true).unwrap();
+        let (plan, _) = build(&db, run, &roots, true, true, &everything()).unwrap();
         assert_eq!(plan.resolve_chunks, vec![(2, vec!["c.acme.example".to_string()])], "Resume retries failed chunks");
     }
 }

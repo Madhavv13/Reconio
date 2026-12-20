@@ -49,9 +49,11 @@ pub async fn third_party_decide(
     for p in &providers {
         limits::text_chars("A provider", &p.provider, limits::HOST_MAX)?;
     }
+    // A Probe choice on a finished run reopens it, so it needs the same acceptance as a start.
+    let terms = crate::pipeline::manager::TermsAccepted::check(&state.store())?;
     let (id, folder) = state.writable_folder()?;
     let settings = state.store().settings()?;
-    state.runs.decide(id, folder, settings, None, hosts, providers, remember, Arc::new(WindowEvents(app))).await
+    state.runs.decide(id, folder, settings, None, hosts, providers, remember, Arc::new(WindowEvents(app)), terms).await
 }
 
 #[tauri::command]

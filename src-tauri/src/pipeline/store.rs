@@ -7,8 +7,8 @@ use super::{ChunkCount, ChunkRef, Profile, ProfileName, RunState, RunSummary, Ru
 use crate::db::{self, ENGAGEMENT_MIGRATIONS};
 use crate::error::AppResult;
 use crate::scope::Rule;
-use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -89,16 +89,21 @@ impl RunDb {
     /// RUN-07: a run that was going when Reconio exited abnormally becomes interrupted, and its
     /// running chunks go back to pending (§11.4). `at` gives when the run was last heard from.
     /// Returns the interrupted run, if there was one.
+    ///
+    /// One transaction: a run is never half recovered (interrupted, with its running chunks still
+    /// marked running), so a failure leaves it as it was and the next launch tries again.
     pub fn recover(&self, at: impl Fn(i64) -> i64) -> AppResult<Option<i64>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let runs: Vec<i64> = {
-            let mut st = self.conn.prepare("SELECT id FROM run WHERE state IN ('queued','running','pausing','stopping')")?;
+            let mut st = tx.prepare("SELECT id FROM run WHERE state IN ('queued','running','pausing','stopping')")?;
             st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
         };
         for &run in &runs {
-            self.conn.execute("UPDATE run SET state = 'interrupted', ended_at = ?2 WHERE id = ?1", params![run, at(run)])?;
-            self.conn.execute("UPDATE run_chunk SET state = 'pending' WHERE run_id = ?1 AND state = 'running'", [run])?;
-            self.conn.execute("UPDATE run_stage SET state = 'paused' WHERE run_id = ?1 AND state = 'running'", [run])?;
+            tx.execute("UPDATE run SET state = 'interrupted', ended_at = ?2 WHERE id = ?1", params![run, at(run)])?;
+            tx.execute("UPDATE run_chunk SET state = 'pending' WHERE run_id = ?1 AND state = 'running'", [run])?;
+            tx.execute("UPDATE run_stage SET state = 'paused' WHERE run_id = ?1 AND state = 'running'", [run])?;
         }
+        tx.commit()?;
         Ok(runs.last().copied())
     }
 
@@ -157,24 +162,45 @@ impl RunDb {
         Ok(rows)
     }
 
+    /// A row that cannot be read is an error, not a missing drop: a resumed run that forgot a drop
+    /// would record it again and count it twice.
     pub fn drops(&self, run: i64) -> AppResult<Vec<(Stage, String)>> {
         let mut st = self.conn.prepare("SELECT stage, value FROM scope_drop WHERE run_id = ?1")?;
-        let rows = st
-            .query_map([run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .filter_map(|r| r.ok())
-            .filter_map(|(s, v)| Stage::parse(&s).map(|s| (s, v)))
-            .collect();
-        Ok(rows)
+        let rows = st.query_map([run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter_map(|(s, v)| Stage::parse(&s).map(|s| (s, v))).collect())
     }
 
     pub fn stage_states(&self, run: i64) -> AppResult<Vec<(Stage, StageState)>> {
         let mut st = self.conn.prepare("SELECT stage, state FROM run_stage WHERE run_id = ?1")?;
-        let rows = st
-            .query_map([run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .filter_map(|r| r.ok())
-            .filter_map(|(s, st)| Stage::parse(&s).map(|s| (s, StageState::parse(&st))))
-            .collect();
-        Ok(rows)
+        let rows = st.query_map([run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter_map(|(s, st)| Stage::parse(&s).map(|s| (s, StageState::parse(&st)))).collect())
+    }
+
+    /// The addresses dnsx recorded for these hosts in this run, canonical. A stored address that
+    /// cannot be read is an error, so the caller refuses the host instead of judging it by the
+    /// addresses that could be read.
+    pub fn host_ips(&self, run: i64, hosts: &[String]) -> AppResult<HashMap<String, Vec<IpAddr>>> {
+        let mut out = HashMap::new();
+        for h in hosts {
+            out.insert(h.clone(), Self::recorded_ips(&self.conn, run, h)?);
+        }
+        Ok(out)
+    }
+
+    /// The A and AAAA records of `host` seen in `run`, canonical.
+    pub fn recorded_ips(c: &Connection, run: i64, host: &str) -> AppResult<Vec<IpAddr>> {
+        let mut st = c.prepare_cached(
+            "SELECT d.value FROM dns_record d JOIN subdomain s ON s.id = d.subdomain_id
+             WHERE s.host = ?1 AND d.type IN ('A', 'AAAA') AND d.last_seen_run = ?2",
+        )?;
+        let raw = st.query_map(params![host, run], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        raw.iter()
+            .map(|v| {
+                v.parse::<IpAddr>()
+                    .map(|ip| ip.to_canonical())
+                    .map_err(|_| crate::error::AppError::new(crate::error::ErrorCode::Db, format!("{host} has a stored address that is not an IP address.")))
+            })
+            .collect()
     }
 
     /// Failed chunks (with Retry and Skip) and unfinished ones, per stage.
@@ -439,6 +465,11 @@ impl RunDb {
             .optional()?;
         let Some((profile, state, started_at, ended_at, error)) = row else { return Ok(None) };
         let (failed, pending) = self.chunk_lists(run)?;
+        // A damaged profile does not hide the run: it is shown with the reason, and Resume refuses it.
+        let (caps, damaged) = match Profile::caps_of(&profile) {
+            Ok(c) => (c, None),
+            Err(e) => (None, Some(e.message)),
+        };
         Ok(Some(RunView {
             engagement_id: engagement_id.to_string(),
             run_id: run,
@@ -447,7 +478,7 @@ impl RunDb {
             roots,
             started_at,
             ended_at,
-            error,
+            error: error.or(damaged),
             stages: self.stages(run)?,
             wildcard: self.wildcard_count(run)?,
             classes: self.classes(run)?,
@@ -455,7 +486,7 @@ impl RunDb {
             held: self.held_count(run)?,
             failed_chunks: failed,
             pending_chunks: pending,
-            caps: Profile::caps_of(&profile),
+            caps,
         }))
     }
 
@@ -544,5 +575,41 @@ mod tests {
         RunDb::delete_host(c, "a.acme.example").unwrap();
         let n: i64 = c.query_row("SELECT COUNT(*) FROM subdomain", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn recovery_is_all_or_nothing() {
+        let (_d, db) = db();
+        let run = db.create_run("{}", RunState::Running).unwrap();
+        let id = db.insert_chunk(run, Stage::Resolve, 1, &["a.acme.example".into()]).unwrap();
+        db.chunk_state(id, "running", 1, None).unwrap();
+        // The last statement of the recovery fails: nothing before it may stay changed.
+        db.conn.execute_batch("CREATE TRIGGER no_stage_update BEFORE UPDATE ON run_stage BEGIN SELECT RAISE(ABORT, 'disk full'); END;").unwrap();
+        db.conn
+            .execute("INSERT INTO run_stage (run_id, stage, state, tool, tool_version, args) VALUES (?1, 'resolve', 'running', 'dnsx', '1', '[]')", [run])
+            .unwrap();
+        assert!(db.recover(|_| 0).is_err());
+        assert_eq!(db.run_state(run).unwrap(), Some(RunState::Running), "the run was not half recovered");
+        let (state, _) = db.chunk_by_seq(run, Stage::Resolve, 1).unwrap().unwrap();
+        assert_eq!(state, "running", "its chunk was not moved either");
+        db.conn.execute_batch("DROP TRIGGER no_stage_update").unwrap();
+        assert_eq!(db.recover(|_| 0).unwrap(), Some(run), "the next launch tries again and succeeds");
+        assert_eq!(db.run_state(run).unwrap(), Some(RunState::Interrupted));
+        assert_eq!(db.chunk_by_seq(run, Stage::Resolve, 1).unwrap().unwrap().0, "pending");
+    }
+
+    #[test]
+    fn an_unreadable_stored_address_is_an_error() {
+        let (_d, db) = db();
+        let run = db.create_run("{}", RunState::Running).unwrap();
+        let c = &db.conn;
+        let ip: IpAddr = "::ffff:203.0.113.5".parse().unwrap();
+        RunDb::upsert_subdomain(c, run, "a.acme.example", "acme.example", &[], false).unwrap();
+        RunDb::set_resolved(c, run, "a.acme.example", "acme.example", &[], &[ip], &[], false).unwrap();
+        let got = RunDb::recorded_ips(c, run, "a.acme.example").unwrap();
+        assert_eq!(got, vec!["203.0.113.5".parse::<IpAddr>().unwrap()], "stored addresses come back canonical");
+        c.execute("UPDATE dns_record SET value = 'not an address'", []).unwrap();
+        assert!(RunDb::recorded_ips(c, run, "a.acme.example").is_err());
+        assert!(db.host_ips(run, &["a.acme.example".to_string()]).is_err());
     }
 }

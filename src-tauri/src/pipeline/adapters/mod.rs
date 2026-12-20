@@ -30,6 +30,9 @@ pub struct ParseStats {
     pub lines: u64,
     pub failures: u64,
     pub unknown: BTreeSet<String>,
+    /// Batches of results of the current attempt that could not be saved. The orchestrator counts
+    /// them here so a chunk with an unsaved batch fails instead of finishing as if all was kept.
+    pub unsaved: u32,
 }
 
 impl ParseStats {
@@ -74,9 +77,25 @@ fn str_list(o: &serde_json::Map<String, serde_json::Value>, k: &str) -> Vec<Stri
     }
 }
 
-/// A hostname as Reconio stores it: lowercase, no trailing dot.
+/// A name as the tool printed it, lowercase and without a trailing dot. This does not check that it
+/// is a hostname: use `valid_host` for anything that is stored, scope-checked or sent to a tool.
+/// It is for text that is only displayed or compared, such as a CNAME target in a chain.
 pub fn clean_host(h: &str) -> String {
     h.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The one check every hostname goes through that a tool printed: a subfinder host, a dnsx host, the
+/// httpx input echo and the host of a `Location` header (PRD §11.3).
+///
+/// A name is converted to punycode (IDNA, UTS 46) and must then be letters, digits, `-` and `_`
+/// in labels of 1 to 63 characters, 253 in all, with no empty label, and not look like an IP
+/// address. Anything else is None, for example `evil.com/.acme.example`, a name with `\`, `@`,
+/// a space or a control byte, or `*.acme.example`. A name that passes is the form that is stored,
+/// matched against scope and sent to the next tool; a name that does not is counted as a parse
+/// failure and goes no further. Without this, a suffix rule such as `*.acme.example` accepts
+/// `evil.com/.acme.example`, because the name ends with `.acme.example`.
+pub fn valid_host(h: &str) -> Option<String> {
+    crate::scope::normalize::normalize_host(h)
 }
 
 #[cfg(test)]

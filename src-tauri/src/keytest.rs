@@ -261,6 +261,9 @@ where
     // The same private folder and the same cleanup as a run, in a folder of its own so that a run's
     // cleanup cannot remove it and a test's cannot remove a run's.
     let folder = root.join("keytest");
+    // The key goes into a file below this folder: a link here would send it elsewhere. `write`
+    // refuses a linked `tmp`, this covers the folder above it.
+    crate::pipeline::private::refuse_link(&folder).map_err(|e| AppError::new(ErrorCode::Io, format!("Could not prepare the test: {e}")))?;
     let temp = provider_config::write(&folder, &pairs).map_err(|e| AppError::new(ErrorCode::Io, format!("Could not prepare the test: {e}.")))?;
     let result = exec(args(src.id, &temp.config, &temp.provider_config)).await;
     drop(temp);
@@ -461,6 +464,30 @@ mod tests {
         assert!(!root.path().join("keytest").join("tmp").exists(), "the temporary folder is cleaned up");
         assert_eq!((r.verdict, r.source.as_str(), r.label.as_str()), (KeyVerdict::Rejected, "virustotal", "VirusTotal"));
         assert!(!serde_json::to_string(&r).unwrap().contains(KEY));
+    }
+
+    #[tokio::test]
+    async fn the_key_is_not_written_through_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        // `keytest` itself, and `keytest/tmp`, as a link: the key file is not made in either case.
+        crate::pipeline::private::make_dir_link(&root.path().join("keytest"), elsewhere.path());
+        let called = Arc::new(Mutex::new(false));
+        let c = called.clone();
+        let e = test_with(root.path(), src("github"), KEY, |_| async move {
+            *c.lock().unwrap() = true;
+            Ok(Output::default())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Io);
+        assert!(!*called.lock().unwrap(), "subfinder was not started");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0, "nothing reached the folder the link points to");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("keytest")).unwrap();
+        crate::pipeline::private::make_dir_link(&root.path().join("keytest").join("tmp"), elsewhere.path());
+        assert!(test_with(root.path(), src("github"), KEY, |_| async { Ok(Output::default()) }).await.is_err());
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

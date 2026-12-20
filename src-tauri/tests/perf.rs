@@ -14,7 +14,7 @@
 use reconio_lib::engagements::{NewEngagement, Store};
 use reconio_lib::export::{self, Context, Format, Preset, Spec};
 use reconio_lib::pipeline::log::LogLine;
-use reconio_lib::pipeline::manager::StartRequest;
+use reconio_lib::pipeline::manager::{StartRequest, TermsAccepted};
 use reconio_lib::pipeline::orchestrator::ToolSet;
 use reconio_lib::pipeline::store::RunDb;
 use reconio_lib::pipeline::{Events, ProfileName, RunManager, RunState, RunView, Stage, StageState};
@@ -388,6 +388,10 @@ async fn run_flood(root: &str, limit: Duration) -> (tempfile::TempDir, PathBuf, 
         settings: Settings::default(),
         profile: ProfileName::Passive,
         tools: Some(tools()),
+        terms: {
+            reconio_lib::terms::accept(&store, reconio_lib::terms::TERMS_VERSION).unwrap();
+            TermsAccepted::check(&store).unwrap()
+        },
     };
     let t0 = Instant::now();
     m.start(req, w.clone()).await.unwrap();

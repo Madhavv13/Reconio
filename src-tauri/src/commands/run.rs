@@ -3,7 +3,7 @@
 use super::{AppState, Result};
 use crate::error::{AppError, ErrorCode};
 use crate::pipeline::log::{self, LogLine};
-use crate::pipeline::manager::StartRequest;
+use crate::pipeline::manager::{StartRequest, TermsAccepted};
 use crate::pipeline::profile::ProfileView;
 use crate::pipeline::store::RunDb;
 use crate::pipeline::{EVT_RUN_LOG, EVT_RUN_STATE, Events, Profile, ProfileName, RunLogEvent, RunSummary, RunView, Stage};
@@ -32,11 +32,12 @@ pub fn run_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileView>> {
 
 #[tauri::command]
 pub async fn run_start(app: AppHandle, state: State<'_, AppState>, profile: ProfileName) -> Result<RunView> {
-    // PRD 15.3: nothing runs until the Terms of Service and Acceptable Use Policy are accepted.
-    crate::terms::require(&state.store())?;
+    // PRD 15.3: nothing runs until the Terms of Service and Acceptable Use Policy are accepted. The
+    // manager will not start a run without the token this gives.
+    let terms = TermsAccepted::check(&state.store())?;
     let (engagement_id, folder) = state.writable_folder()?;
     let settings = state.store().settings()?;
-    let req = StartRequest { engagement_id, folder, settings, profile, tools: None };
+    let req = StartRequest { engagement_id, folder, settings, profile, tools: None, terms };
     state.runs.start(req, Arc::new(WindowEvents(app))).await
 }
 
@@ -57,18 +58,20 @@ pub fn run_pause(state: State<'_, AppState>) -> Result<RunView> {
 /// RUN-06, RUN-07: Resume a paused or interrupted run. Only unfinished chunks run.
 #[tauri::command]
 pub async fn run_resume(app: AppHandle, state: State<'_, AppState>, run_id: i64) -> Result<RunView> {
-    crate::terms::require(&state.store())?;
+    let terms = TermsAccepted::check(&state.store())?;
     let (id, folder) = state.writable_folder()?;
     let settings = state.store().settings()?;
-    state.runs.resume(id, folder, settings, None, run_id, Arc::new(WindowEvents(app))).await
+    state.runs.resume(id, folder, settings, None, run_id, Arc::new(WindowEvents(app)), terms).await
 }
 
 /// RUN-09: Retry a failed chunk.
 #[tauri::command]
 pub async fn run_chunk_retry(app: AppHandle, state: State<'_, AppState>, stage: Stage, seq: u32) -> Result<Option<RunView>> {
+    // Retry on a finished run reopens it, so it needs the same acceptance as a start.
+    let terms = TermsAccepted::check(&state.store())?;
     let (id, folder) = state.writable_folder()?;
     let settings = state.store().settings()?;
-    state.runs.retry_chunk(id, folder, settings, None, stage, seq, Arc::new(WindowEvents(app))).await
+    state.runs.retry_chunk(id, folder, settings, None, stage, seq, Arc::new(WindowEvents(app)), terms).await
 }
 
 /// RUN-09: Skip a failed chunk.

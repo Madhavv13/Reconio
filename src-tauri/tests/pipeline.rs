@@ -4,7 +4,7 @@
 use reconio_lib::engagements::{NewEngagement, Store};
 use reconio_lib::error::ErrorCode;
 use reconio_lib::pipeline::log::LogLine;
-use reconio_lib::pipeline::manager::StartRequest;
+use reconio_lib::pipeline::manager::{StartRequest, TermsAccepted};
 use reconio_lib::pipeline::orchestrator::ToolSet;
 use reconio_lib::pipeline::{Events, ProfileName, RunManager, RunState, RunView, Stage};
 use reconio_lib::program::{self, Header, ProgramProfile, RateUnit};
@@ -45,6 +45,14 @@ fn tools() -> ToolSet {
         paths: [Tool::Subfinder, Tool::Dnsx, Tool::Httpx].into_iter().map(|t| (t, p.clone())).collect(),
         versions: HashMap::from([(Tool::Subfinder, "2.17.0".into()), (Tool::Dnsx, "1.3.1".into()), (Tool::Httpx, "1.12.0".into())]),
     }
+}
+
+/// The proof of accepted terms every start needs (PRD 15.3): a store of its own that accepted them.
+fn terms() -> TermsAccepted {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    reconio_lib::terms::accept(&store, reconio_lib::terms::TERMS_VERSION).unwrap();
+    TermsAccepted::check(&store).unwrap()
 }
 
 struct Eng {
@@ -94,7 +102,7 @@ async fn wait_for(ev: &Collect, limit: Duration, f: impl Fn(&RunView) -> bool) {
 async fn run(eng: &Eng, profile: ProfileName) -> (Arc<RunManager>, Arc<Collect>, RunView) {
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile, tools: Some(tools()) };
+    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile, tools: Some(tools()), terms: terms() };
     let v = m.start(req, ev.clone()).await.unwrap();
     (m, ev, v)
 }
@@ -127,7 +135,14 @@ async fn a_run_cannot_start_with_no_resolvers() {
     let m = RunManager::new();
     let mut s = settings();
     s.resolvers.clear();
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: s, profile: ProfileName::Default, tools: Some(tools()) };
+    let req = StartRequest {
+        engagement_id: eng.id.clone(),
+        folder: eng.folder.clone(),
+        settings: s,
+        profile: ProfileName::Default,
+        tools: Some(tools()),
+        terms: terms(),
+    };
     let e = m.start(req, Arc::new(Collect::default())).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::RunBlocked);
     assert!(e.message.contains("resolver"), "{}", e.message);
@@ -251,8 +266,14 @@ async fn a_failing_chunk_is_retried_then_listed_and_the_run_goes_on() {
 async fn a_run_cannot_start_without_a_root_domain() {
     let eng = engagement("203.0.113.0/24", "");
     let m = RunManager::new();
-    let req =
-        StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
+    let req = StartRequest {
+        engagement_id: eng.id.clone(),
+        folder: eng.folder.clone(),
+        settings: settings(),
+        profile: ProfileName::Default,
+        tools: Some(tools()),
+        terms: terms(),
+    };
     let e = m.start(req, Arc::new(Collect::default())).await.unwrap_err();
     assert!(e.message.contains("No root domain"), "{}", e.message);
 }
@@ -276,8 +297,14 @@ async fn a_run_is_blocked_when_a_program_header_needs_a_handle() {
     let eng = engagement("acme.example", "");
     set_program(&eng, &ProgramProfile { headers: vec![header("X-Bug-Bounty", "{handle}")], ..Default::default() });
     let m = RunManager::new();
-    let req =
-        StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
+    let req = StartRequest {
+        engagement_id: eng.id.clone(),
+        folder: eng.folder.clone(),
+        settings: settings(),
+        profile: ProfileName::Default,
+        tools: Some(tools()),
+        terms: terms(),
+    };
     let e = m.start(req, Arc::new(Collect::default())).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::RunBlocked);
     assert!(e.message.contains("X-Bug-Bounty") && e.message.contains("handle"), "{}", e.message);
@@ -347,7 +374,14 @@ async fn real_tools_smoke() {
     let eng = engagement("example.com", "");
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
-    let req = StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: None };
+    let req = StartRequest {
+        engagement_id: eng.id.clone(),
+        folder: eng.folder.clone(),
+        settings: settings(),
+        profile: ProfileName::Default,
+        tools: None,
+        terms: terms(),
+    };
     m.start(req, ev.clone()).await.unwrap();
     wait_done(&m, &eng.id, Duration::from_secs(15 * 60)).await;
     let c = db(&eng);
@@ -375,6 +409,7 @@ async fn pause_and_resume_lose_and_duplicate_nothing() {
         settings: one_at_a_time(),
         profile: ProfileName::Default,
         tools: Some(tools()),
+        terms: terms(),
     };
     m.start(req, ev.clone()).await.unwrap();
     wait_for(&ev, Duration::from_secs(30), |v| v.stage(Stage::Probe).chunks_done >= 1).await;
@@ -393,10 +428,11 @@ async fn pause_and_resume_lose_and_duplicate_nothing() {
         settings: one_at_a_time(),
         profile: ProfileName::Default,
         tools: Some(tools()),
+        terms: terms(),
     };
     assert!(m.start(req, ev.clone()).await.unwrap_err().message.contains("paused"));
 
-    m.resume(eng.id.clone(), eng.folder.clone(), one_at_a_time(), Some(tools()), run, ev.clone()).await.unwrap();
+    m.resume(eng.id.clone(), eng.folder.clone(), one_at_a_time(), Some(tools()), run, ev.clone(), terms()).await.unwrap();
     wait_done(&m, &eng.id, Duration::from_secs(60)).await;
     assert_eq!(state_of(&c), "completed");
     assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE state <> 'done'"), 0);
@@ -421,6 +457,7 @@ async fn a_crashed_run_is_interrupted_and_resumes() {
         settings: one_at_a_time(),
         profile: ProfileName::Default,
         tools: Some(tools()),
+        terms: terms(),
     };
     m.start(req, ev.clone()).await.unwrap();
     wait_for(&ev, Duration::from_secs(30), |v| v.stage(Stage::Probe).chunks_done >= 1).await;
@@ -437,7 +474,7 @@ async fn a_crashed_run_is_interrupted_and_resumes() {
     assert_eq!(count(&c, "SELECT COUNT(*) FROM run_chunk WHERE state = 'running'"), 0);
     assert!(fresh.recover_once(&eng.id, &eng.folder).unwrap().is_none(), "once per session");
 
-    fresh.resume(eng.id.clone(), eng.folder.clone(), one_at_a_time(), Some(tools()), run, ev.clone()).await.unwrap();
+    fresh.resume(eng.id.clone(), eng.folder.clone(), one_at_a_time(), Some(tools()), run, ev.clone(), terms()).await.unwrap();
     wait_done(&fresh, &eng.id, Duration::from_secs(60)).await;
     assert_eq!(state_of(&c), "completed");
     let resolved = count(&c, "SELECT COUNT(*) FROM subdomain WHERE resolved = 1 AND wildcard = 0 AND probe_decision IS NULL");
@@ -450,8 +487,14 @@ async fn retry_and_skip_a_failed_chunk() {
     let eng = engagement("fail.example\n*.acme.example", "");
     let m = RunManager::new();
     let ev = Arc::new(Collect::default());
-    let req =
-        StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Passive, tools: Some(tools()) };
+    let req = StartRequest {
+        engagement_id: eng.id.clone(),
+        folder: eng.folder.clone(),
+        settings: settings(),
+        profile: ProfileName::Passive,
+        tools: Some(tools()),
+        terms: terms(),
+    };
     m.start(req, ev.clone()).await.unwrap();
     wait_done(&m, &eng.id, Duration::from_secs(30)).await;
     let c = db(&eng);
@@ -462,7 +505,7 @@ async fn retry_and_skip_a_failed_chunk() {
     assert_eq!(last.failed_chunks[0].seq, seq);
 
     // Retry on a finished run resumes it with that one chunk.
-    let v = m.retry_chunk(eng.id.clone(), eng.folder.clone(), settings(), Some(tools()), Stage::Enumerate, seq, ev.clone()).await.unwrap().unwrap();
+    let v = m.retry_chunk(eng.id.clone(), eng.folder.clone(), settings(), Some(tools()), Stage::Enumerate, seq, ev.clone(), terms()).await.unwrap().unwrap();
     assert_eq!(v.state, RunState::Running);
     wait_done(&m, &eng.id, Duration::from_secs(30)).await;
     assert_eq!(state_of(&c), "completed");
@@ -487,6 +530,7 @@ async fn runs_beyond_the_limit_wait_in_a_queue() {
         settings: one_at_a_time(),
         profile: ProfileName::Passive,
         tools: Some(tools()),
+        terms: terms(),
     };
     let va = m.start(req(&a), ev.clone()).await.unwrap();
     assert_eq!(va.state, RunState::Running);
@@ -538,6 +582,7 @@ async fn third_party_hosts_are_held_until_the_user_chooses() {
             vec![ProviderChoice { provider: "Shopify".into(), decision: Decision::Probe }],
             true,
             ev.clone(),
+            terms(),
         )
         .await
         .unwrap();
@@ -553,8 +598,14 @@ async fn third_party_hosts_are_held_until_the_user_chooses() {
 
     // Next run: the remembered decision applies without asking.
     let ev2 = Arc::new(Collect::default());
-    let req =
-        StartRequest { engagement_id: eng.id.clone(), folder: eng.folder.clone(), settings: settings(), profile: ProfileName::Default, tools: Some(tools()) };
+    let req = StartRequest {
+        engagement_id: eng.id.clone(),
+        folder: eng.folder.clone(),
+        settings: settings(),
+        profile: ProfileName::Default,
+        tools: Some(tools()),
+        terms: terms(),
+    };
     m.start(req, ev2.clone()).await.unwrap();
     wait_done(&m, &eng.id, Duration::from_secs(30)).await;
     assert_eq!(

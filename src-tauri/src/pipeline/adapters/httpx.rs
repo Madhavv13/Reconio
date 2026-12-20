@@ -3,7 +3,7 @@
 //! `failed: true` with an `error` string. `host` is the hostname and `host_ip` the IP
 //! (checked on 1.12.0, 2026-11-23).
 
-use super::{ParseStats, clean_host, object, str_field, str_list};
+use super::{ParseStats, clean_host, object, str_field, str_list, valid_host};
 use crate::pipeline::profile::Profile;
 use std::net::IpAddr;
 
@@ -101,6 +101,8 @@ pub struct Response {
     pub ip: Option<IpAddr>,
     pub cdn: Option<String>,
     pub location: Option<String>,
+    /// The valid host (or IP address) a `Location` sends the client to, when it leaves this host.
+    pub redirect: Option<String>,
     /// Set for a failed probe: timeout, refused, reset, tls, dns or error.
     pub error: Option<String>,
 }
@@ -135,21 +137,36 @@ pub fn error_class(e: &str) -> &'static str {
     }
 }
 
-/// Splits `scheme://host[:port][/path]`.
+/// Splits `scheme://[user@]host[:port][/path]` the way a browser reads it: the authority ends at the
+/// first `/`, `\`, `?` or `#`, the user part is everything up to the last `@`, and the port is
+/// digits only. A name that cannot be read that way is None, so `https://acme.example\@evil.com/`
+/// is the host `acme.example`, never one string that merely ends in `evil.com`. An IPv6 host comes
+/// back without its brackets.
 fn split_url(url: &str) -> Option<(String, String, Option<u16>, String)> {
     let (scheme, rest) = url.split_once("://")?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (h, after) = v6.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => Some(p),
+            None if after.is_empty() => None,
+            None => return None,
+        };
+        (h, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
     };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.ends_with(']') || authority.starts_with('[') => match p.parse::<u16>() {
-            Ok(n) => (h.to_string(), Some(n)),
-            Err(_) => (authority.to_string(), None),
-        },
-        _ => (authority.to_string(), None),
+    let port = match port {
+        None | Some("") => None,
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => Some(p.parse::<u16>().ok()?),
+        Some(_) => return None,
     };
-    Some((scheme.to_ascii_lowercase(), host, port, path.to_string()))
+    Some((scheme.to_ascii_lowercase(), host.to_string(), port, path.to_string()))
 }
 
 pub fn default_port(scheme: &str) -> u16 {
@@ -161,17 +178,79 @@ pub fn normalize_url(url: &str) -> String {
     let Some((scheme, host, port, path)) = split_url(url) else { return url.to_string() };
     let port = port.filter(|p| *p != default_port(&scheme)).map(|p| format!(":{p}")).unwrap_or_default();
     let path = if path == "/" { String::new() } else { path };
-    format!("{scheme}://{}{port}{path}", host.to_ascii_lowercase())
+    let host = host.to_ascii_lowercase();
+    let host = if host.contains(':') { format!("[{host}]") } else { host };
+    format!("{scheme}://{host}{port}{path}")
 }
 
-/// The host a `Location` header points to, or None for a relative redirect.
+/// Where a `Location` header sends the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Redirect {
+    /// A path on the same host: nothing to check.
+    Relative,
+    /// Another host, as a valid hostname (`valid_host`) or the canonical text of an IP address.
+    Host(String),
+    /// It leaves the host, but the host is not a valid name (`evil.com/.acme.example`, `a b`,
+    /// `x@y`): never queued and never sent to a tool.
+    Invalid,
+}
+
+/// Reads a `Location` as a browser would: `//host/x`, `/\host/x` and `\\host\x` also leave the host.
+pub fn redirect(location: &str) -> Redirect {
+    let t = location.trim();
+    let slash = |c: char| c == '/' || c == '\\';
+    let mut it = t.chars();
+    let absolute = match (it.next(), it.next()) {
+        (Some(a), Some(b)) if slash(a) && slash(b) => Some(format!("http://{}", &t[2..])),
+        // `scheme://`, where the scheme comes first: `login?next=https://x` is a relative path.
+        _ if t.split_once("://").is_some_and(|(scheme, _)| !scheme.is_empty() && !scheme.contains(['/', '\\', '?', '#'])) => Some(t.to_string()),
+        _ => None,
+    };
+    let Some(url) = absolute else { return Redirect::Relative };
+    let Some((_, host, _, _)) = split_url(&url) else { return Redirect::Invalid };
+    match host.parse::<IpAddr>() {
+        Ok(ip) => Redirect::Host(ip.to_canonical().to_string()),
+        Err(_) => valid_host(&host).map_or(Redirect::Invalid, Redirect::Host),
+    }
+}
+
+/// The host a `Location` header points to: a valid hostname or an IP address. None for a relative
+/// redirect and for a name that is not valid.
 pub fn location_host(location: &str) -> Option<String> {
-    let (_, host, _, _) = split_url(location.trim())?;
-    let h = clean_host(host.trim_start_matches('[').trim_end_matches(']'));
-    (!h.is_empty()).then_some(h)
+    match redirect(location) {
+        Redirect::Host(h) => Some(h),
+        _ => None,
+    }
 }
 
+/// Reads one output line and checks every host in it (`valid_host`): the input echo must be a valid
+/// hostname, the URL must be for that same host, and a `Location` that leaves the host must name a
+/// valid host. A line that fails any of these is a parse failure and goes no further.
 pub fn parse(line: &str, stats: &mut ParseStats) -> Option<Response> {
+    let mut r = parse_fields(line, stats)?;
+    let input = valid_host(&r.input);
+    let url_host = split_url(&r.url).and_then(|(_, h, _, _)| valid_host(&h));
+    let (Some(input), true) = (input, url_host.is_some() && url_host == valid_host(&r.input)) else {
+        stats.failures += 1;
+        return None;
+    };
+    r.input = input;
+    if let Some(loc) = r.location.as_deref() {
+        match redirect(loc) {
+            Redirect::Relative => {}
+            Redirect::Host(h) => r.redirect = Some(h),
+            Redirect::Invalid => {
+                stats.failures += 1;
+                return None;
+            }
+        }
+    }
+    Some(r)
+}
+
+/// The fields of one output line, with no host checks. Recorded output in the tests was made with
+/// URLs and IP addresses as input, which `parse` refuses.
+fn parse_fields(line: &str, stats: &mut ParseStats) -> Option<Response> {
     let o = object(line, stats)?;
     stats.note_unknown(&o, KNOWN);
     let (Some(raw_url), Some(input)) = (str_field(&o, "url"), str_field(&o, "input")) else {
@@ -203,9 +282,10 @@ pub fn parse(line: &str, stats: &mut ParseStats) -> Option<Response> {
         content_length: o.get("content_length").and_then(|v| v.as_i64()),
         response_ms: str_field(&o, "time").and_then(|t| parse_ms(&t)),
         tech: str_list(&o, "tech"),
-        ip: str_field(&o, "host_ip").and_then(|s| s.parse().ok()),
+        ip: str_field(&o, "host_ip").and_then(|s| s.parse::<IpAddr>().ok()).map(|ip| ip.to_canonical()),
         cdn,
         location: str_field(&o, "location"),
+        redirect: None,
         error,
     })
 }
@@ -215,10 +295,58 @@ mod tests {
     use super::*;
     use crate::program::{Header, ProgramProfile, ProgramRules, RateUnit};
 
+    /// The recorded output was made with URLs and IP addresses as input, which `parse` refuses by
+    /// design, so these tests read the fields only.
     fn all(text: &str) -> (Vec<Response>, ParseStats) {
         let mut st = ParseStats::default();
-        let r = text.lines().filter_map(|l| parse(l, &mut st)).collect();
+        let r = text.lines().filter_map(|l| parse_fields(l, &mut st)).collect();
         (r, st)
+    }
+
+    fn line(input: &str, url: &str, location: Option<&str>) -> String {
+        let loc = location.map(|l| format!(r#","location":"{l}""#)).unwrap_or_default();
+        format!(r#"{{"url":"{url}","input":"{input}","scheme":"https","host":"{input}","status_code":301{loc},"failed":false}}"#)
+    }
+
+    #[test]
+    fn hosts_in_the_output_are_checked() {
+        let mut st = ParseStats::default();
+        let ok = parse(&line("A.Acme.Example", "https://a.acme.example:443", Some("https://b.acme.example/x")), &mut st).unwrap();
+        assert_eq!((ok.input.as_str(), ok.redirect.as_deref()), ("a.acme.example", Some("b.acme.example")));
+        assert_eq!(st.failures, 0);
+        // Not a hostname: nothing reaches the matcher, the database or a tool.
+        for bad in ["evil.com/.acme.example", "a b.acme.example", "a\\\\b.acme.example", "x@acme.example", "*.acme.example", "127.0.0.1", "a..acme.example"] {
+            assert!(parse(&line(bad, &format!("https://{bad}"), None), &mut st).is_none(), "{bad}");
+        }
+        // The URL must be for the host that was probed.
+        assert!(parse(&line("a.acme.example", "https://evil.example", None), &mut st).is_none());
+        // A Location that leaves the host with an invalid host is a failure too.
+        assert!(parse(&line("a.acme.example", "https://a.acme.example", Some("https://evil.com:80x/")), &mut st).is_none());
+        assert_eq!(st.failures, 9);
+        // An internationalised name becomes punycode.
+        let u = parse(&line("bücher.example", "https://xn--bcher-kva.example", None), &mut st).unwrap();
+        assert_eq!(u.input, "xn--bcher-kva.example");
+    }
+
+    #[test]
+    fn locations_are_read_as_a_browser_reads_them() {
+        use Redirect::*;
+        let h = |s: &str| Host(s.to_string());
+        assert_eq!(redirect("/admin/"), Relative);
+        assert_eq!(redirect("login?next=https://evil.example"), Relative);
+        assert_eq!(redirect("https://user@Login.Acme.example:8443/x"), h("login.acme.example"));
+        assert_eq!(redirect("https://acme.example\\@evil.example/"), h("acme.example"));
+        assert_eq!(redirect("https://evil.example@acme.example/"), h("acme.example"));
+        assert_eq!(redirect("https://acme.example#@evil.example/"), h("acme.example"));
+        assert_eq!(redirect("//cdn.acme.example/x"), h("cdn.acme.example"));
+        assert_eq!(redirect("/\\cdn.acme.example/x"), h("cdn.acme.example"));
+        assert_eq!(redirect("https://[::ffff:10.0.0.5]/"), h("10.0.0.5"));
+        assert_eq!(redirect("http://10.0.0.5:8080/"), h("10.0.0.5"));
+        // A backslash ends the authority, as in a browser: this goes to evil.com, which scope then refuses.
+        assert_eq!(redirect("https://evil.com\\.acme.example/"), h("evil.com"));
+        for bad in ["https://a b.acme.example/", "https://acme.example:99999/", "https://acme.example:x/", "https://[::1/", "https:///x"] {
+            assert_eq!(redirect(bad), Invalid, "{bad}");
+        }
     }
 
     #[test]
@@ -260,7 +388,8 @@ mod tests {
         assert_eq!(normalize_url("HTTP://Example.com:80/"), "http://example.com");
         assert_eq!(normalize_url("https://a.example:8443/x"), "https://a.example:8443/x");
         assert_eq!(location_host("https://login.partner.example/sso?r=1"), Some("login.partner.example".into()));
-        assert_eq!(location_host("//cdn.example/x"), None);
+        // `//host/x` leaves the host, so it is a redirect (it was read as relative before).
+        assert_eq!(location_host("//cdn.example/x"), Some("cdn.example".into()));
         assert_eq!(parse_ms("150.0639ms"), Some(150));
         assert_eq!(parse_ms("1.5s"), Some(1500));
     }

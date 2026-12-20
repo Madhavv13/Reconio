@@ -5,7 +5,7 @@
 
 use reconio_lib::engagements::{NewEngagement, Store};
 use reconio_lib::pipeline::log::LogLine;
-use reconio_lib::pipeline::manager::StartRequest;
+use reconio_lib::pipeline::manager::{StartRequest, TermsAccepted};
 use reconio_lib::pipeline::orchestrator::ToolSet;
 use reconio_lib::pipeline::{Events, ProfileName, RunManager, RunView};
 use reconio_lib::settings::Settings;
@@ -15,6 +15,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// The proof of accepted terms every start needs (PRD 15.3): a store of its own that accepted them.
+fn terms() -> TermsAccepted {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    reconio_lib::terms::accept(&store, reconio_lib::terms::TERMS_VERSION).unwrap();
+    TermsAccepted::check(&store).unwrap()
+}
 
 struct Quiet;
 impl Events for Quiet {
@@ -69,6 +77,7 @@ async fn orphan_child_process() {
         settings: Settings::default(),
         profile: ProfileName::Passive,
         tools: Some(tools),
+        terms: terms(),
     };
     m.start(req, Arc::new(Quiet)).await.unwrap();
     println!("ORPHAN-CHILD-STARTED");

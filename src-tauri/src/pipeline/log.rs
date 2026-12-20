@@ -3,6 +3,7 @@
 //! through the temporary provider config file, and any saved key that a tool still echoes in its
 //! own output (an error message, a debug line) is replaced before the line is stored or shown.
 
+use super::private;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -84,12 +85,25 @@ pub fn redact_with(secrets: &[String], msg: String) -> String {
 }
 
 impl RunLog {
+    /// Opens the run's log file. If `logs/` or the file is a link, nothing is written there: the
+    /// log stays on screen only, with a line that says why.
     pub fn open(engagement_folder: &Path, run_id: i64) -> RunLog {
         let path = path(engagement_folder, run_id);
-        let _ = std::fs::create_dir_all(path.parent().unwrap_or(engagement_folder));
-        let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        let dir = path.parent().unwrap_or(engagement_folder);
+        let (file, problem) = match private::refuse_link(dir)
+            .and_then(|_| std::fs::create_dir_all(dir))
+            .and_then(|_| private::refuse_link(dir))
+            .and_then(|_| private::refuse_link(&path))
+        {
+            Ok(()) => (OpenOptions::new().create(true).append(true).open(&path).ok(), None),
+            Err(e) => (None, Some(format!("The log is not written to disk: {e}"))),
+        };
         let bytes = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
-        RunLog { path, sink: Mutex::new(Sink { file: file.map(BufWriter::new), bytes, pending: Vec::new() }), secrets: Mutex::new(Vec::new()) }
+        let log = RunLog { path, sink: Mutex::new(Sink { file: file.map(BufWriter::new), bytes, pending: Vec::new() }), secrets: Mutex::new(Vec::new()) };
+        if let Some(p) = problem {
+            log.push("reconio", Level::Error, p);
+        }
+        log
     }
 
     /// Hides these keys in every line from now on.
@@ -137,7 +151,12 @@ impl RunLog {
 
 /// The last `limit` lines of a run's log file, for a Pipeline screen opened mid-run.
 pub fn tail(engagement_folder: &Path, run_id: i64, limit: usize) -> Vec<LogLine> {
-    let Ok(f) = File::open(path(engagement_folder, run_id)) else { return Vec::new() };
+    let p = path(engagement_folder, run_id);
+    // A log reached through a link is not read: it may be any file.
+    if p.parent().is_some_and(|d| private::refuse_link(d).is_err()) || private::refuse_link(&p).is_err() {
+        return Vec::new();
+    }
+    let Ok(f) = File::open(&p) else { return Vec::new() };
     let mut out: std::collections::VecDeque<LogLine> = std::collections::VecDeque::with_capacity(limit);
     for line in BufReader::new(f).lines().map_while(Result::ok) {
         if let Ok(l) = serde_json::from_str::<LogLine>(&line) {
@@ -190,5 +209,21 @@ mod tests {
         assert_eq!(shown[0].msg, "github: 401 for token ••••, retry");
         assert_eq!(shown[1].msg, "censys auth •••• failed; id •••• secret ••••");
         assert!(shown[2].msg.starts_with("abc stays"));
+    }
+
+    #[test]
+    fn a_log_folder_that_is_a_link_is_not_written_to_or_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("5.log"), "{\"t\":1,\"tool\":\"x\",\"level\":\"info\",\"msg\":\"not a log of this run\"}\n").unwrap();
+        private::make_dir_link(&dir.path().join("logs"), elsewhere.path());
+        let log = RunLog::open(dir.path(), 5);
+        log.push("dnsx", Level::Info, "a line");
+        let shown = log.take();
+        assert!(shown.iter().any(|l| l.level == Level::Error && l.msg.contains("not written to disk")), "the screen says why: {shown:?}");
+        assert!(shown.iter().any(|l| l.msg == "a line"), "the log is still shown");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 1, "nothing was added to the folder the link points to");
+        assert!(!std::fs::read_to_string(elsewhere.path().join("5.log")).unwrap().contains("a line"));
+        assert!(tail(dir.path(), 5, 10).is_empty(), "a file behind a link is not read as this run's log");
     }
 }

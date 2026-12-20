@@ -7,12 +7,13 @@ use super::provider_config;
 use super::resume::{self, Plan};
 use super::store::RunDb;
 use super::{Events, Profile, ProfileName, RunState, RunView, Stage};
+use crate::engagements::Store;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::program::ProgramRules;
 use crate::scope::{Matcher, roots};
 use crate::settings::Settings;
 use crate::tools::{self, ToolState};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,9 @@ struct Handle {
 
 pub struct RunManager {
     runs: Mutex<HashMap<String, Handle>>,
+    /// Engagements with a start under way: a run is "active" from the moment its start is accepted,
+    /// not only once it is in `runs`, so two starts at once cannot both go through (RUN-01).
+    reserved: Mutex<HashSet<String>>,
     queue: Mutex<VecDeque<String>>,
     turn: Notify,
     limit: AtomicUsize,
@@ -36,11 +40,39 @@ impl Default for RunManager {
     fn default() -> Self {
         RunManager {
             runs: Mutex::new(HashMap::new()),
+            reserved: Mutex::new(HashSet::new()),
             queue: Mutex::new(VecDeque::new()),
             turn: Notify::new(),
             limit: AtomicUsize::new(2),
             recovered: Mutex::new(Default::default()),
         }
+    }
+}
+
+/// Proof that the Terms of Service and Acceptable Use Policy were accepted (PRD 15.3). The only way
+/// to get one is `check`, and every way to launch a tool process needs one (`start`, `resume`, and
+/// `retry_chunk` and `decide`, which can reopen a finished run): a command that forgets the check
+/// does not compile, so the gate cannot be left out of a new path.
+#[derive(Debug, Clone, Copy)]
+pub struct TermsAccepted(());
+
+impl TermsAccepted {
+    pub fn check(store: &Store) -> AppResult<TermsAccepted> {
+        crate::terms::require(store)?;
+        Ok(TermsAccepted(()))
+    }
+}
+
+/// An engagement's slot while its run is being started. Dropping it frees the slot, on success
+/// (the run is in `runs` by then) and on every error alike.
+struct Slot {
+    manager: Arc<RunManager>,
+    engagement_id: String,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        lock(&self.manager.reserved).remove(&self.engagement_id);
     }
 }
 
@@ -57,6 +89,7 @@ pub struct StartRequest {
     pub profile: ProfileName,
     /// Tool binaries to use instead of the verified bundled ones (tests only).
     pub tools: Option<ToolSet>,
+    pub terms: TermsAccepted,
 }
 
 fn blocked(msg: impl Into<String>) -> AppError {
@@ -65,6 +98,14 @@ fn blocked(msg: impl Into<String>) -> AppError {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A run that was created and could not be started ends as stopped, with the reason.
+fn give_up(folder: &Path, run_id: i64, why: &str) {
+    if let Err(e) = RunDb::open(folder).and_then(|d| d.set_run_state(run_id, RunState::Stopped, Some(why))) {
+        // The next launch finds the run "queued" and recovers it as interrupted (RUN-07).
+        eprintln!("Run {run_id} could not be marked stopped after it failed to start: {}", e.message);
+    }
 }
 
 /// RUN-07: marks a run that was going when Reconio last exited as interrupted. Its time is when
@@ -117,15 +158,38 @@ impl RunManager {
 
     /// RUN-07, once per engagement per app session, before any run starts there: a run that was
     /// going when Reconio last exited becomes interrupted.
+    ///
+    /// The engagement counts as checked only after the recovery succeeded: if it failed, the next
+    /// start tries again instead of leaving the run marked as going for the whole session. The
+    /// lock is held while it runs, so a second start cannot recover a run the first one just made.
     pub fn recover_once(&self, engagement_id: &str, folder: &Path) -> AppResult<Option<i64>> {
-        if !lock(&self.recovered).insert(engagement_id.to_string()) || self.is_active(engagement_id) {
+        let mut done = lock(&self.recovered);
+        if done.contains(engagement_id) {
             return Ok(None);
         }
-        recover(folder)
+        if self.is_active(engagement_id) {
+            done.insert(engagement_id.to_string());
+            return Ok(None);
+        }
+        let r = recover(folder)?;
+        done.insert(engagement_id.to_string());
+        Ok(r)
     }
 
+    /// A run is going in this engagement, or one is being started there.
     pub fn is_active(&self, engagement_id: &str) -> bool {
-        self.runs().contains_key(engagement_id)
+        self.runs().contains_key(engagement_id) || lock(&self.reserved).contains(engagement_id)
+    }
+
+    /// Takes the engagement's slot, or says a run is already active. Everything after it, up to the
+    /// run being in `runs`, happens with the slot held.
+    fn reserve(self: &Arc<Self>, engagement_id: &str) -> AppResult<Slot> {
+        let mut reserved = lock(&self.reserved);
+        if reserved.contains(engagement_id) || self.runs().contains_key(engagement_id) {
+            return Err(blocked("A run is already active in this engagement. Stop it before starting another."));
+        }
+        reserved.insert(engagement_id.to_string());
+        Ok(Slot { manager: self.clone(), engagement_id: engagement_id.to_string() })
     }
 
     pub fn active_count(&self) -> usize {
@@ -135,7 +199,7 @@ impl RunManager {
     /// SET-01: a run in any engagement that is, or is about to be, making requests to the passive sources.
     /// A paused or finished run holds no tool process, so it does not count.
     pub fn uses_providers(&self) -> bool {
-        self.states().iter().any(|(_, s)| state_uses_providers(*s))
+        self.states().iter().any(|(_, s)| state_uses_providers(*s)) || !lock(&self.reserved).is_empty()
     }
 
     fn running_count(&self) -> usize {
@@ -154,10 +218,11 @@ impl RunManager {
     /// Starts a new run (check 1 and the tool check first, SCOPE-08, ONB-02).
     pub async fn start(self: &Arc<Self>, req: StartRequest, events: Arc<dyn Events>) -> AppResult<RunView> {
         let profile = req.profile;
-        self.launch(req.engagement_id, req.folder, req.settings, req.tools, RunSpec::New(profile), events).await
+        self.launch(req.engagement_id, req.folder, req.settings, req.tools, RunSpec::New(profile), events, req.terms).await
     }
 
     /// Resumes a paused or interrupted run, or a finished one after Retry (RUN-06, RUN-07, RUN-09).
+    #[allow(clippy::too_many_arguments)]
     pub async fn resume(
         self: &Arc<Self>,
         engagement_id: String,
@@ -166,10 +231,15 @@ impl RunManager {
         tools: Option<ToolSet>,
         run: i64,
         events: Arc<dyn Events>,
+        terms: TermsAccepted,
     ) -> AppResult<RunView> {
-        self.launch(engagement_id, folder, settings, tools, RunSpec::Resume(run), events).await
+        self.launch(engagement_id, folder, settings, tools, RunSpec::Resume(run), events, terms).await
     }
 
+    /// The one place every run starts from (a new run, Resume, Retry on a finished run, a third-party
+    /// choice that reopens one). The terms token is required here, and the engagement's slot is
+    /// taken before anything else is read or written.
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         self: &Arc<Self>,
         engagement_id: String,
@@ -178,10 +248,9 @@ impl RunManager {
         tools: Option<ToolSet>,
         spec: RunSpec,
         events: Arc<dyn Events>,
+        _terms: TermsAccepted,
     ) -> AppResult<RunView> {
-        if self.is_active(&engagement_id) {
-            return Err(blocked("A run is already active in this engagement. Stop it before starting another."));
-        }
+        let slot = self.reserve(&engagement_id)?;
         // SET-04: a run cannot start with an empty resolver list. Saved settings are validated, so this
         // only guards a caller that built its own settings.
         if settings.resolvers.is_empty() {
@@ -192,6 +261,11 @@ impl RunManager {
         let db = RunDb::open(&folder)?;
         let rules = db.rules()?;
         let roots = roots::check_runnable(&rules).map_err(|b| blocked(b.message))?;
+        // The run writes its log and its key file into `logs/` and `tmp/` of the engagement folder.
+        // A link there would send them somewhere else (and `tmp/` holds API keys), so no run starts.
+        for sub in ["logs", "tmp"] {
+            super::private::refuse_link(&folder.join(sub)).map_err(|e| blocked(e.to_string()))?;
+        }
 
         let (run_id, profile, plan, loaded) = match spec {
             RunSpec::New(name) => {
@@ -212,18 +286,26 @@ impl RunManager {
                 let json = serde_json::to_string(&profile).map_err(|e| AppError::new(ErrorCode::Invalid, e.to_string()))?;
                 let run_id = db.create_run(&json, RunState::Queued)?;
                 let plan = Plan::fresh(&roots);
-                return self.spawn(engagement_id, folder, db, run_id, profile, tools, rules, roots, plan, None, events).await;
+                // The run exists in the database from here. If it cannot be started after all, it is
+                // marked stopped with the reason: it must not stay "queued" and block the next start.
+                let started = self.spawn(engagement_id, folder.clone(), db, run_id, profile, tools, rules, roots, plan, None, events).await;
+                if let Err(e) = &started {
+                    give_up(&folder, run_id, &e.message);
+                }
+                drop(slot);
+                return started;
             }
             RunSpec::Resume(run) => {
                 let state = db.run_state(run)?.ok_or_else(|| AppError::new(ErrorCode::NotFound, "That run no longer exists."))?;
                 if !matches!(state, RunState::Paused | RunState::Interrupted | RunState::Completed) {
                     return Err(blocked(format!("Run {run} is {} and cannot be resumed.", state.as_str())));
                 }
-                let profile: Profile = serde_json::from_str(&db.profile_json(run)?).unwrap_or_else(|_| Profile::build(ProfileName::Default, &settings));
+                // A saved profile that is damaged refuses the resume: it is never swapped for a default one.
+                let profile = Profile::from_saved(&db.profile_json(run)?)?;
                 // The user's Resume of a paused or interrupted run retries failed chunks too; a
                 // finished run is reopened only for chunks or hosts marked for work (Retry, Probe).
                 let include_failed = matches!(state, RunState::Paused | RunState::Interrupted);
-                let (plan, loaded) = resume::build(&db, run, &roots, profile.probe.enabled, include_failed)?;
+                let (plan, loaded) = resume::build(&db, run, &roots, profile.probe.enabled, include_failed, &Matcher::new(&rules))?;
                 (run, profile, plan, loaded)
             }
         };
@@ -232,7 +314,9 @@ impl RunManager {
             None => verified_tools().await?,
         };
         let started = db.run_view("", run_id, Vec::new())?.and_then(|v| v.started_at);
-        self.spawn(engagement_id, folder, db, run_id, profile, tools, rules, roots, plan, Some((loaded, started)), events).await
+        let started = self.spawn(engagement_id, folder, db, run_id, profile, tools, rules, roots, plan, Some((loaded, started)), events).await;
+        drop(slot);
+        started
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -256,18 +340,24 @@ impl RunManager {
         if let Some((l, started)) = loaded {
             ctx.load(l, started);
         }
-        if let Ok(cfg) = RunDb::open(&ctx.folder).and_then(|d| d.tp_config()) {
-            ctx.set_third_party(cfg);
-        }
-        // RUN-08: beyond the limit the run waits in the queue, with its position on screen.
-        let queued = self.running_count() >= self.limit.load(Ordering::Relaxed);
-        {
+        // SCOPE-11: the third-party policy decides which hosts may be probed. A run that cannot read
+        // it does not start: without it a host behind a third party would be probed unasked.
+        let policy = RunDb::open(&ctx.folder).and_then(|d| d.tp_config()).map_err(|e| {
+            blocked(format!("The third-party policy could not be read ({}), so the run was not started. Nothing was sent to the target.", e.message))
+        })?;
+        ctx.set_third_party(policy);
+        // RUN-08: beyond the limit the run waits in the queue, with its position on screen. The
+        // count and the insert are one step under the lock, so runs that start at once cannot all
+        // see a free place.
+        let queued = {
             let mut runs = self.runs();
             if runs.contains_key(&engagement_id) {
                 return Err(blocked("A run is already active in this engagement."));
             }
+            let going = runs.values().filter(|h| h.ctx.view().state != RunState::Queued).count();
             runs.insert(engagement_id.clone(), Handle { ctx: ctx.clone(), cancel });
-        }
+            going >= self.limit.load(Ordering::Relaxed)
+        };
         if queued {
             let pos = {
                 let mut q = lock(&self.queue);
@@ -341,6 +431,8 @@ impl RunManager {
     /// A paused or interrupted run ends as Stopped too ("Discard the rest").
     pub fn stop(&self, engagement_id: &str, folder: &Path) -> AppResult<Option<RunView>> {
         if let Some((ctx, cancel)) = self.handle_ctx(engagement_id) {
+            // A Stop after a Pause is a Stop: the run ends as Stopped, not Paused (RUN-05, RUN-06).
+            ctx.request_stop();
             ctx.update(|v| v.state = RunState::Stopping);
             ctx.publish();
             let _ = cancel.send(true);
@@ -367,7 +459,9 @@ impl RunManager {
         if ctx.view().state != RunState::Running {
             return Err(AppError::new(ErrorCode::Invalid, "Only a running run can be paused."));
         }
-        ctx.request_pause();
+        if !ctx.request_pause() {
+            return Err(AppError::new(ErrorCode::Invalid, "The run is being stopped and cannot be paused."));
+        }
         ctx.update(|v| v.state = RunState::Pausing);
         ctx.publish();
         let _ = cancel.send(true);
@@ -386,6 +480,7 @@ impl RunManager {
         stage: Stage,
         seq: u32,
         events: Arc<dyn Events>,
+        terms: TermsAccepted,
     ) -> AppResult<Option<RunView>> {
         if let Some((ctx, _)) = self.handle_ctx(&engagement_id) {
             ctx.retry_chunk(stage, seq)?;
@@ -400,7 +495,7 @@ impl RunManager {
         match db.run_state(run)? {
             Some(RunState::Completed) => {
                 drop(db);
-                Ok(Some(self.resume(engagement_id, folder, settings, tools, run, events).await?))
+                Ok(Some(self.resume(engagement_id, folder, settings, tools, run, events, terms).await?))
             }
             _ => Ok(db.run_view(&engagement_id, run, roots::root_domains(&db.rules()?))?),
         }
@@ -420,6 +515,7 @@ impl RunManager {
         providers: Vec<super::thirdparty::ProviderChoice>,
         remember: bool,
         events: Arc<dyn Events>,
+        terms: TermsAccepted,
     ) -> AppResult<Vec<String>> {
         let db = RunDb::open(&folder)?;
         let run = match self.view(&engagement_id) {
@@ -440,7 +536,7 @@ impl RunManager {
             ctx.publish();
         } else if !probe.is_empty() && db.run_state(run)? == Some(RunState::Completed) {
             drop(db);
-            self.resume(engagement_id, folder, settings, tools, run, events).await?;
+            self.resume(engagement_id, folder, settings, tools, run, events, terms).await?;
         }
         Ok(probe)
     }
@@ -465,8 +561,10 @@ impl RunManager {
     pub async fn pause_all(&self, limit: std::time::Duration) {
         let all: Vec<(Arc<Ctx>, watch::Sender<bool>)> = self.runs().values().map(|h| (h.ctx.clone(), h.cancel.clone())).collect();
         for (ctx, cancel) in all {
-            ctx.request_pause();
-            ctx.update(|v| v.state = RunState::Pausing);
+            // A run the user is already stopping stays a stop: quitting does not bring it back.
+            if ctx.request_pause() {
+                ctx.update(|v| v.state = RunState::Pausing);
+            }
             let _ = cancel.send(true);
         }
         self.turn.notify_waiters();
@@ -485,6 +583,21 @@ fn state_uses_providers(s: RunState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_recovery_is_tried_again_not_remembered_as_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-folder");
+        std::fs::write(&file, b"x").unwrap();
+        let broken = file.join("engagement");
+        let m = RunManager::new();
+        assert!(m.recover_once("e1", &broken).is_err());
+        assert!(m.recover_once("e1", &broken).is_err(), "the engagement was not marked as checked after a failure");
+        let good = dir.path().join("ok");
+        std::fs::create_dir(&good).unwrap();
+        assert_eq!(m.recover_once("e2", &good).unwrap(), None);
+        assert_eq!(m.recover_once("e2", &broken).unwrap(), None, "once it worked, it is not run again this session");
+    }
 
     #[test]
     fn only_a_run_that_makes_requests_blocks_a_key_test() {
