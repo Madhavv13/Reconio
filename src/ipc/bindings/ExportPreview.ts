@@ -19,4 +19,14 @@ total_lines: number,
 /**
  * Rows, hosts or URLs the export holds.
  */
-records: number, };
+records: number, 
+/**
+ * Hosts in this view and filter that are still waiting for a scope decision. The view shows
+ * them; the export leaves them out.
+ */
+pending: number, 
+/**
+ * The snapshot the counts and lines are from. Pass it back as `Spec::as_of` so the clipboard
+ * and the file hold what the preview showed.
+ */
+snapshot: number, };

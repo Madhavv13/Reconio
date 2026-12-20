@@ -48,7 +48,7 @@ export function useNewRows({ view, sort, filter, running, shown, onTotals, canLo
         .then((p) => {
           if (!live) return;
           setLatest({ key, total: p.total });
-          cb.current.onTotals({ total: p.total, unfiltered: p.unfiltered });
+          cb.current.onTotals({ total: p.total, unfiltered: p.unfiltered, hidden: p.hidden });
         })
         // A read that fails is only a missed update: the next one tries again.
         .catch(() => {});

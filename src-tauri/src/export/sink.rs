@@ -24,6 +24,11 @@ impl LineSink {
         LineSink { keep: PREVIEW_LINES, strict: false, bytes: Vec::new(), lines: 0, over: false }
     }
 
+    /// Counts lines and keeps none (the size of the parts of a file that have no rows).
+    pub fn counting() -> Self {
+        LineSink { keep: 0, strict: false, bytes: Vec::new(), lines: 0, over: false }
+    }
+
     /// Everything, as long as it is at most `CLIPBOARD_MAX_LINES` lines.
     pub fn clipboard() -> Self {
         LineSink { keep: CLIPBOARD_MAX_LINES, strict: true, bytes: Vec::new(), lines: 0, over: false }

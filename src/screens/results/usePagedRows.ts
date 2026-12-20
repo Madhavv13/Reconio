@@ -4,7 +4,8 @@ import { asAppError, resultsQuery, type Sort, type View } from "../../ipc";
 /** Rows fetched per request. The view asks only for the pages it shows (RES-03). */
 export const PAGE = 200;
 
-export type Totals = { total: number; unfiltered: number };
+/** `hidden`: rows of this view a scope change put out of scope; they are in no total (SCOPE-07). */
+export type Totals = { total: number; unfiltered: number; hidden: number };
 
 export type Paged<R> = {
   /** Rows the snapshot holds for the filter; null before the first page arrives. */
@@ -68,7 +69,7 @@ export function usePagedRows<R>(view: View, sort: Sort | null, filter: string, o
           setUnfiltered(p.unfiltered);
           setError(null);
           setArrived((n) => n + 1);
-          totalsCb.current({ total: p.total, unfiltered: p.unfiltered });
+          totalsCb.current({ total: p.total, unfiltered: p.unfiltered, hidden: p.hidden });
         })
         .catch((e) => {
           if (g !== gen.current) return;

@@ -133,10 +133,18 @@ pub struct DataInfo {
 
 /// SET-07: the data folder and the storage each engagement uses.
 #[tauri::command]
-pub fn data_info(state: State<'_, AppState>) -> Result<DataInfo> {
-    let store = state.store();
-    let engagements = store.list()?.into_iter().map(|e| EngagementStorage { size_bytes: folder_size(&store.folder(&e.id)), id: e.id, name: e.name }).collect();
-    Ok(DataInfo { folder: store.root().display().to_string(), engagements })
+pub async fn data_info(state: State<'_, AppState>) -> Result<DataInfo> {
+    let st = state.inner().clone();
+    super::blocking(move || {
+        // Copy the list and the folders under the lock, then let go before walking the disk.
+        let (root, listed) = {
+            let store = st.store();
+            (store.root().display().to_string(), store.list()?.into_iter().map(|e| (store.folder(&e.id), e)).collect::<Vec<_>>())
+        };
+        let engagements = listed.into_iter().map(|(folder, e)| EngagementStorage { size_bytes: folder_size(&folder), id: e.id, name: e.name }).collect();
+        Ok(DataInfo { folder: root, engagements })
+    })
+    .await
 }
 
 /// SET-07: shows the data folder in the file manager, selecting `app.db` so the folder opens.

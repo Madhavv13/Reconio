@@ -487,7 +487,7 @@ async fn core_memory_at_100k_results_under_400_mb() {
             results::query(&db.conn, &ResultsQuery { view, sort: None, filter: String::new(), offset, limit: 200, as_of: None }).unwrap();
         }
     }
-    let spec = Spec { view: View::Resolved, filter: String::new(), preset: Preset::Csv, format: Format::Csv };
+    let spec = Spec { view: View::Resolved, filter: String::new(), preset: Preset::Csv, format: Format::Csv, as_of: None };
     let t = Instant::now();
     let n = export::write(&db.conn, &spec, &Context { engagement: "perf".into(), exported_at: 1_700_000_000 }, &mut std::io::sink()).unwrap();
     let exported = t.elapsed();

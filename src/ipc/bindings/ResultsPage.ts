@@ -11,6 +11,12 @@ total: number,
  */
 unfiltered: number, 
 /**
+ * Rows of this view hidden because a scope change put their host out of scope (SCOPE-07).
+ * They are in no total and in no row; the screen says how many there are.
+ */
+hidden: number, 
+/**
  * The snapshot these rows and totals belong to. Pass it back as `as_of` to read the next page.
+ * It names its view: another view refuses it.
  */
 snapshot: number, rows: Rows, };

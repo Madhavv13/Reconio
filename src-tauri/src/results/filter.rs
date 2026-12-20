@@ -11,7 +11,7 @@
 //! SQLite as a bound parameter, never as SQL text. An error names the character it starts at, its
 //! length and what was expected, so the filter bar can point at it.
 
-use super::View;
+use super::{LATEST_ANSWERS, View};
 use crate::pipeline::orchestrator::fmt_n;
 use ipnet::IpNet;
 use rusqlite::Connection;
@@ -167,14 +167,15 @@ pub fn check(view: View, input: &str) -> Option<FilterError> {
     parse(view, input).err()
 }
 
-/// Checks a filter and turns it into SQL for a view.
-pub fn compile(view: View, input: &str) -> Result<Compiled, FilterError> {
+/// Checks a filter and turns it into SQL for a view. `record_cut` is the highest DNS record id the
+/// filter may see (the snapshot's, in Resolved); `i64::MAX` sees every record.
+pub fn compile(view: View, input: &str, record_cut: i64) -> Result<Compiled, FilterError> {
     let terms = parse(view, input)?;
     let mut params = Vec::new();
     let parts: Vec<String> = terms
         .iter()
         .map(|t| {
-            let ors = t.vals.iter().map(|v| frag(view, t.field, v, &mut params)).collect::<Result<Vec<String>, _>>()?;
+            let ors = t.vals.iter().map(|v| frag(view, t.field, v, record_cut, &mut params)).collect::<Result<Vec<String>, _>>()?;
             let any = ors.join(" OR ");
             // A negated term keeps rows where the field is empty: NOT NULL would drop them.
             Ok(if t.neg { format!("NOT COALESCE(({any}), 0)") } else { format!("({any})") })
@@ -424,8 +425,6 @@ fn contains(s: &str) -> Value {
     Value::Text(format!("%{}%", like_escape(s)))
 }
 
-/// The latest DNS answers of the row's host, as step A's Resolved view shows them.
-const LATEST_DNS: &str = "d.subdomain_id = s.id AND d.last_seen_run = (SELECT MAX(x.last_seen_run) FROM dns_record x WHERE x.subdomain_id = s.id)";
 pub(crate) const LATEST_DONE: &str = "(SELECT MAX(r.id) FROM run r WHERE r.state = 'completed')";
 
 /// True for a row first seen in the latest completed run (RES-07). `t` is the table alias that
@@ -438,7 +437,7 @@ pub(crate) fn is_new(t: &str) -> String {
 
 /// The SQL for one value of a term. Every value goes into `p`; the returned text is fixed per
 /// (view, field, kind of value).
-fn frag(view: View, field: Option<Field>, v: &Val, p: &mut Vec<Value>) -> Result<String, FilterError> {
+fn frag(view: View, field: Option<Field>, v: &Val, cut: i64, p: &mut Vec<Value>) -> Result<String, FilterError> {
     let live = view == View::Live;
     let mut push = |x: Value| p.push(x);
     Ok(match (field, v) {
@@ -495,19 +494,29 @@ fn frag(view: View, field: Option<Field>, v: &Val, p: &mut Vec<Value>) -> Result
         (Some(Field::Ip), Val::Net(n)) => {
             if !live && let Some((lo, hi)) = dotted_range(n) {
                 // A range on d.value lets SQLite read the matching records from ix_dns_value and look their
-                // hosts up, where EXISTS would test every host (a CIDR filter over 250,000 hosts).
+                // hosts up, where EXISTS would test every host (a CIDR filter over 250,000 hosts). The record
+                // cut goes in after the range: the order of the `?` in the text.
                 push(Value::Text(lo));
                 push(Value::Text(hi));
+                push(Value::Integer(cut));
+                push(Value::Integer(cut));
                 push(Value::Text(n.to_string()));
-                return Ok("s.id IN (SELECT d.subdomain_id FROM dns_record d WHERE d.value >= ? AND d.value < ? AND d.type IN ('A', 'AAAA') \
-                     AND d.last_seen_run = (SELECT MAX(x.last_seen_run) FROM dns_record x WHERE x.subdomain_id = d.subdomain_id) AND ip_in(d.value, ?))"
-                    .to_string());
+                return Ok(format!(
+                    "s.id IN (SELECT d.subdomain_id FROM dns_record d WHERE d.value >= ? AND d.value < ? AND d.type IN ('A', 'AAAA') \
+                     AND {LATEST_ANSWERS} AND ip_in(d.value, ?))"
+                ));
             }
-            push(Value::Text(n.to_string()));
             if live {
+                push(Value::Text(n.to_string()));
                 "ip_in(h.ip, ?)".into()
             } else {
-                format!("EXISTS (SELECT 1 FROM dns_record d WHERE {LATEST_DNS} AND d.type IN ('A', 'AAAA') AND ip_in(d.value, ?))")
+                // The record cut goes in twice before the network: the order of the `?` in the text.
+                push(Value::Integer(cut));
+                push(Value::Integer(cut));
+                push(Value::Text(n.to_string()));
+                format!(
+                    "EXISTS (SELECT 1 FROM dns_record d WHERE d.subdomain_id = s.id AND {LATEST_ANSWERS} AND d.type IN ('A', 'AAAA') AND ip_in(d.value, ?))"
+                )
             }
         }
         (Some(Field::Port), Val::Port(n)) => {
@@ -519,8 +528,10 @@ fn frag(view: View, field: Option<Field>, v: &Val, p: &mut Vec<Value>) -> Result
             "h.scheme = ?".into()
         }
         (Some(Field::Cname), Val::Contains(t)) => {
+            push(Value::Integer(cut));
+            push(Value::Integer(cut));
             push(contains(t));
-            format!("EXISTS (SELECT 1 FROM dns_record d WHERE {LATEST_DNS} AND d.type = 'CNAME' AND d.value LIKE ? ESCAPE '\\')")
+            format!("EXISTS (SELECT 1 FROM dns_record d WHERE d.subdomain_id = s.id AND {LATEST_ANSWERS} AND d.type = 'CNAME' AND d.value LIKE ? ESCAPE '\\')")
         }
         (Some(Field::Cdn), Val::Bool(b)) => format!("COALESCE(h.cdn, '') {} ''", if *b { "<>" } else { "=" }),
         (Some(Field::Cdn), Val::Contains(t)) => {
@@ -680,7 +691,7 @@ mod tests {
 
     #[test]
     fn values_never_become_sql() {
-        let c = compile(View::Live, r#"title:"'; DROP TABLE subdomain; --" host:*.a_b.example tech:50%"#).unwrap();
+        let c = compile(View::Live, r#"title:"'; DROP TABLE subdomain; --" host:*.a_b.example tech:50%"#, i64::MAX).unwrap();
         assert!(!c.sql.contains("DROP"));
         assert_eq!(c.params[0], Value::Text("%'; DROP TABLE subdomain; --%".into()));
         assert_eq!(c.params[1], Value::Text("%.a\\_b.example".into()));
@@ -692,7 +703,7 @@ mod tests {
         #[test]
         fn never_panics_and_errors_stay_inside(q in "\\PC{0,60}") {
             for view in [View::Subdomains, View::Resolved, View::Live] {
-                match compile(view, &q) {
+                match compile(view, &q, i64::MAX) {
                     Ok(c) => prop_assert_eq!(c.sql.matches('?').count(), c.params.len()),
                     Err(e) => prop_assert!((e.pos + e.len) as usize <= q.chars().count().max(1)),
                 }
@@ -702,7 +713,7 @@ mod tests {
         #[test]
         fn field_grammar_never_panics(q in "(-|!)?(host|status|ip|port|tech|new|thirdparty|cdn|source):[a-z0-9.*/\"x,-]{0,12}( [a-z]{1,4})?") {
             for view in [View::Subdomains, View::Resolved, View::Live] {
-                let _ = compile(view, &q);
+                let _ = compile(view, &q, i64::MAX);
             }
         }
     }

@@ -1,8 +1,11 @@
-//! Engagement commands (ENG-01 to ENG-06).
+//! Engagement commands (ENG-01 to ENG-06). Each one runs on the blocking pool: opening an engagement
+//! checks and upgrades a database, and a delete removes a folder, neither of which belongs on the
+//! UI thread. No lock is held while the slow part runs.
 
-use super::{AppState, Result, no_engagement, reveal, set_title};
-use crate::engagements::{Attestation, Engagement, EngagementDb, Integrity, NewEngagement, Store, folder_size};
+use super::{AppState, Result, blocking, reveal, set_title};
+use crate::engagements::{Attestation, Engagement, EngagementDb, Integrity, NewEngagement, folder_size};
 use serde::Serialize;
+use std::path::Path;
 use tauri::{AppHandle, State};
 use ts_rs::TS;
 
@@ -22,8 +25,15 @@ pub struct ActiveEngagement {
     pub integrity: Option<Integrity>,
 }
 
-fn view(store: &Store, engagement: Engagement, edb: &EngagementDb) -> Result<ActiveEngagement> {
-    let folder = store.folder(&engagement.id);
+/// What an open engagement says about itself, read from its database. This needs the database
+/// and no more; the folder's size is measured after, without any lock.
+struct Summary {
+    attestation: Option<Attestation>,
+    rule_count: u32,
+    integrity: Option<Integrity>,
+}
+
+fn summary(edb: &EngagementDb) -> Result<Summary> {
     let damaged = edb.integrity().cloned();
     // A damaged database may not answer these; the notice is what the user needs then.
     let attestation = match edb.attestation() {
@@ -34,47 +44,87 @@ fn view(store: &Store, engagement: Engagement, edb: &EngagementDb) -> Result<Act
         Err(_) if damaged.is_some() => 0,
         r => r?.len() as u32,
     };
-    Ok(ActiveEngagement { attestation, size_bytes: folder_size(&folder), rule_count, folder: folder.display().to_string(), integrity: damaged, engagement })
+    Ok(Summary { attestation, rule_count, integrity: damaged })
 }
 
-fn open(app: &AppHandle, state: &AppState, id: &str) -> Result<ActiveEngagement> {
-    let store = state.store();
-    let mut active = state.active();
-    // Close the current database before opening the next one.
-    *active = None;
-    let (engagement, edb) = store.open_engagement(id)?;
-    set_title(app, Some(&engagement.name));
-    let v = view(&store, engagement, &edb)?;
-    *active = Some(edb);
+fn view(engagement: Engagement, folder: &Path, s: Summary) -> ActiveEngagement {
+    ActiveEngagement {
+        attestation: s.attestation,
+        size_bytes: folder_size(folder),
+        rule_count: s.rule_count,
+        folder: folder.display().to_string(),
+        integrity: s.integrity,
+        engagement,
+    }
+}
+
+/// Opens an engagement and makes it the active one. The new database is opened first, with no lock
+/// held; only when that works does it replace the current one, so a failed open leaves the
+/// current engagement open (ENG-02).
+async fn open(app: &AppHandle, state: &AppState, id: &str) -> Result<ActiveEngagement> {
+    let st = state.clone();
+    let id = id.to_string();
+    let (v, edb) = blocking(move || {
+        let folder = {
+            let store = st.store();
+            store.get(&id)?;
+            store.folder(&id)
+        };
+        let edb = EngagementDb::open(&folder, &id)?;
+        let engagement = {
+            let store = st.store();
+            store.mark_opened(&id)?;
+            store.get(&id)?
+        };
+        let s = summary(&edb)?;
+        Ok((view(engagement, &folder, s), edb))
+    })
+    .await?;
+    set_title(app, Some(&v.engagement.name));
+    // Swap, then let the old one go outside the lock. A run may still be writing in its folder.
+    let old = state.active().replace(edb);
+    if let Some(old) = old {
+        let run_active = state.runs.is_active(&old.id);
+        old.close(run_active);
+    }
     Ok(v)
 }
 
 #[tauri::command]
-pub fn engagement_list(state: State<'_, AppState>) -> Result<Vec<Engagement>> {
-    state.store().list()
+pub async fn engagement_list(state: State<'_, AppState>) -> Result<Vec<Engagement>> {
+    super::with_store(&state, |s| s.list()).await
 }
 
 #[tauri::command]
-pub fn engagement_active(state: State<'_, AppState>) -> Result<Option<ActiveEngagement>> {
-    let store = state.store();
-    let active = state.active();
-    let Some(edb) = active.as_ref() else { return Ok(None) };
-    Ok(Some(view(&store, store.get(&edb.id)?, edb)?))
+pub async fn engagement_active(state: State<'_, AppState>) -> Result<Option<ActiveEngagement>> {
+    let st = state.inner().clone();
+    blocking(move || {
+        // Lock order: store, then active. Both are let go before the folder is measured.
+        let (engagement, folder, s) = {
+            let store = st.store();
+            let active = st.active();
+            let Some(edb) = active.as_ref() else { return Ok(None) };
+            (store.get(&edb.id)?, store.folder(&edb.id), summary(edb)?)
+        };
+        Ok(Some(view(engagement, &folder, s)))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn engagement_create(app: AppHandle, state: State<'_, AppState>, input: NewEngagement) -> Result<ActiveEngagement> {
-    let created = state.store().create(input)?;
-    open(&app, &state, &created.id)
+pub async fn engagement_create(app: AppHandle, state: State<'_, AppState>, input: NewEngagement) -> Result<ActiveEngagement> {
+    let st = state.inner().clone();
+    let created = blocking(move || st.store().create(input)).await?;
+    open(&app, &state, &created.id).await
 }
 
 #[tauri::command]
-pub fn engagement_open(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<ActiveEngagement> {
-    open(&app, &state, &id)
+pub async fn engagement_open(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<ActiveEngagement> {
+    open(&app, &state, &id).await
 }
 
 #[tauri::command]
-pub fn engagement_update(
+pub async fn engagement_update(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
@@ -82,38 +132,47 @@ pub fn engagement_update(
     client: Option<String>,
     notes: Option<String>,
 ) -> Result<Engagement> {
-    let store = state.store();
-    let e = store.update(&id, &name, client, notes)?;
-    if state.active().as_ref().is_some_and(|a| a.id == id) {
+    let st = state.inner().clone();
+    let (e, is_active) = blocking(move || {
+        let e = st.store().update(&id, &name, client, notes)?;
+        let is_active = st.active().as_ref().is_some_and(|a| a.id == id);
+        Ok((e, is_active))
+    })
+    .await?;
+    if is_active {
         set_title(&app, Some(&e.name));
     }
     Ok(e)
 }
 
-/// ENG-06. Closes the engagement first if it is open, so its files can be removed.
+/// ENG-06. Closes the engagement first if it is open, so its files can be removed. The store lock is
+/// held from the check that no run is active until the delete is done, so a run cannot start in
+/// between (`run_start` takes the same lock to find its folder).
 #[tauri::command]
-pub fn engagement_delete(app: AppHandle, state: State<'_, AppState>, id: String, typed_name: String) -> Result<()> {
-    if state.runs.is_active(&id) {
-        return Err(crate::error::AppError::new(
-            crate::error::ErrorCode::RunBlocked,
-            "A run is active in this engagement. Stop it before you delete the engagement.",
-        ));
-    }
-    let store = state.store();
-    let mut active = state.active();
-    let was_active = active.as_ref().is_some_and(|a| a.id == id);
-    if was_active {
-        *active = None;
-    }
-    if let Err(e) = store.delete(&id, &typed_name) {
-        if was_active {
-            // Nothing was deleted: reopen it.
-            if let Ok((_, edb)) = store.open_engagement(&id) {
-                *active = Some(edb);
-            }
+pub async fn engagement_delete(app: AppHandle, state: State<'_, AppState>, id: String, typed_name: String) -> Result<()> {
+    let st = state.inner().clone();
+    let was_active = blocking(move || {
+        let store = st.store();
+        if st.runs.is_active(&id) {
+            return Err(crate::error::AppError::new(
+                crate::error::ErrorCode::RunBlocked,
+                "A run is active in this engagement. Stop it before you delete the engagement.",
+            ));
         }
-        return Err(e);
-    }
+        // Check the name before anything is closed: a wrong name changes nothing.
+        store.confirm_delete(&id, &typed_name)?;
+        let open = {
+            let mut active = st.active();
+            if active.as_ref().is_some_and(|a| a.id == id) { active.take() } else { None }
+        };
+        let was_active = open.is_some();
+        if let Some(edb) = open {
+            edb.close(false);
+        }
+        store.delete(&id, &typed_name)?;
+        Ok(was_active)
+    })
+    .await?;
     if was_active {
         set_title(&app, None);
     }
@@ -123,15 +182,17 @@ pub fn engagement_delete(app: AppHandle, state: State<'_, AppState>, id: String,
 /// Shows an engagement's folder in the file manager. The id must name a saved engagement, so the
 /// path is always one Reconio created.
 #[tauri::command]
-pub fn engagement_reveal_folder(state: State<'_, AppState>, id: String) -> Result<()> {
-    let store = state.store();
-    store.get(&id)?;
-    let folder = store.folder(&id);
-    let db = folder.join("engagement.db");
-    reveal(if db.is_file() { &db } else { &folder })
-}
-
-/// The active engagement's id, for commands that need one.
-pub fn require_active(state: &AppState) -> Result<String> {
-    state.active().as_ref().map(|e| e.id.clone()).ok_or_else(no_engagement)
+pub async fn engagement_reveal_folder(state: State<'_, AppState>, id: String) -> Result<()> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let (folder, db) = {
+            let store = st.store();
+            store.get(&id)?;
+            let folder = store.folder(&id);
+            let db = folder.join("engagement.db");
+            (folder, db)
+        };
+        reveal(if db.is_file() { &db } else { &folder })
+    })
+    .await
 }

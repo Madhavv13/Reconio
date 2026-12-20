@@ -3,6 +3,7 @@
 
 use super::Format;
 use super::records::Cell;
+use crate::text::one_line;
 use std::borrow::Cow;
 use std::io::{self, Write};
 
@@ -60,7 +61,7 @@ impl<'a> Layout<'a> {
         match self.format {
             Format::Txt => writeln!(w, "{}", line_safe(&text(&cells[0], ";"))),
             Format::Csv => {
-                let fields: Vec<String> = cells.iter().map(|c| csv_field(&guard_formula(text(c, ";"))).into_owned()).collect();
+                let fields: Vec<String> = cells.iter().map(|c| csv_field(&one_line(&guard_formula(text(c, ";")))).into_owned()).collect();
                 write!(w, "{}\r\n", fields.join(","))
             }
             Format::Json => {
@@ -118,9 +119,10 @@ fn text(cell: &Cell, sep: &str) -> String {
     }
 }
 
-/// One value per line in a text file: a line break inside a value would make two lines.
+/// One value per line in a text file: a line break inside a value would make two lines, and a
+/// control character (an escape sequence in a page title) would act on the terminal that reads it.
 fn line_safe(s: &str) -> String {
-    s.replace(['\r', '\n'], " ")
+    one_line(s)
 }
 
 /// A spreadsheet reads a cell that starts with `=`, `+`, `-` or `@` as a formula, and some also
@@ -134,20 +136,32 @@ fn csv_field(s: &str) -> Cow<'_, str> {
     if s.contains([',', '"', '\r', '\n']) { Cow::Owned(format!("\"{}\"", s.replace('"', "\"\""))) } else { Cow::Borrowed(s) }
 }
 
-/// A Markdown table cell. `|` and `\` are escaped so a value can't end its cell, line breaks
-/// become spaces, and `<` and `>` become entities so a page title can't inject HTML into a
-/// report (PRD §15.1).
-fn md_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+/// A Markdown table cell that shows the value as plain text and nothing else. A page title or a
+/// header is written by whoever runs the target, so it must not become an image, a link, emphasis,
+/// a heading, a list, HTML or a table break in a report that is rendered later (PRD §15.1).
+///
+/// Escaping is used rather than a code span: it keeps the value readable in the raw file and in
+/// every renderer, and a backtick-safe code span would need a fence longer than any run of
+/// backticks in the value. Line breaks and control characters are removed first. In CommonMark and
+/// GFM a backslash before any ASCII punctuation character is a literal; `<`, `>` and `&` become
+/// entities instead, so no tag or entity can be formed. A leading `+`, `-` or `=` is escaped too, so
+/// a cell never reads as a list item or a setext underline if a renderer lays it out as a block.
+pub(super) fn md_cell(s: &str) -> String {
+    let flat = one_line(s);
+    let mut out = String::with_capacity(flat.len());
+    for (i, c) in flat.trim().chars().enumerate() {
         match c {
-            '|' => out.push_str("\\|"),
-            '\\' => out.push_str("\\\\"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '\r' if chars.peek() == Some(&'\n') => {}
-            '\r' | '\n' => out.push(' '),
+            '&' => out.push_str("&amp;"),
+            '\\' | '|' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '!' | '~' | '#' | '$' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '+' | '-' | '=' if i == 0 => {
+                out.push('\\');
+                out.push(c);
+            }
             c => out.push(c),
         }
     }

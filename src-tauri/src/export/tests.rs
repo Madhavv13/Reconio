@@ -8,7 +8,7 @@ fn ctx() -> Context {
 }
 
 fn spec(view: View, filter: &str, preset: Preset, format: Format) -> Spec {
-    Spec { view, filter: filter.into(), preset, format }
+    Spec { view, filter: filter.into(), preset, format, as_of: None }
 }
 
 fn run(c: &Connection, s: &Spec) -> (String, u32) {
@@ -366,12 +366,14 @@ fn csv_escapes_quotes_commas_and_line_breaks() {
     let c = &db.conn;
     c.execute("UPDATE http_service SET title = ?1 WHERE url = ?2", rusqlite::params!["He said \"hi\", then\r\nleft\nbye", A]).unwrap();
     let csv = out(c, View::Live, Preset::Csv, Format::Csv);
-    assert!(csv.contains("\"He said \"\"hi\"\", then\r\nleft\nbye\""), "{csv}");
-    // The quoted line breaks stay inside one record: the file parses back into 4 records of 13 fields.
+    // Quotes are doubled and the field is quoted. A line break inside a value becomes a space, so a
+    // record is always one line and the preview's line count is exact.
+    assert!(csv.contains("\"He said \"\"hi\"\", then left bye\""), "{csv}");
     let rows = parse_csv(&csv);
     assert_eq!(rows.len(), 4);
+    assert_eq!(csv.lines().count(), 4);
     assert!(rows.iter().all(|r| r.len() == 13), "{rows:?}");
-    assert_eq!(rows[2][3], "He said \"hi\", then\r\nleft\nbye");
+    assert_eq!(rows[2][3], "He said \"hi\", then left bye");
     // One line per row in a text file, whatever the value holds.
     c.execute("UPDATE http_service SET url = 'https://a.acme.example/\nx' WHERE url = ?1", [A]).unwrap();
     assert_eq!(out(c, View::Live, Preset::Urls, Format::Txt).lines().count(), 3);
@@ -411,8 +413,8 @@ fn csv_cells_that_start_like_formulas_are_made_text() {
         ("+1+1", "'+1+1"),
         ("-2+3", "'-2+3"),
         ("@SUM(A1)", "'@SUM(A1)"),
-        ("\tcmd", "'\tcmd"),
-        ("\rcmd", "\"'\rcmd\""),
+        ("\tcmd", "' cmd"),
+        ("\rcmd", "' cmd"),
         ("safe = fine", "safe = fine"),
         ("", ""),
     ];
@@ -434,8 +436,50 @@ fn markdown_cells_cannot_break_the_table_or_inject_html() {
     c.execute("UPDATE http_service SET title = ?1 WHERE url = ?2", rusqlite::params!["a | b\r\nc\\d <script>alert(1)</script>", A]).unwrap();
     let md = filtered(c, View::Live, "status:200", Preset::Csv, Format::Md);
     let row = md.lines().last().unwrap();
-    assert!(row.contains(r"| a \| b c\\d &lt;script&gt;alert(1)&lt;/script&gt; |"), "{row}");
+    assert!(row.contains(r"| a \| b c\\d &lt;script&gt;alert\(1\)&lt;/script&gt; |"), "{row}");
     assert_eq!(md.lines().count(), 3, "header, rule and one row");
+}
+
+/// A page title is written by whoever runs the target. In a rendered report it must stay text:
+/// no image, link, emphasis, heading, list, HTML, table break or line break.
+#[test]
+fn markdown_cells_stay_plain_text() {
+    use super::layout::md_cell as cell;
+    let hostile = [
+        "![x](https://attacker.example/p.png)",
+        "[click](javascript:alert(1))",
+        "**bold** _em_ `code` ~~gone~~ # not a heading",
+        "<img src=x onerror=alert(1)> &amp; &lt;",
+        "- item\n+ item\n= title\n=====",
+        "a | b\r\nc\u{2028}d\u{85}e\u{2029}f\u{1b}[31mred\u{7f}",
+        "$x$ ![y][ref]\n[ref]: https://attacker.example",
+    ];
+    for h in hostile {
+        let c = cell(h);
+        // Every markdown-significant character is escaped (or an entity), none is bare.
+        for (i, ch) in c.char_indices() {
+            if "[]()!*_`~#$|<>".contains(ch) {
+                assert!(c[..i].ends_with('\\') && !c[..i].ends_with("\\\\"), "{h:?} -> {c:?}: bare {ch:?}");
+            }
+        }
+        assert!(!c.contains(['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{1b}', '\u{7f}']), "{h:?} -> {c:?}");
+        assert!(!c.contains('&') || c.matches('&').count() == c.matches("&amp;").count() + c.matches("&lt;").count() + c.matches("&gt;").count(), "{c:?}");
+    }
+    assert_eq!(cell("![x](https://attacker.example/p.png)"), r"\!\[x\]\(https://attacker.example/p.png\)");
+    assert_eq!(cell("- a"), r"\- a");
+    assert_eq!(cell("a - b"), "a - b", "only a leading marker is escaped");
+    assert_eq!(cell("my_host.acme.example"), r"my\_host.acme.example");
+}
+
+#[test]
+fn text_lines_hold_no_control_characters() {
+    let (_d, db) = seeded();
+    let c = &db.conn;
+    c.execute("UPDATE http_service SET url = ?1 WHERE url = ?2", rusqlite::params!["https://a.acme.example/\u{1b}[2J\u{2028}x\u{85}y\u{7}", A]).unwrap();
+    let txt = out(c, View::Live, Preset::Urls, Format::Txt);
+    assert_eq!(txt.lines().count(), 3);
+    assert!(txt.contains("https://a.acme.example/[2J x y"), "{txt:?}");
+    assert!(!txt.contains(['\u{1b}', '\u{2028}', '\u{85}', '\u{7}']));
 }
 
 #[test]
@@ -463,7 +507,7 @@ fn urls_leave_out_the_default_port() {
 
 #[test]
 fn times_are_written_as_utc_dates() {
-    use records::rfc3339;
+    use crate::time::rfc3339;
     assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
     assert_eq!(rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
     assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z", "a leap day");
@@ -514,6 +558,69 @@ fn the_preview_keeps_50_lines_and_counts_the_rest() {
     // JSON counts its meta header lines and its closing lines.
     let p = preview(&db.conn, &spec(View::Subdomains, "", Preset::Hosts, Format::Json), &ctx()).unwrap();
     assert_eq!((p.lines.len(), p.total_lines), (50, 1234 + 12));
+}
+
+/// EXP-03: the preview counts rows and lines with COUNT queries and writes only its first 50 rows,
+/// and what it says is exactly what the file holds, in every format and preset.
+#[test]
+fn the_preview_agrees_with_the_file_in_every_combination() {
+    let (_d, db) = seeded();
+    many_hosts(&db, 120);
+    let c = &db.conn;
+    let views = [View::Subdomains, View::Resolved, View::Live];
+    let presets = [Preset::Hosts, Preset::Urls, Preset::Nuclei, Preset::Csv];
+    let formats = [Format::Txt, Format::Csv, Format::Json, Format::Jsonl, Format::Md];
+    let mut checked = 0;
+    for view in views {
+        for preset in presets {
+            for format in formats {
+                for filter in ["", "h1"] {
+                    let s = spec(view, filter, preset, format);
+                    if s.check().is_err() {
+                        continue;
+                    }
+                    let (file, records) = run(c, &s);
+                    let p = preview(c, &s, &ctx()).unwrap_or_else(|e| panic!("{s:?}: {e}"));
+                    let all: Vec<&str> = file.split_terminator('\n').map(|l| l.trim_end_matches('\r')).collect();
+                    assert_eq!(p.records, records, "{s:?}");
+                    assert_eq!(p.total_lines as usize, all.len(), "{s:?}");
+                    assert_eq!(p.lines, all[..all.len().min(50)], "{s:?}");
+                    assert_eq!(p.pending, 0);
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 70, "{checked} combinations");
+    // An empty export has the lines of its frame and no rows.
+    let p = preview(c, &spec(View::Live, "zzz", Preset::Csv, Format::Json), &ctx()).unwrap();
+    assert_eq!((p.records, p.total_lines), (0, 11));
+}
+
+/// EXP-01 and the snapshot: the preview, the clipboard and the file of one choice read one snapshot,
+/// so rows a run adds between them are in none of them until the preview is asked for again.
+#[test]
+fn preview_clipboard_and_file_read_one_snapshot() {
+    let (_d, db) = seeded();
+    let c = &db.conn;
+    let s = spec(View::Live, "", Preset::Urls, Format::Txt);
+    let p = preview(c, &s, &ctx()).unwrap();
+    assert_eq!(p.records, 3);
+
+    // A run adds a probed URL after the preview.
+    let run_id = db.create_run("{\"name\":\"default\"}", crate::pipeline::RunState::Running).unwrap();
+    RunDb::upsert_http(c, run_id, &http("a.acme.example", "https://a.acme.example:8443", Some(200), Some("New"), Some(1))).unwrap();
+
+    let pinned = Spec { as_of: Some(p.snapshot), ..s.clone() };
+    assert_eq!(clipboard(c, &pinned, &ctx()).unwrap().records, 3, "the clipboard holds what the preview counted");
+    assert_eq!(run(c, &pinned).1, 3, "so does the file");
+    ensure_rows(c, &pinned).unwrap();
+    // Without a snapshot the export is of the newest rows, and is pinned once for all of it.
+    assert_eq!(run(c, &s).1, 4);
+    let again = preview(c, &s, &ctx()).unwrap();
+    assert_eq!((again.records, again.snapshot > p.snapshot), (4, true));
+    // The preview of the old snapshot still says 3.
+    assert_eq!(preview(c, &pinned, &ctx()).unwrap().records, 3);
 }
 
 #[test]
@@ -659,5 +766,21 @@ fn export_100k_rows() {
             p.total_lines
         );
         assert!(took.as_millis() < 3000, "{view:?} {preset:?} {format:?}: {took:?}");
+        // The preview does not read the whole export: it is quick whatever the size.
+        assert!(t.elapsed().as_millis() < 1000, "{view:?} {preset:?} {format:?}: preview {:?}", t.elapsed());
     }
+}
+
+/// An export is an ordinary file: 0644 less the umask, never the 0600 of a bare temporary file.
+#[cfg(unix)]
+#[test]
+fn a_saved_file_is_readable_like_any_other() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.txt");
+    file::write_atomic(&path, |w| Ok(w.write_all(b"a\n")?)).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode & !0o644, 0, "no more than 0644: {mode:o}");
+    assert_eq!(mode & 0o600, 0o600, "the owner can read and write: {mode:o}");
 }

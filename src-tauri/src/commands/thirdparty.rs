@@ -1,34 +1,26 @@
 //! Third-party host commands (SCOPE-11, PRD §9.4) and the engagement's third-party policy.
 
-use super::{AppState, Result};
+use super::{AppState, Result, WindowEvents, blocking};
 use crate::limits;
 use crate::pipeline::store::RunDb;
 use crate::pipeline::thirdparty::{HostChoice, ProviderChoice, ThirdPartyView, TpPolicy};
-use crate::pipeline::{EVT_RUN_LOG, EVT_RUN_STATE, Events, LogLine, RunLogEvent, RunView};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
-
-struct WindowEvents(AppHandle);
-
-impl Events for WindowEvents {
-    fn state(&self, view: &RunView) {
-        let _ = self.0.emit(EVT_RUN_STATE, view);
-    }
-    fn log(&self, engagement_id: &str, run_id: i64, lines: &[LogLine]) {
-        let _ = self.0.emit(EVT_RUN_LOG, RunLogEvent { engagement_id: engagement_id.to_string(), run_id, lines: lines.to_vec() });
-    }
-}
+use tauri::{AppHandle, State};
 
 /// The review list of the run going on, or else of the last run.
 #[tauri::command]
-pub fn third_party_list(state: State<'_, AppState>) -> Result<ThirdPartyView> {
-    let (id, folder) = state.active_folder()?;
-    let db = RunDb::open(&folder)?;
-    let run = match state.runs.view(&id) {
-        Some(v) => Some(v.run_id),
-        None => db.last_run_id()?,
-    };
-    db.third_party_view(run)
+pub async fn third_party_list(state: State<'_, AppState>) -> Result<ThirdPartyView> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let (id, folder) = st.active_folder()?;
+        let db = RunDb::open(&folder)?;
+        let run = match st.runs.view(&id) {
+            Some(v) => Some(v.run_id),
+            None => db.last_run_id()?,
+        };
+        db.third_party_view(run)
+    })
+    .await
 }
 
 /// Probe or Skip, per host or per provider, optionally remembered for the engagement.
@@ -57,22 +49,34 @@ pub async fn third_party_decide(
 }
 
 #[tauri::command]
-pub fn third_party_forget(state: State<'_, AppState>, id: i64) -> Result<()> {
-    let (_, folder) = state.writable_folder()?;
-    RunDb::open(&folder)?.forget(id)
+pub async fn third_party_forget(state: State<'_, AppState>, id: i64) -> Result<()> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let (_, folder) = st.writable_folder()?;
+        RunDb::open(&folder)?.forget(id)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn third_party_policy_get(state: State<'_, AppState>) -> Result<TpPolicy> {
-    let (_, folder) = state.active_folder()?;
-    RunDb::open(&folder)?.tp_policy()
+pub async fn third_party_policy_get(state: State<'_, AppState>) -> Result<TpPolicy> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let (_, folder) = st.active_folder()?;
+        RunDb::open(&folder)?.tp_policy()
+    })
+    .await
 }
 
 /// Applies from the next run; a run going on keeps the policy it started with.
 #[tauri::command]
-pub fn third_party_policy_set(state: State<'_, AppState>, policy: TpPolicy) -> Result<TpPolicy> {
-    let (_, folder) = state.writable_folder()?;
-    let db = RunDb::open(&folder)?;
-    db.set_tp_policy(policy)?;
-    db.tp_policy()
+pub async fn third_party_policy_set(state: State<'_, AppState>, policy: TpPolicy) -> Result<TpPolicy> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let (_, folder) = st.writable_folder()?;
+        let db = RunDb::open(&folder)?;
+        db.set_tp_policy(policy)?;
+        db.tp_policy()
+    })
+    .await
 }

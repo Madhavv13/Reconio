@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, Play } from "lucide-react";
+import { ArrowDown, EyeOff, Play } from "lucide-react";
 import { Screen } from "../../shell/Screen";
 import type { FilterError, SavedFilter, Sort, View } from "../../ipc";
 import { useEngagement } from "../../state/engagement";
@@ -109,7 +109,7 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
 
   const onTotals = useCallback(
     (t: Totals) => {
-      setTotals((o) => (o && o.total === t.total && o.unfiltered === t.unfiltered ? o : t));
+      setTotals((o) => (o && o.total === t.total && o.unfiltered === t.unfiltered && o.hidden === t.hidden ? o : t));
       if (speak.current) {
         speak.current = false;
         announce(describe(t));
@@ -236,6 +236,17 @@ function ResultsView({ view, scope, onPipeline, onView }: { view: View; scope: s
       }
     >
       {f.error && <FilterErrorNote id={errorId} text={f.text} error={f.error} />}
+      {/* SCOPE-07: a scope change put these hosts out of scope. They are kept, and no total counts them. */}
+      {totals != null && totals.hidden > 0 && (
+        <div className="page" id="hidden-by-scope">
+          <div className="callout">
+            <EyeOff {...ic} />
+            <span>
+              {fmt(totals.hidden)} {totals.hidden === 1 ? "host" : "hosts"} hidden by scope. A scope rule now puts {totals.hidden === 1 ? "it" : "them"} out of scope. They are kept and come back if the rule is removed.
+            </span>
+          </div>
+        </div>
+      )}
       <ResultsTable
         ready={layout.ready}
         cols={layout.shown}

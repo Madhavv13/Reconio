@@ -595,14 +595,14 @@ function matching(view: View, filter: string, sort: ResultsQuery["sort"], snapsh
 }
 
 /** A view's rows that its filter keeps, in the view's natural order, as an export reads them. */
-function filtered(view: View, filter: string) {
-  return { all: matching(view, filter, null, newest()).rows };
+function filtered(view: View, filter: string, asOf?: number | null) {
+  return { all: matching(view, filter, null, asOf ?? newest()).rows };
 }
 
 function resultsPage(q: ResultsQuery) {
   const snapshot = q.as_of ?? newest();
   const { rows, unfiltered } = matching(q.view, q.filter, q.sort, snapshot);
-  return { total: rows.length, unfiltered, snapshot, rows: { view: q.view, rows: rows.slice(q.offset, q.offset + Math.max(1, Math.min(q.limit, 1000))) } };
+  return { total: rows.length, unfiltered, hidden: HIDDEN, snapshot, rows: { view: q.view, rows: rows.slice(q.offset, q.offset + Math.max(1, Math.min(q.limit, 1000))) } };
 }
 
 // RES-08: the text Rust builds for the clipboard, from the same rows the table pages through.
@@ -660,11 +660,24 @@ function layoutSet(view: View, layout: Layout): Layout {
 }
 
 // ---------- export (EXP) ----------
+// Test switches: ?hidden=N says N hosts are hidden by scope (SCOPE-07); ?bigexport=1 makes every
+// export longer than the clipboard takes (EXP-06); ?save=cancel closes the save dialog without a file.
+const HIDDEN = Number(query.get("hidden") ?? 0);
+const BIG_EXPORT = query.get("bigexport") === "1";
+const SAVE_CANCELS = query.get("save") === "cancel";
+/** Rust's CLIPBOARD_MAX_LINES. */
+const CLIPBOARD_MAX_LINES = 50_000;
 // A small stand-in for src-tauri/src/export: enough to drive the screen. The Rust tests cover
 // every preset and format exactly.
 type Cell = string | number | null;
-function exportTable(s: ExportSpec): { head: string[]; rows: Cell[][] } {
-  const { all } = filtered(s.view, s.filter);
+function exportTable(s: ExportSpec): { head: string[]; rows: Cell[][]; pending: number } {
+  const shown = filtered(s.view, s.filter, s.as_of).all;
+  // Hosts still waiting for a scope decision are shown in the view and never exported.
+  const pending = s.view === "subdomains" ? shown.filter((r) => r.pending).length : 0;
+  const all = s.view === "subdomains" ? shown.filter((r) => !r.pending) : shown;
+  return { ...exportShape(s, all), pending };
+}
+function exportShape(s: ExportSpec, all: any[]): { head: string[]; rows: Cell[][] } {
   const byFirst = (a: Cell[], b: Cell[]) => (String(a[0]) < String(b[0]) ? -1 : 1);
   if (s.preset === "hosts") return { head: ["host"], rows: [...new Set<string>(all.map((r) => r.host))].sort().map((h) => [h]) };
   if (s.preset === "urls" || s.preset === "nuclei") {
@@ -676,8 +689,8 @@ function exportTable(s: ExportSpec): { head: string[]; rows: Cell[][] } {
   return { head: ["host", "sources", "resolved", "wildcard"], rows: (all as SubRow[]).map((r) => [r.host, r.sources.join(";"), String(r.resolved), String(r.wildcard)]) };
 }
 
-function exportLines(s: ExportSpec): { lines: string[]; records: number; name: string } {
-  const { head, rows } = exportTable(s);
+function exportLines(s: ExportSpec): { lines: string[]; records: number; name: string; pending: number } {
+  const { head, rows, pending } = exportTable(s);
   const text = (v: Cell) => (v == null ? "" : String(v));
   const csv = (v: Cell) => (/[",\n]/.test(text(v)) ? `"${text(v).replace(/"/g, '""')}"` : text(v));
   const obj = (r: Cell[]) => JSON.stringify(Object.fromEntries(head.map((h, i) => [h, r[i]])));
@@ -687,7 +700,7 @@ function exportLines(s: ExportSpec): { lines: string[]; records: number; name: s
     : s.format === "jsonl" ? rows.map(obj)
     : s.format === "md" ? [`| ${head.join(" | ")} |`, `|${head.map(() => "---|").join("")}`, ...rows.map((r) => `| ${r.map(text).join(" | ")} |`)]
     : ["{", '  "meta": {', '    "engagement": "acme.example",', `    "view": "${s.view}",`, `    "preset": "${s.preset}",`, `    "filter": ${JSON.stringify(s.filter)},`, `    "exported_at": "${new Date().toISOString()}",`, '    "reconio": "0.1.0"', "  },", '  "rows": [', ...rows.map((r, i) => `    ${obj(r)}${i < rows.length - 1 ? "," : ""}`), "  ]", "}"];
-  return { lines, records: rows.length, name: `acme.example-${s.view}-${s.preset}.${s.format}` };
+  return { lines, records: rows.length, name: `acme.example-${s.view}-${s.preset}.${s.format}`, pending };
 }
 
 /** RES-06: everything the mock knows about one host. */
@@ -812,9 +825,12 @@ function answer(cmd: string, a: any = {}): unknown {
       const p = preview(a.inText, a.outText, false);
       const fresh = p.rules.filter((r) => !r.existing);
       st.rules[st.active!].push(...fresh.map((r) => rule(r.pattern, r.effect)));
-      return { added: fresh.length, attestation: null };
+      return { added: fresh.length, newly_hidden: 0, shown_again: 0, hidden: HIDDEN, attestation: null };
     }
-    case "scope_delete": st.rules[st.active!] = st.rules[st.active!].filter((r) => r.id !== a.id); return null;
+    case "scope_delete": {
+      st.rules[st.active!] = st.rules[st.active!].filter((r) => r.id !== a.id);
+      return { added: 0, newly_hidden: 0, shown_again: 0, hidden: HIDDEN, attestation: null };
+    }
     case "scope_test": {
       const host = normalize(a.input).value;
       const rules = st.rules[st.active!] ?? [];
@@ -903,17 +919,20 @@ function answer(cmd: string, a: any = {}): unknown {
       if (!RES.live.some((x) => x.id === a.httpId)) throw { code: "not_found", message: "This URL is no longer in the engagement." };
       return null;
     case "export_preview": {
-      const { lines, records, name } = exportLines(a.spec);
-      return { file_name: name, lines: lines.slice(0, 50), total_lines: lines.length, records };
+      const { lines, records, name, pending } = exportLines(a.spec);
+      return { file_name: name, lines: lines.slice(0, 50), total_lines: lines.length, records, pending, snapshot: a.spec.as_of ?? newest() };
     }
     case "export_clipboard": {
       const { lines, records } = exportLines(a.spec);
       if (!records) fail("Nothing to export. The view and its filter have no rows.");
+      if ((BIG_EXPORT ? lines.length * 100 : lines.length) > CLIPBOARD_MAX_LINES) fail(`This export has more than ${CLIPBOARD_MAX_LINES.toLocaleString("en-US")} lines, which is more than the clipboard can take. Save it as a file instead.`);
       return { text: `${lines.join("\n")}\n`, records };
     }
     case "export_write": {
       const { records, name } = exportLines(a.spec);
       if (!records) fail("Nothing to export. The view and its filter have no rows.");
+      // The user closed the save dialog: no file, and no error (EXP-01).
+      if (SAVE_CANCELS) return { outcome: "cancelled" };
       return { outcome: "saved", path: `C:\\Users\\pentester\\Documents\\${name}`, records };
     }
     case "results_copy": return resultsCopy(a);
@@ -934,8 +953,8 @@ function answer(cmd: string, a: any = {}): unknown {
     case "results_counts": {
       const has = st.active === "e-acme" && runParam !== "none";
       return has
-        ? { subdomains: RES.subs.length, resolved: RES.resolved.length, wildcard: RES.subs.filter((s) => s.wildcard).length, live: RES.live.length }
-        : { subdomains: 0, resolved: 0, wildcard: 0, live: 0 };
+        ? { subdomains: RES.subs.length, resolved: RES.resolved.length, wildcard: RES.subs.filter((s) => s.wildcard).length, live: RES.live.length, pending: RES.subs.filter((s) => s.pending).length, hidden: HIDDEN }
+        : { subdomains: 0, resolved: 0, wildcard: 0, live: 0, pending: 0, hidden: 0 };
     }
     case "run_drops": {
       if (runParam === "none" && !run) return { rows: [], total: 0, by_stage: [] };

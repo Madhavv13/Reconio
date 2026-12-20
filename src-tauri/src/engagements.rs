@@ -8,6 +8,7 @@ use crate::scope::{Effect, Kind, Rule, parse};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use ts_rs::TS;
 
 pub const NAME_MAX: usize = 100;
@@ -87,7 +88,28 @@ impl Store {
         std::fs::create_dir_all(root.join("engagements"))?;
         let mut app = db::open(&root.join("app.db"))?;
         db::migrate(&mut app, APP_MIGRATIONS, Some(&root.join("backups")))?;
-        Ok(Store { root: root.to_path_buf(), app })
+        let store = Store { root: root.to_path_buf(), app };
+        store.finish_deletes();
+        Ok(store)
+    }
+
+    /// ENG-06: a delete that was cut short (a crash, a file in use) leaves a tombstone row. Finish it.
+    fn finish_deletes(&self) {
+        let ids: Vec<String> = self
+            .app
+            .prepare("SELECT id FROM engagement WHERE archived_at IS NOT NULL")
+            .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>())
+            .unwrap_or_default();
+        for id in ids {
+            // The id names a folder: only a real UUID is ever joined to a path.
+            if uuid::Uuid::parse_str(&id).is_ok() {
+                let folder = self.folder(&id);
+                if !folder.exists() || std::fs::remove_dir_all(&folder).is_ok() {
+                    let _ = self.app.execute("DELETE FROM engagement WHERE id = ?1", [&id]);
+                    let _ = self.app.execute("DELETE FROM setting WHERE key = 'last_engagement' AND value = ?1", [&id]);
+                }
+            }
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -112,7 +134,7 @@ impl Store {
 
     pub fn get(&self, id: &str) -> AppResult<Engagement> {
         self.app
-            .query_row(&format!("SELECT {} FROM engagement WHERE id = ?1", Self::COLS), [id], Self::row)
+            .query_row(&format!("SELECT {} FROM engagement WHERE id = ?1 AND archived_at IS NULL", Self::COLS), [id], Self::row)
             .optional()?
             .ok_or_else(|| AppError::new(ErrorCode::NotFound, "That engagement no longer exists."))
     }
@@ -179,9 +201,16 @@ impl Store {
     pub fn open_engagement(&self, id: &str) -> AppResult<(Engagement, EngagementDb)> {
         self.get(id)?;
         let edb = EngagementDb::open(&self.folder(id), id)?;
+        self.mark_opened(id)?;
+        Ok((self.get(id)?, edb))
+    }
+
+    /// Records an engagement as the last one opened. The slow part of opening (the integrity check,
+    /// an upgrade) happens before this, with no lock held, so a failed open changes nothing.
+    pub fn mark_opened(&self, id: &str) -> AppResult<()> {
         self.app.execute("UPDATE engagement SET last_opened_at = ?2 WHERE id = ?1", params![id, db::now()])?;
         self.app.execute("INSERT OR REPLACE INTO setting (key, value) VALUES ('last_engagement', ?1)", [id])?;
-        Ok((self.get(id)?, edb))
+        Ok(())
     }
 
     pub fn setting(&self, key: &str) -> AppResult<Option<String>> {
@@ -215,20 +244,37 @@ impl Store {
         Ok(self.app.query_row("SELECT value FROM setting WHERE key = 'last_engagement'", [], |r| r.get(0)).optional()?)
     }
 
-    /// ENG-06: deletes the engagement's folder, database and logs. The caller must close the
-    /// engagement's database first, and pass the name exactly as the user typed it.
-    pub fn delete(&self, id: &str, typed_name: &str) -> AppResult<()> {
+    /// ENG-06: checks that the engagement exists and that the name typed is its name.
+    pub fn confirm_delete(&self, id: &str, typed_name: &str) -> AppResult<Engagement> {
         let e = self.get(id)?;
         limits::text_chars("The name", typed_name, limits::SHORT_INPUT_MAX)?;
         if typed_name.trim() != e.name {
             return Err(AppError::new(ErrorCode::ConfirmMismatch, "The name you typed does not match. Nothing was deleted."));
         }
+        Ok(e)
+    }
+
+    /// ENG-06: deletes the engagement's folder, database and logs. The caller must close the
+    /// engagement's database first, and pass the name exactly as the user typed it.
+    pub fn delete(&self, id: &str, typed_name: &str) -> AppResult<()> {
+        self.confirm_delete(id, typed_name)?;
+        // Tombstone first: from here the engagement is gone from every list and its name is free, so a
+        // crash or a locked file can leave files behind but never a listed engagement without its
+        // files. `Store::open` finishes a delete that was cut short.
+        self.app.execute("UPDATE engagement SET archived_at = ?2 WHERE id = ?1", params![id, db::now()])?;
+        self.app.execute("DELETE FROM setting WHERE key = 'last_engagement' AND value = ?1", [id])?;
         let folder = self.folder(id);
-        if folder.exists() {
-            std::fs::remove_dir_all(&folder)?;
+        if folder.exists()
+            && let Err(e) = std::fs::remove_dir_all(&folder)
+        {
+            return Err(AppError::new(
+                ErrorCode::Io,
+                format!(
+                    "Some of the engagement's files could not be removed ({e}). It is gone from the list, and Reconio removes the rest the next time it starts."
+                ),
+            ));
         }
         self.app.execute("DELETE FROM engagement WHERE id = ?1", [id])?;
-        self.app.execute("DELETE FROM setting WHERE key = 'last_engagement' AND value = ?1", [id])?;
         Ok(())
     }
 }
@@ -290,34 +336,94 @@ pub struct EngagementDb {
     conn: Connection,
     folder: PathBuf,
     integrity: Option<Integrity>,
+    /// Set by `close` when a run is still writing in this folder: the marker then stays.
+    keep_marker: bool,
+}
+
+/// How many `EngagementDb` hold each folder open. Switching to the engagement that is already open
+/// briefly makes two, and the marker belongs to the last one to let go.
+static HOLDERS: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+
+fn holders() -> std::sync::MutexGuard<'static, Vec<(PathBuf, usize)>> {
+    HOLDERS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn hold(folder: &Path) {
+    let mut h = holders();
+    match h.iter_mut().find(|(f, _)| f == folder) {
+        Some((_, n)) => *n += 1,
+        None => h.push((folder.to_path_buf(), 1)),
+    }
+}
+
+/// Lets go of a folder. True when nobody else holds it.
+fn release(folder: &Path) -> bool {
+    let mut h = holders();
+    if let Some(i) = h.iter().position(|(f, _)| f == folder) {
+        h[i].1 -= 1;
+        if h[i].1 == 0 {
+            h.swap_remove(i);
+            return true;
+        }
+        return false;
+    }
+    true
+}
+
+fn held(folder: &Path) -> bool {
+    holders().iter().any(|(f, _)| f == folder)
 }
 
 impl Drop for EngagementDb {
     fn drop(&mut self) {
+        let last = release(&self.folder);
         // A damaged engagement keeps its marker, so the next open checks it again until the user
-        // has restored a good copy.
-        if self.integrity.is_none() {
+        // has restored a good copy. So does one a run is still writing to: if Reconio dies now,
+        // that run's database must be checked on the next start. The marker also stays while
+        // another handle on the same folder is open.
+        if last && self.integrity.is_none() && !self.keep_marker {
             let _ = std::fs::remove_file(self.folder.join(OPEN_MARKER));
         }
-        db::set_read_only(&self.folder, false);
+        if last {
+            db::set_read_only(&self.folder, false);
+        }
     }
 }
 
+/// The id a database file says it belongs to, read without changing it. None for a file that has
+/// none or cannot be read.
+fn recorded_id(path: &Path) -> Option<String> {
+    let c = db::open_read_only(path).ok()?;
+    c.query_row("SELECT value FROM meta WHERE key = 'engagement_id'", [], |r| r.get(0)).optional().ok().flatten()
+}
+
 impl EngagementDb {
-    /// Opens the engagement's database. After an unclean exit (the marker is still there) the
-    /// database is checked first; one that fails opens read-only, without migration (NFR-R3).
+    /// Closes the engagement. `run_active` says a run is still writing in its folder: the open marker
+    /// then stays, so a crash is noticed and the database checked on the next start (NFR-R3).
+    pub fn close(mut self, run_active: bool) {
+        self.keep_marker = run_active;
+    }
+
+    /// Opens the engagement's database. The database is checked first (NFR-R3) after an unclean
+    /// exit (the marker is still there) and when the file is not one this install wrote for this
+    /// engagement (it names no engagement, or another one: a copy someone handed over or a restored
+    /// backup). One that fails opens read-only, without migration.
     pub fn open(folder: &Path, id: &str) -> AppResult<EngagementDb> {
         let path = folder.join("engagement.db");
         let marker = folder.join(OPEN_MARKER);
         let unclean = marker.exists();
-        let problem = if unclean && path.exists() { db::quick_check(&path) } else { None };
+        let foreign = path.exists() && recorded_id(&path).as_deref() != Some(id);
+        let problem = if (unclean || foreign) && path.exists() { db::quick_check(&path) } else { None };
         // Best effort: without the marker a crash is not noticed, but the engagement still opens.
         let _ = std::fs::write(&marker, format!("{}\n{}\n", std::process::id(), db::now()));
         if let Some(detail) = problem {
             db::set_read_only(folder, true);
             let integrity = Integrity { detail: detail.lines().next().unwrap_or("").chars().take(200).collect(), backups: count_backups(folder) };
             return match db::open_read_only(&path) {
-                Ok(conn) => Ok(EngagementDb { id: id.to_string(), conn, folder: folder.to_path_buf(), integrity: Some(integrity) }),
+                Ok(conn) => {
+                    hold(folder);
+                    Ok(EngagementDb { id: id.to_string(), conn, folder: folder.to_path_buf(), integrity: Some(integrity), keep_marker: false })
+                }
                 Err(e) => {
                     db::set_read_only(folder, false);
                     Err(e)
@@ -332,10 +438,14 @@ impl EngagementDb {
             Ok(conn)
         })();
         match opened {
-            Ok(conn) => Ok(EngagementDb { id: id.to_string(), conn, folder: folder.to_path_buf(), integrity: None }),
+            Ok(conn) => {
+                hold(folder);
+                Ok(EngagementDb { id: id.to_string(), conn, folder: folder.to_path_buf(), integrity: None, keep_marker: false })
+            }
             Err(e) => {
-                // Not opened, so not left "open"; a marker from a crash stays for the next try.
-                if !unclean {
+                // Not opened, so not left "open"; a marker from a crash stays for the next try, and
+                // so does the marker of a handle that is still open on this folder.
+                if !unclean && !held(folder) {
                     let _ = std::fs::remove_file(&marker);
                 }
                 Err(e)
@@ -348,28 +458,12 @@ impl EngagementDb {
         self.integrity.as_ref()
     }
 
-    fn meta(&self, key: &str) -> AppResult<Option<String>> {
-        Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
-    }
-
-    fn set_meta(&self, key: &str, value: &str) -> AppResult<()> {
-        self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [key, value])?;
-        Ok(())
-    }
-
     pub fn attestation(&self) -> AppResult<Option<Attestation>> {
-        let (Some(by), Some(at)) = (self.meta("authorized_by")?, self.meta("authorized_at")?) else { return Ok(None) };
-        let at = at.parse().unwrap_or(0);
-        let first_at = self.meta("first_authorized_at")?.and_then(|v| v.parse().ok()).unwrap_or(at);
-        Ok(Some(Attestation { by, first_at, at }))
+        attestation(&self.conn)
     }
 
     pub fn set_attestation(&self, by: &str) -> AppResult<Attestation> {
-        let at = db::now();
-        self.set_meta("authorized_by", by)?;
-        self.set_meta("authorized_at", &at.to_string())?;
-        self.conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('first_authorized_at', ?1)", [at.to_string()])?;
-        Ok(self.attestation()?.unwrap_or(Attestation { by: by.to_string(), first_at: at, at }))
+        set_attestation(&self.conn, by)
     }
 
     /// Re-confirms the attestation as the current OS user.
@@ -393,27 +487,75 @@ impl EngagementDb {
 
     /// Adds rules, skipping any the engagement already has. Returns how many were added.
     pub fn scope_add(&mut self, rules: &[Rule]) -> AppResult<usize> {
-        let tx = self.conn.transaction()?;
-        let mut added = 0;
-        {
-            let mut st =
-                tx.prepare("INSERT OR IGNORE INTO scope_rule (kind, effect, pattern, normalized, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
-            let at = db::now();
-            for r in rules {
-                added += st.execute(params![r.kind.as_str(), r.effect.as_str(), r.pattern, r.normalized, r.note, at])?;
-            }
-        }
-        tx.commit()?;
-        Ok(added)
+        Ok(scope_add(&mut self.conn, rules)?.added)
     }
 
-    pub fn scope_delete(&self, id: i64) -> AppResult<()> {
-        let n = self.conn.execute("DELETE FROM scope_rule WHERE id = ?1", [id])?;
-        if n == 0 {
-            return Err(AppError::new(ErrorCode::NotFound, "That rule no longer exists."));
-        }
-        Ok(())
+    pub fn scope_delete(&mut self, id: i64) -> AppResult<()> {
+        scope_delete(&mut self.conn, id).map(|_| ())
     }
+}
+
+fn meta(c: &Connection, key: &str) -> AppResult<Option<String>> {
+    Ok(c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+}
+
+fn set_meta(c: &Connection, key: &str, value: &str) -> AppResult<()> {
+    c.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [key, value])?;
+    Ok(())
+}
+
+/// Who attested to being authorized, and when (ENG-03), read from an engagement database.
+pub fn attestation(c: &Connection) -> AppResult<Option<Attestation>> {
+    let (Some(by), Some(at)) = (meta(c, "authorized_by")?, meta(c, "authorized_at")?) else { return Ok(None) };
+    let at = at.parse().unwrap_or(0);
+    let first_at = meta(c, "first_authorized_at")?.and_then(|v| v.parse().ok()).unwrap_or(at);
+    Ok(Some(Attestation { by, first_at, at }))
+}
+
+pub fn set_attestation(c: &Connection, by: &str) -> AppResult<Attestation> {
+    let at = db::now();
+    set_meta(c, "authorized_by", by)?;
+    set_meta(c, "authorized_at", &at.to_string())?;
+    c.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('first_authorized_at', ?1)", [at.to_string()])?;
+    Ok(attestation(c)?.unwrap_or(Attestation { by: by.to_string(), first_at: at, at }))
+}
+
+/// What a change to the scope rules did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScopeChange {
+    /// Rules added.
+    pub added: usize,
+    /// Which stored hosts the new rules hid or showed again (SCOPE-07).
+    pub impact: crate::results::hidden::Impact,
+}
+
+/// Adds rules, skipping any the engagement already has, and hides or shows the stored hosts under
+/// the new rule set (SCOPE-07), all in one transaction.
+pub fn scope_add(conn: &mut Connection, rules: &[Rule]) -> AppResult<ScopeChange> {
+    let tx = conn.transaction()?;
+    let mut added = 0;
+    {
+        let mut st = tx.prepare("INSERT OR IGNORE INTO scope_rule (kind, effect, pattern, normalized, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+        let at = db::now();
+        for r in rules {
+            added += st.execute(params![r.kind.as_str(), r.effect.as_str(), r.pattern, r.normalized, r.note, at])?;
+        }
+    }
+    let impact = crate::results::hidden::recompute(&tx, &load_rules(&tx)?)?;
+    tx.commit()?;
+    Ok(ScopeChange { added, impact })
+}
+
+/// Removes a rule and recomputes which stored hosts are hidden (SCOPE-07).
+pub fn scope_delete(conn: &mut Connection, id: i64) -> AppResult<ScopeChange> {
+    let tx = conn.transaction()?;
+    let n = tx.execute("DELETE FROM scope_rule WHERE id = ?1", [id])?;
+    if n == 0 {
+        return Err(AppError::new(ErrorCode::NotFound, "That rule no longer exists."));
+    }
+    let impact = crate::results::hidden::recompute(&tx, &load_rules(&tx)?)?;
+    tx.commit()?;
+    Ok(ScopeChange { added: 0, impact })
 }
 
 #[cfg(test)]
@@ -600,6 +742,135 @@ mod tests {
         let err = s.open_engagement(&e.id).err().unwrap();
         assert!(err.message.contains("newer Reconio"), "{}", err.message);
         assert!(!folder.join(OPEN_MARKER).exists());
+    }
+
+    /// Switching to the engagement that is already open briefly holds it twice. The marker belongs to
+    /// the last holder, so the first one letting go cannot erase it while the other is writing.
+    #[test]
+    fn the_marker_stays_until_the_last_holder_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, e, folder) = folder_with_data(dir.path());
+        let (_, first) = s.open_engagement(&e.id).unwrap();
+        let (_, second) = s.open_engagement(&e.id).unwrap();
+        assert!(folder.join(OPEN_MARKER).exists());
+        drop(first);
+        assert!(folder.join(OPEN_MARKER).exists(), "the second handle is still open");
+        drop(second);
+        assert!(!folder.join(OPEN_MARKER).exists());
+
+        // A run is still writing in the folder when the engagement is closed: the marker stays, so
+        // a crash is noticed and checked on the next start (NFR-R3). Opening again and closing
+        // with no run clears it.
+        let (_, edb) = s.open_engagement(&e.id).unwrap();
+        edb.close(true);
+        assert!(folder.join(OPEN_MARKER).exists());
+        let (_, edb) = s.open_engagement(&e.id).unwrap();
+        edb.close(false);
+        assert!(!folder.join(OPEN_MARKER).exists());
+    }
+
+    /// NFR-R3 also covers a database that this install did not write for this engagement (a copy
+    /// someone handed over, a restored backup), even with no marker.
+    #[test]
+    fn a_database_this_install_did_not_write_is_checked_on_first_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, e, folder) = folder_with_data(dir.path());
+        let db = folder.join("engagement.db");
+        {
+            // The database now names no engagement, and is damaged.
+            let c = Connection::open(&db).unwrap();
+            c.execute("DELETE FROM meta WHERE key = 'engagement_id'", []).unwrap();
+        }
+        crate::db::tests::damage(&db);
+        assert!(!folder.join(OPEN_MARKER).exists());
+        let (_, edb) = s.open_engagement(&e.id).unwrap();
+        assert!(edb.integrity().is_some(), "damage found without an unclean exit");
+        drop(edb);
+
+        // A sound database that names another engagement is checked too, and opens normally.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (s2, e2, folder2) = folder_with_data(dir2.path());
+        Connection::open(folder2.join("engagement.db")).unwrap().execute("UPDATE meta SET value = 'someone-else' WHERE key = 'engagement_id'", []).unwrap();
+        let (_, edb) = s2.open_engagement(&e2.id).unwrap();
+        assert!(edb.integrity().is_none());
+    }
+
+    /// ENG-06: the catalog row goes first (as a tombstone), so a crash never leaves a listed
+    /// engagement without its files. The next start finishes the delete.
+    #[test]
+    fn a_cut_short_delete_is_finished_on_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let e = s.create(new("acme.example")).unwrap();
+        let folder = s.folder(&e.id);
+        // The crash: the tombstone is written, the files are still there.
+        s.app.execute("UPDATE engagement SET archived_at = 1 WHERE id = ?1", [&e.id]).unwrap();
+        assert!(s.list().unwrap().is_empty(), "already gone from the list");
+        assert_eq!(s.get(&e.id).unwrap_err().code, ErrorCode::NotFound);
+        assert!(s.open_engagement(&e.id).is_err());
+        assert!(folder.exists());
+        // Its name is free again.
+        s.create(new("acme.example")).unwrap();
+        drop(s);
+
+        let s = Store::open(dir.path()).unwrap();
+        assert!(!folder.exists(), "the files were removed");
+        assert_eq!(s.app.query_row("SELECT COUNT(*) FROM engagement WHERE id = ?1", [&e.id], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(s.list().unwrap().len(), 1);
+        // A tombstone whose id is not a UUID never names a path.
+        s.app.execute("INSERT INTO engagement (id, name, path, created_at, archived_at) VALUES ('../../elsewhere', 'x', 'x', 1, 1)", []).unwrap();
+        drop(s);
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(s.app.query_row("SELECT COUNT(*) FROM engagement WHERE id = '../../elsewhere'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    /// SCOPE-07: adding an out-of-scope rule hides the stored hosts it covers, in the same
+    /// transaction as the rule, and deleting the rule shows them again.
+    #[test]
+    fn scope_changes_hide_and_show_stored_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let e = s.create(new("acme.example")).unwrap();
+        let folder = s.folder(&e.id);
+        let (_, mut edb) = s.open_engagement(&e.id).unwrap();
+        {
+            let db = crate::pipeline::store::RunDb::open(&folder).unwrap();
+            for h in ["a.acme.example", "b.acme.example", "x.legacy.acme.example"] {
+                db.conn
+                    .execute(
+                        "INSERT INTO subdomain (host, root_domain, first_seen_run, last_seen_run, first_seen_at, last_seen_at) VALUES (?1, 'acme.example', 1, 1, 1, 1)",
+                        [h],
+                    )
+                    .unwrap();
+            }
+        }
+        let hidden = |folder: &Path| -> Vec<String> {
+            let db = crate::pipeline::store::RunDb::open(folder).unwrap();
+            let mut st = db.conn.prepare("SELECT host FROM subdomain WHERE hidden_by_scope = 1 ORDER BY host").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        // The scope the engagement was created with already excludes *.legacy.acme.example, but the
+        // host was stored earlier: adding any rule re-decides every stored host.
+        let change = scope_add(&mut edb.conn, &[Rule::from_input("b.acme.example", Effect::Out).unwrap()]).unwrap();
+        assert_eq!((change.added, change.impact.newly_hidden, change.impact.hidden), (1, 2, 2));
+        assert_eq!(hidden(&folder), ["b.acme.example", "x.legacy.acme.example"]);
+
+        let rule_id: i64 = edb.conn.query_row("SELECT id FROM scope_rule WHERE normalized = 'b.acme.example'", [], |r| r.get(0)).unwrap();
+        let change = scope_delete(&mut edb.conn, rule_id).unwrap();
+        assert_eq!((change.impact.shown_again, change.impact.hidden), (1, 1));
+        assert_eq!(hidden(&folder), ["x.legacy.acme.example"]);
+        assert_eq!(scope_delete(&mut edb.conn, rule_id).unwrap_err().code, ErrorCode::NotFound);
+
+        // Deleting the wildcard that brought the hosts in: the scope still has an address range, so
+        // an unresolved host could yet be brought in by its address and stays visible (pending).
+        let wild: i64 = edb.conn.query_row("SELECT id FROM scope_rule WHERE normalized = '*.acme.example'", [], |r| r.get(0)).unwrap();
+        scope_delete(&mut edb.conn, wild).unwrap();
+        assert_eq!(hidden(&folder), ["x.legacy.acme.example"]);
+        // Without that range every host that no rule brings in is out of scope. Nothing is deleted.
+        let range: i64 = edb.conn.query_row("SELECT id FROM scope_rule WHERE normalized LIKE '203.0.113.%'", [], |r| r.get(0)).unwrap();
+        let change = scope_delete(&mut edb.conn, range).unwrap();
+        assert_eq!((change.impact.newly_hidden, change.impact.hidden), (2, 3));
+        assert_eq!(edb.conn.query_row("SELECT COUNT(*) FROM subdomain", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
     }
 
     #[test]

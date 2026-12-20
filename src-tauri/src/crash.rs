@@ -99,7 +99,7 @@ pub fn render(at: i64, thread: &str, file: &str, line: u32, payload: &Payload) -
     };
     format!(
         "{} Reconio {} {}-{} thread {} panicked at {}:{}: {}\n",
-        utc(at),
+        crate::time::rfc3339(at),
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -151,23 +151,6 @@ pub fn scrub(message: &str) -> String {
         .join(" ")
 }
 
-/// `2026-12-17T10:11:12Z` from Unix seconds.
-fn utc(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
-}
-
 /// Appends an entry, starting the file over when it has grown past the cap.
 pub fn append(path: &Path, entry: &str) -> std::io::Result<()> {
     let big = std::fs::metadata(path).map(|m| m.len() > MAX_BYTES).unwrap_or(false);
@@ -179,13 +162,6 @@ pub fn append(path: &Path, entry: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn utc_is_correct() {
-        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
-        assert_eq!(utc(1_766_000_000), "2025-12-17T19:33:20Z");
-        assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
-    }
 
     #[test]
     fn scrub_keeps_plain_words_and_drops_anything_that_could_be_data() {

@@ -1108,6 +1108,113 @@ const scenarios = [
     },
   },
   {
+    // Hosts still waiting for a scope decision are shown in the views and left out of every export;
+    // the screen says how many (SCOPE-10).
+    name: "export-pending",
+    state: "seeded",
+    async run(page, vp) {
+      const where = `${vp.label} export-pending`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Export/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Export" }).waitFor();
+      const note = page.locator("#export-excluded");
+      // Live hosts have no pending hosts: only the rule about hidden results.
+      await page.locator(".panel-head .tag .mono").getByText("acme.example-live-urls.txt").waitFor();
+      await expect(where, note.textContent().then((t) => !/pending/.test(t ?? "") && /hidden by scope are never exported/.test(t ?? "")), "the note names pending hosts where there are none");
+      await page.getByLabel("View", { exact: true }).selectOption("subdomains");
+      await page.locator(".panel-head .tag .mono").getByText("acme.example-subdomains-hosts.txt").waitFor();
+      await note.getByText(/^\d+ pending hosts? not included/).waitFor();
+      await expect(where, note.textContent().then((t) => /still waiting for a scope decision/.test(t ?? "")), "the note does not say why pending hosts are left out");
+      // The host list holds every non-pending host: the note's count is not in the file.
+      const lines = Number(((await page.locator(".panel-head .meta").textContent()) ?? "").match(/of ([\d,]+) lines/)?.[1].replace(/,/g, ""));
+      const pending = Number(((await note.textContent()) ?? "").match(/^(\d+) pending/)?.[1]);
+      await expect(where, Number.isFinite(lines) && pending > 0 && lines > 0, "the preview or the note has no numbers");
+      await scan(page, vp, "export-pending");
+    },
+  },
+  {
+    // EXP-03: while a run adds rows the preview is read again, so its counts do not go stale.
+    name: "export-preview-refresh",
+    state: "seeded",
+    query: "&run=running&grow=1",
+    async run(page, vp) {
+      const where = `${vp.label} export-preview-refresh`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Export/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Export" }).waitFor();
+      await page.getByLabel("View", { exact: true }).selectOption("subdomains");
+      const meta = page.locator(".panel-head .meta");
+      await meta.getByText(/^First 50 of [\d,]+ lines$/).waitFor();
+      const total = async () => Number(((await meta.textContent()) ?? "").match(/of ([\d,]+) lines/)?.[1].replace(/,/g, ""));
+      const start = await total();
+      // The mock run adds 8 rows a second; the preview follows without any choice changing.
+      await expect(where, page.waitForFunction((n) => Number((document.querySelector(".panel-head .meta")?.textContent ?? "").match(/of ([\d,]+) lines/)?.[1].replace(/,/g, "")) > n, start, { timeout: 15000 }).then(() => true, () => false), "the preview did not follow the run");
+      // A refresh is not a change of choices: the buttons stay usable and the lines stay on screen.
+      await expect(where, page.getByRole("button", { name: "Save file" }).getAttribute("aria-disabled").then((v) => v !== "true"), "Save file went off during a refresh");
+      await expect(where, page.locator("pre.preview").textContent().then((t) => (t ?? "").length > 0), "the preview emptied during a refresh");
+      await scan(page, vp, "export-preview-refresh");
+    },
+  },
+  {
+    // EXP-06: a copy above 50,000 lines is refused, says why, and points to the file.
+    name: "export-clipboard-refused",
+    state: "seeded",
+    query: "&bigexport=1",
+    async run(page, vp) {
+      const where = `${vp.label} export-clipboard-refused`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Export/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Export" }).waitFor();
+      await page.locator(".panel-head .tag .mono").getByText("acme.example-live-urls.txt").waitFor();
+      const copy = page.getByRole("button", { name: "Copy" });
+      await copy.focus();
+      await page.keyboard.press("Enter");
+      const alert = page.getByRole("alert").filter({ hasText: "more than the clipboard can take" });
+      await alert.waitFor();
+      await expect(where, alert.textContent().then((t) => /more than 50,000 lines/.test(t ?? "") && /Save it as a file instead/.test(t ?? "")), "the refusal does not give the limit and the way out");
+      await expect(where, activeIs(page, () => document.activeElement?.textContent?.includes("Copy")), "focus left the Copy button");
+      // The way out works: the file is not limited.
+      await page.getByRole("button", { name: "Save file" }).click();
+      await page.getByText(/Saved [\d,]+ URLs? to/).waitFor();
+      await scan(page, vp, "export-clipboard-refused");
+    },
+  },
+  {
+    // EXP-01: closing the save dialog is not a failure. Nothing is saved and nothing is shown but a
+    // polite announcement; focus stays on the button.
+    name: "export-save-cancelled",
+    state: "seeded",
+    query: "&save=cancel",
+    async run(page, vp) {
+      const where = `${vp.label} export-save-cancelled`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Export/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Export" }).waitFor();
+      await page.locator(".panel-head .tag .mono").getByText("acme.example-live-urls.txt").waitFor();
+      const save = page.getByRole("button", { name: "Save file" });
+      await save.focus();
+      await page.keyboard.press("Enter");
+      await expect(where, page.waitForFunction(() => /^Save cancelled\.$/.test(document.querySelector("#announcer")?.textContent ?? ""), null, { timeout: 3000 }).then(() => true, () => false), "a cancelled save was not announced");
+      await expect(where, page.getByRole("alert").count().then((n) => n === 0), "a cancelled save is shown as an error");
+      await expect(where, page.getByText(/^Saved [\d,]+ /).count().then((n) => n === 0), "a cancelled save says it saved");
+      await expect(where, save.getAttribute("aria-disabled").then((v) => v !== "true"), "Save file stayed busy after the dialog closed");
+      await expect(where, activeIs(page, () => document.activeElement?.textContent?.includes("Save file")), "focus left the Save button");
+      await scan(page, vp, "export-save-cancelled");
+    },
+  },
+  {
+    // SCOPE-07: hosts a scope change put out of scope are not in the table or its count; the screen
+    // says how many there are.
+    name: "results-hidden-by-scope",
+    state: "seeded",
+    query: "&hidden=3",
+    async run(page, vp) {
+      const where = `${vp.label} results-hidden-by-scope`;
+      await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: /^Subdomains/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Subdomains" }).waitFor();
+      const note = page.locator("#hidden-by-scope");
+      await note.waitFor();
+      await expect(where, note.textContent().then((t) => /^3 hosts hidden by scope\./.test(t ?? "") && /come back if the rule is removed/.test(t ?? "")), "the note does not give the count and the way back");
+      await scan(page, vp, "results-hidden-by-scope");
+    },
+  },
+  {
     name: "export-empty",
     state: "seeded",
     query: "&run=none",
