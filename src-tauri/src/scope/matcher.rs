@@ -37,6 +37,9 @@ pub enum Reason {
     /// A resolved IP is a private, local or special address (loopback, RFC 1918, link-local,
     /// CGNAT, cloud metadata, multicast, ...) and no in-scope IP or CIDR rule covers it.
     PrivateAddress,
+    /// httpx connected to an address that dnsx did not record for the host: its own lookup gave
+    /// a different answer than the one that passed check 3.
+    DnsMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]

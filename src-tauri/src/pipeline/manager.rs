@@ -228,7 +228,7 @@ impl RunManager {
                 // The user's Resume of a paused or interrupted run retries failed chunks too; a
                 // finished run is reopened only for chunks or hosts marked for work (Retry, Probe).
                 let include_failed = matches!(state, RunState::Paused | RunState::Interrupted);
-                let (plan, loaded) = resume::build(&db, run, &roots, profile.probe.enabled, include_failed)?;
+                let (plan, loaded) = resume::build(&db, run, &roots, profile.probe.enabled, include_failed, &Matcher::new(&rules))?;
                 (run, profile, plan, loaded)
             }
         };
@@ -346,6 +346,8 @@ impl RunManager {
     /// A paused or interrupted run ends as Stopped too ("Discard the rest").
     pub fn stop(&self, engagement_id: &str, folder: &Path) -> AppResult<Option<RunView>> {
         if let Some((ctx, cancel)) = self.handle_ctx(engagement_id) {
+            // A Stop after a Pause is a Stop: the run ends as Stopped, not Paused (RUN-05, RUN-06).
+            ctx.request_stop();
             ctx.update(|v| v.state = RunState::Stopping);
             ctx.publish();
             let _ = cancel.send(true);
@@ -372,7 +374,9 @@ impl RunManager {
         if ctx.view().state != RunState::Running {
             return Err(AppError::new(ErrorCode::Invalid, "Only a running run can be paused."));
         }
-        ctx.request_pause();
+        if !ctx.request_pause() {
+            return Err(AppError::new(ErrorCode::Invalid, "The run is being stopped and cannot be paused."));
+        }
         ctx.update(|v| v.state = RunState::Pausing);
         ctx.publish();
         let _ = cancel.send(true);
@@ -470,8 +474,10 @@ impl RunManager {
     pub async fn pause_all(&self, limit: std::time::Duration) {
         let all: Vec<(Arc<Ctx>, watch::Sender<bool>)> = self.runs().values().map(|h| (h.ctx.clone(), h.cancel.clone())).collect();
         for (ctx, cancel) in all {
-            ctx.request_pause();
-            ctx.update(|v| v.state = RunState::Pausing);
+            // A run the user is already stopping stays a stop: quitting does not bring it back.
+            if ctx.request_pause() {
+                ctx.update(|v| v.state = RunState::Pausing);
+            }
             let _ = cancel.send(true);
         }
         self.turn.notify_waiters();

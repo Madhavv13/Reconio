@@ -30,6 +30,9 @@ pub struct ParseStats {
     pub lines: u64,
     pub failures: u64,
     pub unknown: BTreeSet<String>,
+    /// Batches of results of the current attempt that could not be saved. The orchestrator counts
+    /// them here so a chunk with an unsaved batch fails instead of finishing as if all was kept.
+    pub unsaved: u32,
 }
 
 impl ParseStats {

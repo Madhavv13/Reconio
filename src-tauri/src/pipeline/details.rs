@@ -2,7 +2,7 @@
 
 use super::store::RunDb;
 use super::{Profile, RunSummary, Stage};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::program::CapsView;
 use crate::tools::Tool;
 use rusqlite::params;
@@ -97,6 +97,7 @@ pub fn reason_text(stage: Stage, reason: &str, value: &str) -> String {
     match (reason, stage) {
         ("private_address", Stage::Probe) => "Address httpx reached is a private or local address".into(),
         ("private_address", _) => "Answer points to a private or local address".into(),
+        ("dns_mismatch", _) => "Address httpx reached is not one of the addresses dnsx recorded for the host".into(),
         ("out_rule", Stage::Probe) if value.contains("(redirect from") => "Redirect target matches an out-of-scope rule".into(),
         ("out_rule", _) => "Hostname matches an out-of-scope rule".into(),
         ("ip_out_rule", Stage::Probe) => "Address httpx reached matches an out-of-scope rule".into(),
@@ -125,7 +126,7 @@ impl RunDb {
             let rows: Vec<(String, String, String)> = st.query_map([run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
             for stage in [Stage::Enumerate, Stage::Resolve, Stage::Probe] {
                 let Some((_, version, a)) = rows.iter().find(|(s, _, _)| s == stage.as_str()) else { continue };
-                let list: Vec<String> = serde_json::from_str(a).unwrap_or_default();
+                let list: Vec<String> = serde_json::from_str(a).map_err(|e| AppError::new(ErrorCode::Db, format!("The saved arguments of run {run} are damaged: {e}")))?;
                 if list.is_empty() {
                     continue;
                 }
@@ -206,7 +207,9 @@ impl RunDb {
                     r.get::<_, i64>(6)?,
                 ))
             })?
-            .filter_map(|x| x.ok())
+            // A row that cannot be read is an error for the whole page, not a silently shorter list.
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
             .filter_map(|(id, value, stage, reason, rule, removed, at)| {
                 let stage = Stage::parse(&stage)?;
                 Some(DropRow { id, reason: reason_text(stage, &reason, &value), value, stage, check: stage.check(), rule, rule_removed: removed, at })
