@@ -33,9 +33,9 @@ function store<T>(initial: T) {
 const density = store<Density>("comfortable");
 let densityLoaded = false;
 
-/** Row height in pixels, border included: the design system's --size-row (36) or
- *  --size-row-compact (28) plus the 1 px line under each row. */
-export const ROW_HEIGHT: Record<Density, number> = { comfortable: 37, compact: 29 };
+/** Row height in pixels: the design system's --size-row (36) or --size-row-compact (28). The cell
+ *  height includes the 1 px line under the row (border-box), so a row is exactly that tall. */
+export const ROW_HEIGHT: Record<Density, number> = { comfortable: 36, compact: 28 };
 
 /** The density the user chose in Settings → Performance. Read once from the core, then kept in
  *  step with every save (`setDensityPref`). */

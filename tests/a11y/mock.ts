@@ -9,6 +9,12 @@
 // ?program=none (default) |set|stale  the engagement's program profile, with run caps when set
 // ?terms=new  the terms are not accepted yet (first launch); ?terms=changed  an older version was accepted
 // ?keychain=none  no keychain is available (Linux with no Secret Service)
+// ?fail=terms|engagements  terms_get or engagement_list fails until __mock.heal() (startup error screen)
+// ?earlylog=1  run_start sends its first log batch before it answers, as the core can
+// ?fail=results  results_query fails until __mock.heal() (the table's error state and Retry)
+// ?scopeblock=1  scope_list says a run cannot start; ?toolbad=1  httpx fails the tool check;
+// ?startfail=1  the core refuses run_start; ?slow=1  terms_accept, engagement_create and
+// saved_filter_save take 700 ms, so a button can be seen busy
 // ?origin=pack|custom  the tools come from a tool pack or a custom binary; ?resolvers=partial|none  some or no resolver answers
 import { emit } from "@tauri-apps/api/event";
 import type { ExportSpec, FilterError, LiveRow, ResolvedRow, ResultsQuery, SortCol, SubRow, View } from "../../src/ipc";
@@ -462,6 +468,39 @@ const FIELDS: Record<string, View[]> = {
   ip: ["resolved", "live"], cname: ["resolved"], source: ["subdomains"], wildcard: ["subdomains"], thirdparty: ["subdomains", "resolved"],
 };
 type Term = { neg: boolean; field: string | null; vals: string[] };
+
+/** An IP address or CIDR range as [bits, prefix, address]: IPv4 as 32 bits, IPv6 as 128. */
+function parseNet(v: string): { bits: number; prefix: number; addr: bigint } | null {
+  const [a, p, extra] = v.split("/");
+  if (extra !== undefined) return null;
+  let addr: bigint, bits: number;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(a)) {
+    const o = a.split(".").map(Number);
+    if (o.some((n) => n > 255)) return null;
+    addr = o.reduce((n, x) => (n << 8n) | BigInt(x), 0n);
+    bits = 32;
+  } else if (a.includes(":") && /^[0-9a-f:]+$/i.test(a) && a.split("::").length <= 2) {
+    const [head, tail] = a.split("::");
+    const h = head ? head.split(":") : [];
+    const t = tail ? tail.split(":") : [];
+    const mid = a.includes("::") ? Array(8 - h.length - t.length).fill("0") : [];
+    const g = [...h, ...mid, ...t];
+    if (g.length !== 8 || g.some((x) => x === "" || x.length > 4)) return null;
+    addr = g.reduce((n, x) => (n << 16n) | BigInt(parseInt(x, 16)), 0n);
+    bits = 128;
+  } else return null;
+  const prefix = p === undefined ? bits : Number(p);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > bits || (p !== undefined && !/^\d+$/.test(p))) return null;
+  return { bits, prefix, addr };
+}
+/** True when `ip` lies inside the network `net` (an address alone is a network of one). */
+function inNet(ip: string, net: string): boolean {
+  const n = parseNet(net), x = parseNet(ip);
+  if (!n || !x || n.bits !== x.bits) return false;
+  const shift = BigInt(n.bits - n.prefix);
+  return n.addr >> shift === x.addr >> shift;
+}
+const portOf = (url: string) => { const u = new URL(url); return u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80; };
 function mockFilter(view: View, q: string): Term[] | FilterError {
   const terms: Term[] = [];
   const re = /(\S+)/g;
@@ -479,6 +518,10 @@ function mockFilter(view: View, q: string): Term[] | FilterError {
     if (!FIELDS[field].includes(view)) return { pos: at, len: field.length + 1, message: `"${field}" works in another view.` };
     if (!f[2]) return { pos: at, len: field.length + 1, message: `Expected a value after "${field}:".` };
     const vals = f[2].replace(/"/g, "").toLowerCase().split(",");
+    const badValue = (value: string, hint: string): FilterError => ({ pos: at + field.length + 1, len: f[2].length, message: `"${value}" isn't a valid ${field} value. ${hint}` });
+    if (field === "ip") { const bad = vals.find((v) => !parseNet(v)); if (bad !== undefined) return badValue(bad, "Use an IP address like 203.0.113.5 or a CIDR range like 203.0.113.0/24."); }
+    if (field === "port") { const bad = vals.find((v) => !/^\d+$/.test(v) || Number(v) < 1 || Number(v) > 65535); if (bad !== undefined) return badValue(bad, "Use a port number from 1 to 65535."); }
+    if (field === "scheme") { const bad = vals.find((v) => v !== "http" && v !== "https"); if (bad !== undefined) return badValue(bad, "Use http or https."); }
     if (field === "status" && vals.some((v) => !/^([1-5]xx|[1-5]\d\d|err)$/.test(v))) {
       return { pos: at + field.length + 1, len: f[2].length, message: `"${f[2]}" isn't a valid status value. Use a status code like 200, a class like 2xx, a range like 400-499, or err for no response.` };
     }
@@ -498,7 +541,11 @@ function keeps(r: any, t: Term): boolean {
       case "tech": return r.tech.some((x: string) => has(x, v));
       case "source": return r.sources.includes(v);
       case "cname": return r.cname.some((x: string) => has(x, v));
-      case "ip": return (r.ip ? [r.ip] : [...(r.a ?? []), ...(r.aaaa ?? [])]).some((x: string) => x.startsWith(v.split("/")[0].replace(/\.0$/, "")));
+      // An address or a CIDR range: the row's IP, or any A or AAAA record of a resolved host, lies inside it.
+      case "ip": return (r.ip ? [r.ip] : [...(r.a ?? []), ...(r.aaaa ?? [])]).some((x: string) => inNet(x, v));
+      case "port": return !!r.url && portOf(r.url) === Number(v);
+      case "scheme": return !!r.url && new URL(r.url).protocol === `${v}:`;
+      case "error": return !!r.error && String(r.error).toLowerCase() === v;
       case "wildcard": return String(!!r.wildcard) === v;
       case "thirdparty": return v === "true" ? !!r.third_party : v === "false" ? !r.third_party : has(r.third_party, v);
       case "cdn": return v === "true" ? !!r.cdn : v === "false" ? !r.cdn : has(r.cdn, v);
@@ -568,10 +615,12 @@ function savedSave(a: { view: View; name: string; query: string }) {
   const name = a.name.trim(), query = a.query.trim();
   if (!name) fail("Enter a name for the filter.");
   if ([...name].length > 80) fail("Use at most 80 characters for the name.");
+  if ([...name].some((c) => /\p{Cc}/u.test(c))) fail("The name can't contain line breaks or other control characters.");
   if (!query) fail("Type a filter first. An empty filter has nothing to save.");
   const t = mockFilter(a.view, query);
   if (!Array.isArray(t)) fail(`The filter has an error: ${t.message}`);
   if (SAVED.some((x) => x.view === a.view && x.name.toLowerCase() === name.toLowerCase())) throw { code: "name_taken", message: `A saved filter called ${name} already exists. Choose another name.` };
+  if (SAVED.filter((x) => x.view === a.view).length >= 200) fail("A view can keep 200 saved filters. Delete one first.");
   const f = { id: nextSaved++, view: a.view, name, query };
   SAVED.push(f);
   return { id: f.id, name, query };
@@ -647,12 +696,46 @@ function hostDetail(id: number) {
   };
 }
 
+// ?fail=...: the call keeps failing (the app asks twice in development, with StrictMode) until a
+// scenario calls window.__mock.heal(), as a retry would find the problem gone.
+let healed = false;
+
+// Test hook for the render-count scenario: pushes `batches` run:log batches of `per` lines each
+// for run 4, `gap` ms apart, and resolves after the last one (the core sends up to 20 a second).
+(window as unknown as { __mock: unknown }).__mock = {
+  heal() { healed = true; },
+  /** Removes every probed URL, so "Open in browser" on one already shown finds nothing. */
+  dropAllLive() { RES.live.length = 0; },
+  async streamLog(batches: number, per: number, gap: number) {
+    let n = 0;
+    for (let b = 0; b < batches; b++) {
+      const lines: LogLine[] = Array.from({ length: per }, () => ({ t: Date.now(), tool: "httpx", level: "info", msg: `https://h${n++}.acme.example 200 [Acme] nginx` }));
+      await emit("run:log", { engagement_id: "e-acme", run_id: 4, lines });
+      await new Promise((r) => setTimeout(r, gap));
+    }
+  },
+};
+
 function fail(message: string): never {
   throw { code: "invalid", message };
 }
 
+const SLOW = new Set(["terms_accept", "engagement_create", "saved_filter_save"]);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function handler(cmd: string, a: any = {}): unknown {
+  if (query.get("slow") !== "1" || !SLOW.has(cmd)) return answer(cmd, a);
+  return new Promise((resolve, reject) => setTimeout(() => { try { resolve(answer(cmd, a)); } catch (e) { reject(e); } }, 700));
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function answer(cmd: string, a: any = {}): unknown {
+  // ?fail=terms|engagements: that startup call fails until healed.
+  const failing = query.get("fail");
+  if ((cmd === "terms_get" && failing === "terms") || (cmd === "engagement_list" && failing === "engagements")) {
+    if (!healed) {
+      throw { code: "io", message: cmd === "terms_get" ? "The terms could not be read from the app data. Check that the Reconio folder is not locked by another program, then retry." : "The engagement list could not be read. The database is busy; retry in a moment." };
+    }
+  }
   switch (cmd) {
     case "terms_get": return termsView();
     case "terms_accept": {
@@ -678,7 +761,9 @@ export function handler(cmd: string, a: any = {}): unknown {
     case "update_install": throw { code: "not_configured", message: "Updates are not set up in this build." };
     case "onboarding_done": return st.onboarded;
     case "onboarding_complete": st.onboarded = true; return null;
-    case "tools_status": return [ok("subfinder", "2.17.0"), ok("dnsx", "1.3.1"), ok("httpx", "1.12.0")];
+    case "tools_status":
+      return [ok("subfinder", "2.17.0"), ok("dnsx", "1.3.1"),
+        query.get("toolbad") === "1" ? { ...ok("httpx", "1.12.0"), state: "missing", detected_version: null, problem: "httpx is missing. Reinstall Reconio or choose a tool pack." } : ok("httpx", "1.12.0")];
     case "engagement_list": return st.engagements;
     case "engagement_active": return activeView();
     case "engagement_open": st.active = a.id; return activeView();
@@ -706,7 +791,10 @@ export function handler(cmd: string, a: any = {}): unknown {
     }
     case "scope_list": {
       const rules = st.rules[st.active ?? ""] ?? [];
-      return { rules, roots: roots(rules), block: null };
+      return {
+        rules, roots: roots(rules),
+        block: query.get("scopeblock") === "1" ? { message: "Root domain acme.example is also matched by the out-of-scope rule *.acme.example. Remove one of the two rules.", domain: "acme.example", rule: "*.acme.example" } : null,
+      };
     }
     case "scope_parse_preview": return preview(a.inText, a.outText, a.fresh);
     case "scope_apply": {
@@ -784,9 +872,15 @@ export function handler(cmd: string, a: any = {}): unknown {
       if (run) run = { ...run, held: tp.held };
       return probe;
     }
-    case "results_query": return resultsPage(a.query);
+    case "results_query":
+      if (query.get("fail") === "results" && !healed) {
+        throw { code: "io", message: "The results database is busy. Retry in a moment." };
+      }
+      return resultsPage(a.query);
     case "results_host": return hostDetail(a.subdomainId);
-    case "results_open_url": return null;
+    case "results_open_url":
+      if (!RES.live.some((x) => x.id === a.httpId)) throw { code: "not_found", message: "This URL is no longer in the engagement." };
+      return null;
     case "export_preview": {
       const { lines, records, name } = exportLines(a.spec);
       return { file_name: name, lines: lines.slice(0, 50), total_lines: lines.length, records };
@@ -829,7 +923,15 @@ export function handler(cmd: string, a: any = {}): unknown {
       return { rows: rows.slice(a.offset, a.offset + a.limit), total: rows.length, by_stage: [["enumerate", by("enumerate")], ["resolve", by("resolve")], ["probe", by("probe")]] };
     }
     case "run_start": {
+      if (query.get("startfail") === "1") throw { code: "invalid", message: "The core refused the run: another run holds this engagement's database." };
       run = { ...runView(4, "running"), profile: a.profile };
+      // ?earlylog=1: the first batch goes out before the answer, as it can in the real core.
+      if (query.get("earlylog") === "1") {
+        const started = run;
+        emit("run:log", { engagement_id: "e-acme", run_id: 4, lines: logLines() });
+        setTimeout(() => emit("run:state", started), 350);
+        return new Promise((resolve) => setTimeout(() => resolve(started), 150));
+      }
       // The real core streams log batches and state updates; send one of each.
       setTimeout(() => {
         emit("run:log", { engagement_id: "e-acme", run_id: 4, lines: logLines() });
