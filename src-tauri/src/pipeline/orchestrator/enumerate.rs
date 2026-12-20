@@ -21,13 +21,7 @@ use tokio::task::JoinSet;
 
 /// Check 2 for hosts from enumeration (§11.3). Passing hosts are stored and queued for resolve,
 /// once the batch is saved.
-pub(super) fn accept_found(
-    ctx: &Ctx,
-    root: &str,
-    found: Vec<subfinder::Found>,
-    to_resolve: &UnboundedSender<String>,
-    tally: &Mutex<DropTally>,
-) -> AppResult<()> {
+fn accept_found(ctx: &Ctx, root: &str, found: Vec<subfinder::Found>, to_resolve: &UnboundedSender<String>, tally: &Mutex<DropTally>) -> AppResult<()> {
     if found.is_empty() {
         return Ok(());
     }

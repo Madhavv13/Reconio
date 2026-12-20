@@ -544,6 +544,6 @@ impl Ctx {
     }
 }
 
-pub(super) fn upgrade(slot: &Mutex<Option<WeakUnboundedSender<String>>>) -> Option<UnboundedSender<String>> {
+fn upgrade(slot: &Mutex<Option<WeakUnboundedSender<String>>>) -> Option<UnboundedSender<String>> {
     lock(slot).as_ref().and_then(|w| w.upgrade())
 }

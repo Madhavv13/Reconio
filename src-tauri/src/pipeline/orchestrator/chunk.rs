@@ -87,7 +87,7 @@ pub struct Sent {
 /// Judges a chunk's inputs against the rules of now. A probe input is judged with the addresses
 /// dnsx recorded for it in this run; an address that cannot be read fails the chunk, it does not
 /// pass it.
-pub(super) fn admitted(ctx: &Ctx, stage: Stage, inputs: &[String]) -> AppResult<admit::Admit> {
+fn admitted(ctx: &Ctx, stage: Stage, inputs: &[String]) -> AppResult<admit::Admit> {
     Ok(match stage {
         Stage::Enumerate => admit::enumerate(&ctx.roots, inputs),
         Stage::Resolve => admit::resolve(&ctx.matcher, inputs),
