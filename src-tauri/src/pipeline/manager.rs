@@ -117,11 +117,22 @@ impl RunManager {
 
     /// RUN-07, once per engagement per app session, before any run starts there: a run that was
     /// going when Reconio last exited becomes interrupted.
+    ///
+    /// The engagement counts as checked only after the recovery succeeded: if it failed, the next
+    /// start tries again instead of leaving the run marked as going for the whole session. The
+    /// lock is held while it runs, so a second start cannot recover a run the first one just made.
     pub fn recover_once(&self, engagement_id: &str, folder: &Path) -> AppResult<Option<i64>> {
-        if !lock(&self.recovered).insert(engagement_id.to_string()) || self.is_active(engagement_id) {
+        let mut done = lock(&self.recovered);
+        if done.contains(engagement_id) {
             return Ok(None);
         }
-        recover(folder)
+        if self.is_active(engagement_id) {
+            done.insert(engagement_id.to_string());
+            return Ok(None);
+        }
+        let r = recover(folder)?;
+        done.insert(engagement_id.to_string());
+        Ok(r)
     }
 
     pub fn is_active(&self, engagement_id: &str) -> bool {
@@ -468,5 +479,25 @@ impl RunManager {
         while self.active_count() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_recovery_is_tried_again_not_remembered_as_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-folder");
+        std::fs::write(&file, b"x").unwrap();
+        let broken = file.join("engagement");
+        let m = RunManager::new();
+        assert!(m.recover_once("e1", &broken).is_err());
+        assert!(m.recover_once("e1", &broken).is_err(), "the engagement was not marked as checked after a failure");
+        let good = dir.path().join("ok");
+        std::fs::create_dir(&good).unwrap();
+        assert_eq!(m.recover_once("e2", &good).unwrap(), None);
+        assert_eq!(m.recover_once("e2", &broken).unwrap(), None, "once it worked, it is not run again this session");
     }
 }
