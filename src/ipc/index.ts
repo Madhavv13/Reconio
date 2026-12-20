@@ -63,7 +63,8 @@ export const scopeParsePreview = (inText: string, outText: string, fresh: boolea
   call<Preview>("scope_parse_preview", { inText, outText, fresh });
 export const scopeApply = (inText: string, outText: string, note: string | null, reconfirm: boolean) =>
   call<ApplyResult>("scope_apply", { inText, outText, note, reconfirm });
-export const scopeDelete = (id: number) => call<void>("scope_delete", { id });
+/** Deleting a rule can bring hidden hosts back; the result says how many (SCOPE-07). */
+export const scopeDelete = (id: number) => call<ApplyResult>("scope_delete", { id });
 export const scopeTest = (input: string) => call<Decision>("scope_test", { input });
 export const scopeImport = (text: string, fileName: string, list: Effect) =>
   call<ImportResult>("scope_import", { text, fileName, list });
@@ -235,8 +236,9 @@ import type { ExportSaved } from "./bindings/ExportSaved";
 export type { ExportSpec, ExportPreview, ExportText, ExportSaved };
 export type { ExportPreset } from "./bindings/ExportPreset";
 export type { ExportFormat } from "./bindings/ExportFormat";
-/** EXP-03: the first 50 lines of an export and its size. */
-export const exportPreview = (spec: ExportSpec) => call<ExportPreview>("export_preview", { spec });
+/** EXP-03: the first 50 lines of an export and its size. `null` means a newer preview was asked for
+ *  while this one was being built, so this answer is not wanted. */
+export const exportPreview = (spec: ExportSpec) => call<ExportPreview | null>("export_preview", { spec });
 /** EXP-06: the export as text for the clipboard; refused above 50,000 lines. */
 export const exportClipboard = (spec: ExportSpec) => call<ExportText>("export_clipboard", { spec });
 /** EXP-01: Rust asks where to save and writes the file; the webview never sends a path. */

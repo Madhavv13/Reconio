@@ -3,6 +3,7 @@ import { Check, Clipboard, Download } from "lucide-react";
 import { Screen } from "../../shell/Screen";
 import { asAppError, exportClipboard, exportWrite, type ExportFormat, type ExportPreset, type ExportSpec, type View } from "../../ipc";
 import { useEngagement } from "../../state/engagement";
+import { useRun } from "../../state/run";
 import { announce } from "../../ui/a11y";
 import { copyText } from "../../ui/clipboard";
 import { fmt } from "../../ui/format";
@@ -12,6 +13,8 @@ import { FORMATS, PRESETS, VIEWS, formatAllowed, presetAllowed, recordWord } fro
 import { usePreview } from "./usePreview";
 
 const ic = { className: "ic", strokeWidth: 1.5, "aria-hidden": true } as const;
+/** The run states in which rows are being added: the same ones the results views watch (RES-10). */
+const ADDING = ["running", "pausing", "stopping"];
 
 type Props = {
   /** The preset to start with, such as "Export Nuclei-ready URL list" from the palette. */
@@ -45,14 +48,21 @@ function ExportBody({ scope, preset: startPreset, view: startView, onView }: Pro
   // EXP-01: the view's active filter, as the results screen holds it.
   const filter = sessionFilter(scope, view);
   const spec = useMemo<ExportSpec>(() => ({ view, filter, preset, format }), [view, filter, preset, format]);
-  const preview = usePreview(spec);
+  const run = useRun().view;
+  // While a run adds rows the preview is read again, so the counts and lines do not go stale.
+  const preview = usePreview(spec, !!run && ADDING.includes(run.state));
   const data = preview.data;
+  // Copy and save read the rows of the snapshot the preview showed, so the file matches what was seen
+  // and rows a run adds meanwhile are not in it.
+  const pinned = useMemo<ExportSpec>(() => ({ ...spec, as_of: data?.snapshot ?? null }), [spec, data?.snapshot]);
 
   const viewLabel = VIEWS.find((v) => v.value === view)!.label;
   const noun = VIEWS.find((v) => v.value === view)!.noun;
   const records = data?.records ?? 0;
   const empty = data != null && records === 0;
-  const canAct = data != null && !empty && !busy;
+  // Not while the preview for the current choices is still on its way: the lines and counts on
+  // screen would be those of other choices.
+  const canAct = data != null && !empty && !busy && !preview.loading;
 
   const pickView = (v: View) => {
     setOutcome(null);
@@ -84,7 +94,7 @@ function ExportBody({ scope, preset: startPreset, view: startView, onView }: Pro
     setBusy("copy");
     setOutcome(null);
     try {
-      const t = await exportClipboard(spec);
+      const t = await exportClipboard(pinned);
       await copyText(t.text, `${fmt(t.records)} ${recordWord(preset, t.records)}`);
     } catch (e) {
       setOutcome({ error: asAppError(e).message });
@@ -99,7 +109,7 @@ function ExportBody({ scope, preset: startPreset, view: startView, onView }: Pro
     setBusy("save");
     setOutcome(null);
     try {
-      const r = await exportWrite(spec);
+      const r = await exportWrite(pinned);
       if (r.outcome === "saved") {
         const saved = `${fmt(r.records)} ${recordWord(preset, r.records)}`;
         setOutcome({ saved, path: r.path });
@@ -192,7 +202,12 @@ function ExportBody({ scope, preset: startPreset, view: startView, onView }: Pro
                 {!formatAllowed("txt", preset) && <span className="field-hint">A text file holds one value per line, so it can't hold every column.</span>}
               </div>
 
-              <p className="meta faint">Results hidden by scope, and hosts still waiting for a scope decision, are never exported.</p>
+              <p className="meta faint" id="export-excluded">
+                {data && data.pending > 0 && (
+                  <>{fmt(data.pending)} pending {data.pending === 1 ? "host" : "hosts"} not included: {data.pending === 1 ? "it is" : "they are"} still waiting for a scope decision. </>
+                )}
+                Results hidden by scope are never exported.
+              </p>
 
               <div className="row">
                 <button type="button" className="btn" aria-disabled={!canAct} onClick={copy}><Clipboard {...ic} />Copy</button>
