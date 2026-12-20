@@ -27,7 +27,6 @@ pub mod tools;
 pub mod update;
 
 use commands::{AppState, engagement, run as run_cmd, scope as scope_cmd, settings as settings_cmd, tools as tool_cmd, update as update_cmd};
-use std::sync::Mutex;
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -65,7 +64,7 @@ pub fn run() {
                 commands::set_title(app.handle(), Some(&e.name));
                 active = Some(edb);
             }
-            app.manage(AppState { store: Mutex::new(store), active: Mutex::new(active), runs: pipeline::RunManager::new() });
+            app.manage(AppState::new(store, active, pipeline::RunManager::new()));
             app.manage(update_cmd::UpdaterState::default());
             // UPD-01: on launch and every 24 hours. Each pass is refused before it connects while the
             // switch is off or no update service is set up, which is the case in this build.

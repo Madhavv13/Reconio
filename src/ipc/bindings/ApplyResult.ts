@@ -3,6 +3,18 @@ import type { Attestation } from "./Attestation";
 
 export type ApplyResult = { added: number, 
 /**
+ * Stored hosts this change hid because it put them out of scope (SCOPE-07).
+ */
+newly_hidden: number, 
+/**
+ * Stored hosts that were hidden and are in scope again.
+ */
+shown_again: number, 
+/**
+ * Stored hosts hidden by scope now, in all. Views, counts, copy and export leave them out.
+ */
+hidden: number, 
+/**
  * Set when the authorization was confirmed again (ENG-03).
  */
 attestation: Attestation | null, };

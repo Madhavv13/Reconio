@@ -14,19 +14,30 @@ pub mod update;
 
 use crate::engagements::{EngagementDb, Store};
 use crate::error::{AppError, AppResult, ErrorCode};
-use std::sync::{Mutex, MutexGuard};
-use tauri::{AppHandle, Manager};
+use crate::pipeline::store::RunDb;
+use crate::pipeline::{EVT_RUN_LOG, EVT_RUN_STATE, Events, LogLine, RunLogEvent, RunView};
+use rusqlite::Connection;
+use std::sync::{Arc, Mutex, MutexGuard};
+use tauri::{AppHandle, Emitter, Manager, State};
 
-/// App-wide state. Lock order is always `store`, then `active`.
+/// App-wide state. Lock order is always `store`, then `active`. Cloning it is cheap and gives
+/// another handle on the same state, which is how a command hands it to a blocking thread.
+#[derive(Clone)]
 pub struct AppState {
-    pub store: Mutex<Store>,
+    pub store: Arc<Mutex<Store>>,
     /// The open engagement's database: one writer per database (§9.2).
-    pub active: Mutex<Option<EngagementDb>>,
+    pub active: Arc<Mutex<Option<EngagementDb>>>,
     /// Active runs in every engagement. Each run has its own database connection.
-    pub runs: std::sync::Arc<crate::pipeline::RunManager>,
+    pub runs: Arc<crate::pipeline::RunManager>,
+    /// The export preview being built, so a newer one can stop it.
+    pub preview: Arc<export::PreviewSlot>,
 }
 
 impl AppState {
+    pub fn new(store: Store, active: Option<EngagementDb>, runs: Arc<crate::pipeline::RunManager>) -> AppState {
+        AppState { store: Arc::new(Mutex::new(store)), active: Arc::new(Mutex::new(active)), runs, preview: Arc::default() }
+    }
+
     pub fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -80,3 +91,56 @@ pub fn reveal(path: &std::path::Path) -> Result<()> {
 }
 
 pub type Result<T> = AppResult<T>;
+
+// ---------- off the main thread ----------
+//
+// In Tauri v2 a plain `fn` command runs on the main thread, and a sort over 50,000 rows, a copy of
+// 100,000 lines, an integrity check or a folder walk there freezes the window. Every command that
+// touches a database or the disk is `async` and does its work through these helpers, which run on
+// the blocking pool and never keep a lock while they wait for the database.
+
+/// Runs blocking work (database reads, file writes, a dialog) off the UI thread.
+pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| AppError::new(ErrorCode::Io, format!("The work stopped unexpectedly: {e}")))?
+}
+
+/// Runs `f` on the blocking pool with the open engagement's database, on a connection of its own
+/// (WAL lets it read while a run writes). The engagement is looked up once, and no lock is held
+/// while `f` runs. A read-only engagement (NFR-R3) opens read-only, so a write fails there.
+pub async fn with_db<T: Send + 'static>(state: &State<'_, AppState>, f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static) -> Result<T> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let (_, folder) = st.active_folder()?;
+        f(&mut RunDb::open(&folder)?.conn)
+    })
+    .await
+}
+
+/// Like `with_db`, for a command that changes data: refused while the engagement is read-only.
+pub async fn with_writable_db<T: Send + 'static>(state: &State<'_, AppState>, f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static) -> Result<T> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let (_, folder) = st.writable_folder()?;
+        f(&mut RunDb::open(&folder)?.conn)
+    })
+    .await
+}
+
+/// Runs `f` on the blocking pool with the app database (settings, the engagement list). The store
+/// lock is held only for `f`, which must be short: copy what a long job needs and let go.
+pub async fn with_store<T: Send + 'static>(state: &State<'_, AppState>, f: impl FnOnce(&Store) -> Result<T> + Send + 'static) -> Result<T> {
+    let st = state.inner().clone();
+    blocking(move || f(&st.store())).await
+}
+
+/// Sends run events to the window (NFR-P4: batched by the orchestrator).
+pub(crate) struct WindowEvents(pub AppHandle);
+
+impl Events for WindowEvents {
+    fn state(&self, view: &RunView) {
+        let _ = self.0.emit(EVT_RUN_STATE, view);
+    }
+    fn log(&self, engagement_id: &str, run_id: i64, lines: &[LogLine]) {
+        let _ = self.0.emit(EVT_RUN_LOG, RunLogEvent { engagement_id: engagement_id.to_string(), run_id, lines: lines.to_vec() });
+    }
+}
