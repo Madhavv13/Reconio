@@ -1279,7 +1279,7 @@ const scenarios = [
       await page.getByLabel("Header 2 name").fill("Host");
       await page.getByLabel("Header 2 value").fill("acme.example");
       await page.getByRole("button", { name: "Save program" }).click();
-      await page.getByText("Not saved. Fix the 3 fields marked above.").waitFor();
+      await page.locator("#program").getByText("Not saved. Fix the 3 fields marked above.").waitFor();
       await expect(w, focusMoves(page, () => document.activeElement?.id === "s-pu"), "focus did not move to the first invalid field");
       await expect(w, page.locator('[aria-invalid="true"]').count().then((n) => n === 3), "three fields should be marked aria-invalid");
       await scan(page, vp, "program-settings-errors");
