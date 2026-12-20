@@ -8,9 +8,49 @@
 use std::io;
 use std::path::Path;
 
-/// Creates `dir` (and parents) if needed and restricts it to the current user.
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: a Windows symbolic link, junction or mount point.
+#[cfg(windows)]
+const REPARSE_POINT: u32 = 0x400;
+
+/// Whether the metadata of a path (read with `symlink_metadata`, which does not follow it) is a
+/// link of any kind: a symbolic link everywhere, and on Windows also a junction or any other
+/// reparse point.
+pub fn is_link(m: &std::fs::Metadata) -> bool {
+    if m.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Fails when `path` itself is a link. A path that does not exist is fine. A folder that Reconio
+/// writes secrets or logs into must be a real folder inside the engagement: through a link, what
+/// goes in lands wherever the link points, and what is removed there is removed from there.
+pub fn refuse_link(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if is_link(&m) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is a link to another folder. Reconio does not use it: remove the link and start again.", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates `dir` (and parents) if needed and restricts it to the current user. A `dir` that is a
+/// link is refused, before and after it is made (a link put there in between is caught too).
 pub fn create_dir(dir: &Path) -> io::Result<()> {
+    refuse_link(dir)?;
     std::fs::create_dir_all(dir)?;
+    refuse_link(dir)?;
     restrict(dir)
 }
 
@@ -187,5 +227,51 @@ mod tests {
         assert_eq!((n, ours), (1, true), "a file made inside inherits the single entry");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "github:\n  - 'secret'\n", "we can still read and delete it");
         std::fs::remove_file(&file).unwrap();
+    }
+}
+
+/// Makes `link` point at the folder `target`, for tests: a symbolic link, or on Windows (where a
+/// symbolic link needs a privilege) a junction. A test that cannot make either does not pass: it
+/// fails with the reason, so a machine that cannot test this is not mistaken for one that did.
+#[cfg(test)]
+pub(crate) fn make_dir_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("make a symbolic link");
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_err() {
+            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().expect("run mklink");
+            assert!(out.status.success(), "could not make a junction: {}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    assert!(refuse_link(link).is_err(), "the test link is a link");
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn a_link_is_refused_and_a_real_folder_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        assert!(refuse_link(&real).is_ok());
+        assert!(refuse_link(&dir.path().join("missing")).is_ok(), "nothing there is fine");
+        let link = dir.path().join("link");
+        make_dir_link(&link, &real);
+        let e = refuse_link(&link).unwrap_err();
+        assert!(e.to_string().contains("link"), "{e}");
+    }
+
+    #[test]
+    fn create_dir_does_not_follow_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let tmp = dir.path().join("tmp");
+        make_dir_link(&tmp, &elsewhere);
+        assert!(create_dir(&tmp).is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 }

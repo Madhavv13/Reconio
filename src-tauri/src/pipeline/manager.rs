@@ -255,6 +255,11 @@ impl RunManager {
         let db = RunDb::open(&folder)?;
         let rules = db.rules()?;
         let roots = roots::check_runnable(&rules).map_err(|b| blocked(b.message))?;
+        // The run writes its log and its key file into `logs/` and `tmp/` of the engagement folder.
+        // A link there would send them somewhere else (and `tmp/` holds API keys), so no run starts.
+        for sub in ["logs", "tmp"] {
+            super::private::refuse_link(&folder.join(sub)).map_err(|e| blocked(e.to_string()))?;
+        }
 
         let (run_id, profile, plan, loaded) = match spec {
             RunSpec::New(name) => {

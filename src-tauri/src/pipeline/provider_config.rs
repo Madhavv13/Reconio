@@ -25,9 +25,21 @@ pub fn tmp_dir(engagement_folder: &Path) -> PathBuf {
     engagement_folder.join("tmp")
 }
 
-/// Removes anything a crashed run left behind.
+/// Removes anything a crashed run left behind. If `tmp` is a link, only the link goes: what it
+/// points to is not Reconio's to delete.
 pub fn clean(engagement_folder: &Path) {
-    let _ = std::fs::remove_dir_all(tmp_dir(engagement_folder));
+    let dir = tmp_dir(engagement_folder);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if super::private::is_link(&m) => {
+            // A directory symlink or junction is removed with `remove_dir` on Windows and
+            // `remove_file` elsewhere; neither touches the target.
+            let _ = std::fs::remove_file(&dir).or_else(|_| std::fs::remove_dir(&dir));
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        Err(_) => {}
+    }
 }
 
 /// Removes the temporary files of every engagement. At start-up no run exists yet, so anything
@@ -76,7 +88,9 @@ pub fn saved_keys() -> Vec<(String, String)> {
 pub fn write(engagement_folder: &Path, keys: &[(String, String)]) -> std::io::Result<TempConfig> {
     let dir = tmp_dir(engagement_folder);
     if keys.is_empty() {
+        super::private::refuse_link(&dir)?;
         std::fs::create_dir_all(&dir)?;
+        super::private::refuse_link(&dir)?;
     } else {
         // Fail closed: keys are never written where other accounts could read them.
         super::private::create_dir(&dir).map_err(|e| std::io::Error::new(e.kind(), format!("could not restrict the temporary folder to your account: {e}")))?;
@@ -150,5 +164,27 @@ mod tests {
         let p = t.provider_config.clone();
         drop(t);
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn keys_are_not_written_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        super::super::private::make_dir_link(&tmp_dir(dir.path()), elsewhere.path());
+        for keys in [vec![("github".to_string(), "ghp_secretsecretsecret".to_string())], Vec::new()] {
+            assert!(write(dir.path(), &keys).is_err(), "a tmp folder that is a link is refused");
+            assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0, "nothing reached the folder the link points to");
+        }
+    }
+
+    #[test]
+    fn cleaning_removes_a_link_and_leaves_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("keep.txt"), "mine").unwrap();
+        super::super::private::make_dir_link(&tmp_dir(dir.path()), elsewhere.path());
+        clean(dir.path());
+        assert!(std::fs::symlink_metadata(tmp_dir(dir.path())).is_err(), "the link is gone");
+        assert_eq!(std::fs::read_to_string(elsewhere.path().join("keep.txt")).unwrap(), "mine", "what it pointed to is not touched");
     }
 }
