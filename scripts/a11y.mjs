@@ -150,6 +150,73 @@ async function keyOn(page, where, re, key = "Enter", opts) {
   if (await tabTo(page, where, re, opts)) await page.keyboard.press(key);
 }
 const rowFocused = (page) => focusMoves(page, () => document.activeElement?.tagName === "TR" && document.activeElement.hasAttribute("aria-rowindex"));
+/** NFR-A4: the glass surfaces are solid with reduced transparency, and translucent without it. */
+async function checkTransparency(page, vp, reduced) {
+  const w = `${vp.label} ${reduced ? "reduced" : "normal"} transparency`;
+  await page.getByRole("heading", { name: "Results so far" }).waitFor();
+  const alpha = (c) => {
+    if (c.startsWith("rgba")) return parseFloat(c.split(",").pop());
+    const m = /\/\s*([\d.]+)\s*\)/.exec(c);
+    return m ? parseFloat(m[1]) : 1;
+  };
+  const surfaces = () =>
+    page.evaluate(() => {
+      // What the --ink-4 token paints, read from a probe so every colour syntax compares equal.
+      const probe = document.createElement("div");
+      probe.style.background = "var(--ink-4)";
+      document.body.append(probe);
+      const solid = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      const items = {};
+      for (const sel of [".sidebar", ".pipebar"]) {
+        const c = getComputedStyle(document.querySelector(sel));
+        items[sel] = { filter: c.backdropFilter || c.webkitBackdropFilter || "none", color: c.backgroundColor, image: c.backgroundImage };
+      }
+      return { solid, items };
+    });
+  const dialog = async () => {
+    await page.getByRole("button", { name: "Stop run 4" }).click();
+    await page.getByRole("alertdialog", { name: "Stop run 4" }).waitFor();
+    const r = await page.evaluate(() => {
+      const d = getComputedStyle(document.querySelector(".dialog"));
+      return { scrim: getComputedStyle(document.querySelector(".scrim")).backgroundColor, filter: d.backdropFilter || "none", image: d.backgroundImage };
+    });
+    await page.keyboard.press("Escape");
+    await page.getByRole("alertdialog").waitFor({ state: "detached" });
+    return r;
+  };
+  const hooked = () => page.evaluate(() => document.documentElement.dataset.reduceTransparency === "true");
+  const g = await surfaces();
+  const d = await dialog();
+  if (reduced) {
+    await expect(w, hooked(), "html has no data-reduce-transparency after the core reported the OS setting");
+    for (const [sel, s] of Object.entries(g.items)) {
+      await expect(w, Promise.resolve(s.filter === "none"), `${sel} still blurs the backdrop (${s.filter})`);
+      await expect(w, Promise.resolve(s.image === "none" && s.color === g.solid), `${sel} is not the solid --ink-4 surface (${s.color}, ${s.image}; wanted ${g.solid})`);
+    }
+    await expect(w, Promise.resolve(alpha(d.scrim) === 1), `the dialog scrim is still see-through (${d.scrim})`);
+    await expect(w, Promise.resolve(d.filter === "none" && d.image === "none"), `the dialog is still glass (${d.filter})`);
+  } else {
+    await expect(w, hooked().then((x) => !x), "data-reduce-transparency is set without the OS setting");
+    for (const [sel, s] of Object.entries(g.items)) {
+      await expect(w, Promise.resolve(/blur/.test(s.filter)), `control: ${sel} should blur the backdrop (${s.filter})`);
+      await expect(w, Promise.resolve(alpha(s.color) < 1 || s.image !== "none"), `control: ${sel} should be translucent`);
+    }
+    await expect(w, Promise.resolve(alpha(d.scrim) < 1), `control: the dialog scrim should be see-through (${d.scrim})`);
+    // A browser that implements the media feature gets the same result with no hook; ask Chromium for it.
+    const cdp = await page.context().newCDPSession(page);
+    const set = (value) => cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-transparency", value }] }).catch(() => {});
+    await set("reduce");
+    if (await page.evaluate(() => matchMedia("(prefers-reduced-transparency: reduce)").matches)) {
+      const m = await surfaces();
+      for (const [sel, s] of Object.entries(m.items)) {
+        await expect(w, Promise.resolve(s.filter === "none" && s.color === m.solid), `${sel} is still glass under the prefers-reduced-transparency media query`);
+      }
+    }
+    await set("no-preference");
+  }
+  await scan(page, vp, reduced ? "reduced-transparency" : "normal-transparency");
+}
 
 // ---------- scenarios ----------
 
@@ -1962,6 +2029,149 @@ const scenarios = [
       await expect(`${vp.label} tool origin`, page.getByRole("cell", { name: "Tool pack", exact: true }).count().then((n) => n === 3), "the origin of each tool is not shown");
       await page.getByText("Tool packs are not set up in this build").waitFor();
       await scan(page, vp, "settings-tools-origin");
+    },
+  },
+  // ---------- ONB-05: empty states that explain the next step (fixed outside the results screens) ----------
+  {
+    name: "empty-pipeline",
+    state: "seeded",
+    query: "&run=none&rules=none",
+    async run(page, vp) {
+      const w = `${vp.label} empty pipeline`;
+      await page.getByRole("heading", { level: 1, name: "Pipeline" }).waitFor();
+      await page.getByText("No root domain in scope. Add a domain rule in Scope").waitFor();
+      await page.getByText("Nothing has run in this engagement yet.").waitFor();
+      await page.getByText("No runs yet").waitFor();
+      await scan(page, vp, "empty-pipeline");
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await page.getByText("No scope rules yet").waitFor();
+      await expect(w, page.getByRole("button", { name: "Add rule" }).first().isVisible(), "an empty scope has no Add rule action");
+      await scan(page, vp, "empty-scope");
+    },
+  },
+  {
+    name: "empty-scope-out",
+    state: "seeded",
+    query: "&rules=in",
+    async run(page, vp) {
+      await page.getByRole("button", { name: /^Scope/ }).click();
+      await page.getByRole("heading", { level: 1, name: "Scope" }).waitFor();
+      await page.getByText("No out-of-scope rules. Add the program's exclusions").waitFor();
+      await scan(page, vp, "empty-scope-out");
+    },
+  },
+  {
+    name: "empty-settings-data",
+    state: "seeded",
+    query: "&engagements=none",
+    async run(page, vp) {
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("heading", { level: 1, name: "Settings" }).waitFor();
+      await page.locator(".subnav").getByRole("button", { name: "Data" }).click();
+      await page.getByText("No engagements yet, so nothing is stored.").waitFor();
+      await scan(page, vp, "empty-settings-data");
+    },
+  },
+  {
+    name: "empty-run-details",
+    state: "seeded",
+    query: "&run=queued&details=empty",
+    async run(page, vp) {
+      const w = `${vp.label} empty run details`;
+      await page.getByText("Run 4 is queued, position 1").waitFor();
+      await page.getByRole("button", { name: "Run details" }).click();
+      await page.getByRole("heading", { level: 1, name: "Run details" }).waitFor();
+      await page.getByText("No stage has started, so no tool has been used yet.").waitFor();
+      await page.getByText("No stage has started yet. The exact arguments").waitFor();
+      await page.getByText("No chunks yet.").waitFor();
+      await expect(w, page.getByRole("button", { name: "Copy all" }).getAttribute("aria-disabled").then((v) => v === "true"), "Copy all is available with nothing to copy");
+      await scan(page, vp, "empty-run-details");
+    },
+  },
+
+  // ---------- NFR-A4: reduced motion and reduced transparency ----------
+  {
+    name: "reduced-motion",
+    state: "seeded",
+    query: "&run=running",
+    async run(page, vp) {
+      const w = `${vp.label} reduced motion`;
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      // The longest animation or transition any element would run.
+      const longest = () =>
+        page.evaluate(() => {
+          let t = 0;
+          for (const el of document.querySelectorAll("*")) {
+            const c = getComputedStyle(el);
+            const ds = [...c.transitionDuration.split(","), ...(c.animationName === "none" ? [] : c.animationDuration.split(","))];
+            for (const d of ds) t = Math.max(t, parseFloat(d) * (d.trim().endsWith("ms") ? 0.001 : 1));
+          }
+          return t;
+        });
+      const looping = () =>
+        page.evaluate(
+          () => [...document.querySelectorAll(".pipe-stage .live, .progress.indeterminate > span, .skeleton")].filter((el) => getComputedStyle(el).animationName !== "none").length,
+        );
+      await page.getByRole("button", { name: "Run details" }).click();
+      await page.getByRole("heading", { level: 1, name: "Run details" }).waitFor();
+      // Clicks a stage button and samples the GSAP thumb on every frame for 700 ms: the positions it passed through.
+      const slide = (label) =>
+        page.evaluate(async (label) => {
+          const seg = document.querySelector('[role="group"][aria-label="Stage"]');
+          const btn = [...seg.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
+          const thumb = seg.querySelector(".seg-thumb");
+          const read = () => Math.round(new DOMMatrix(getComputedStyle(thumb).transform).m41);
+          const from = read();
+          const seen = new Set([from]);
+          btn.click();
+          const end = performance.now() + 700;
+          await new Promise((done) => {
+            const tick = () => {
+              seen.add(read());
+              if (performance.now() < end) requestAnimationFrame(tick);
+              else done(null);
+            };
+            requestAnimationFrame(tick);
+          });
+          return { from, to: btn.offsetLeft, steps: [...seen] };
+        }, label);
+      // Control: without the setting the app does animate, so the checks below mean something.
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      const normal = await longest();
+      await expect(w, Promise.resolve(normal >= 0.05), `control: without the setting nothing animates (longest ${normal}s)`);
+      const a = await slide("Resolve");
+      await expect(w, Promise.resolve(a.steps.length > 2), `control: the GSAP thumb should pass through positions on its way (${JSON.stringify(a)})`);
+      // Reduced motion: CSS transitions and animations are gone, and the GSAP thumb jumps.
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const max = await longest();
+      await expect(w, Promise.resolve(max <= 0.001), `with reduced motion an element still animates for ${max}s`);
+      await expect(w, looping().then((n) => n === 0), "a looping animation (live dot, indeterminate bar, skeleton) still runs under reduced motion");
+      const b = await slide("Probe");
+      await expect(w, Promise.resolve(b.steps.length === 2 && b.steps.includes(b.to)), `the GSAP thumb animated under reduced motion instead of jumping (${JSON.stringify(b)})`);
+      await scan(page, vp, "reduced-motion");
+      await page.getByRole("button", { name: "Back to pipeline" }).click();
+      await page.getByRole("heading", { name: "Results so far" }).waitFor();
+      await expect(w, looping().then((n) => n === 0), "a looping animation still runs on the Pipeline screen under reduced motion");
+      await scan(page, vp, "reduced-motion-pipeline");
+    },
+  },
+  {
+    // Without the setting: the glass blurs and is see-through (the control for the next scenario).
+    name: "normal-transparency",
+    state: "seeded",
+    query: "&run=running",
+    async run(page, vp) {
+      await checkTransparency(page, vp, false);
+    },
+  },
+  {
+    // With the OS setting, which reaches the page through the core (system_prefs): solid surfaces.
+    name: "reduced-transparency",
+    state: "seeded",
+    query: "&run=running&transparency=reduce",
+    async run(page, vp) {
+      await checkTransparency(page, vp, true);
     },
   },
 ];

@@ -1,0 +1,25 @@
+/* NFR-A4: reduced transparency and reduced motion. App layer only; the design kit in ./design stays untouched.
+   Every value is a kit token. */
+
+/* ---------- reduced transparency ----------
+   The kit swaps glass for a solid surface under the prefers-reduced-transparency media query. WebView2 and
+   WKWebView do not implement that query, so the Rust core reads the OS setting (system_prefs) and
+   src/ui/systemPrefs.ts sets data-reduce-transparency on <html>. Both routes give the same result. */
+:root[data-reduce-transparency="true"] :is(.glass,.bar,.sheet,.menu,.cmdk,.tip,.pipebar,.dialog){
+  background:var(--ink-4);-webkit-backdrop-filter:none;backdrop-filter:none}
+/* The dimmed window behind a dialog stops being see-through too. */
+:root[data-reduce-transparency="true"] .scrim{background:var(--ink-0)}
+@media (prefers-reduced-transparency:reduce){
+  .scrim{background:var(--ink-0)}
+}
+
+/* ---------- reduced motion ----------
+   The kit sets every animation and transition under .rc to 0.01 ms. That also runs an infinite animation once
+   and leaves it at its last frame, which for the indeterminate bar is off the end of the track. Give these
+   a still, readable form instead. */
+@media (prefers-reduced-motion:reduce){
+  .rc .progress.indeterminate>span{animation:none;width:100%;opacity:.45}
+  .rc .skeleton{animation:none}
+  .rc .pipe-stage .live{animation:none}
+  html{scroll-behavior:auto}
+}

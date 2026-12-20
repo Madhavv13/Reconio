@@ -30,6 +30,7 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    commands::system::mark_start();
     crash::install();
     tauri::Builder::default()
         // The opener is for Rust only (results_open_url, program_open_url, run_open_log, the reveal
@@ -72,6 +73,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             tool_cmd::tools_status,
+            commands::system::system_prefs,
+            commands::system::app_ready,
             engagement::engagement_list,
             engagement::engagement_active,
             engagement::engagement_create,
