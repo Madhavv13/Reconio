@@ -72,6 +72,7 @@ export function RunDetailsScreen({ runId, onRun, onBack }: { runId: number; onRu
 
   const copyAll = async () => {
     const text = d?.details.args.map((a) => a.command).join("\n") ?? "";
+    if (!text) return;
     await copyText(text, "Arguments");
   };
 
@@ -125,6 +126,11 @@ export function RunDetailsScreen({ runId, onRun, onBack }: { runId: number; onRu
               </section>
               <section className="panel" aria-labelledby="rd-tools">
                 <div className="panel-head"><h2 className="panel-title" id="rd-tools">Tools</h2></div>
+                {d.details.tools.length === 0 ? (
+                  <div className="state" style={{ padding: "var(--space-6)" }}>
+                    <div className="state-text">No stage has started, so no tool has been used yet. The tools and their versions are listed here once the run begins.</div>
+                  </div>
+                ) : (
                 <TableWrap label="Tools">
                   <table className="dt">
                     <thead><tr><th>Tool</th><th>Stage</th><th>Version</th><th>Binary</th><th>Status</th></tr></thead>
@@ -141,6 +147,7 @@ export function RunDetailsScreen({ runId, onRun, onBack }: { runId: number; onRu
                     </tbody>
                   </table>
                 </TableWrap>
+                )}
               </section>
             </div>
 
@@ -148,9 +155,10 @@ export function RunDetailsScreen({ runId, onRun, onBack }: { runId: number; onRu
               <div className="panel-head">
                 <h2 className="panel-title" id="rd-args">Exact arguments</h2>
                 <span className="spacer" />
-                <button type="button" className="btn btn-sm" onClick={copyAll}><Copy {...ic} />Copy all</button>
+                <button type="button" className="btn btn-sm" onClick={copyAll} aria-disabled={d.details.args.length === 0}><Copy {...ic} />Copy all</button>
               </div>
               <div className="panel-body stack">
+                {d.details.args.length === 0 && <p className="meta muted">No stage has started yet. The exact arguments of each tool are shown here once the run begins, so you can repeat them by hand.</p>}
                 {d.details.args.map((a) => (
                   <div className="field" key={a.stage}>
                     <span className="field-label">{STAGE_NAME[a.stage]}, {a.tool}, {inputLabel(a.stage, roots)}</span>

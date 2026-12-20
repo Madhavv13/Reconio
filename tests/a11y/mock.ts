@@ -7,6 +7,10 @@
 // ?run=done      (default) the last run completed; ?run=none no runs yet; ?run=running run 4 is going
 // ?run=interrupted|paused|queued  run 4 in that state
 // ?program=none (default) |set|stale  the engagement's program profile, with run caps when set
+// ?engagements=none  onboarding done, but no engagement exists (Settings still opens)
+// ?rules=none|in  the open engagement has no scope rules, or in-scope rules only
+// ?details=empty  Run details of a run that has not started a stage: no tools, arguments or chunks
+// ?transparency=reduce  the OS asks for reduced transparency (system_prefs)
 import { emit } from "@tauri-apps/api/event";
 import type { ExportSpec, FilterError, LiveRow, ResolvedRow, ResultsQuery, SortCol, SubRow, View } from "../../src/ipc";
 import type { ActiveEngagement, CapsView, ChunkRow, ProgramIssue, ProgramProfile, ProgramView, ThirdPartyView, TpHost, TpPolicy, Decision, DropRow, Engagement, KeyStatus, LogLine, Preview, PreviewRule, ProfileView, Rule, RunSummary, RunView, Settings, StageView, ToolStatus } from "../../src/ipc";
@@ -67,8 +71,11 @@ type State = {
 };
 
 function initial(): State {
-  const fresh = new URLSearchParams(location.search).get("state") === "fresh";
+  const q = new URLSearchParams(location.search);
+  const fresh = q.get("state") === "fresh";
   if (fresh) return { onboarded: false, engagements: [], active: null, rules: {}, keys: {}, settings };
+  if (q.get("engagements") === "none") return { onboarded: true, engagements: [], active: null, rules: {}, keys: {}, settings };
+  const rulesParam = q.get("rules");
   const acme: Engagement = { id: "e-acme", name: "acme.example", client: "Acme Corp", notes: null, created_at: now - 86400, last_opened_at: now };
   const globex: Engagement = { id: "e-globex", name: "globex.example", client: null, notes: null, created_at: now - 3600, last_opened_at: now - 60 };
   return {
@@ -76,13 +83,12 @@ function initial(): State {
     engagements: [acme, globex],
     active: acme.id,
     rules: {
-      [acme.id]: [
+      [acme.id]: rulesParam === "none" ? [] : [
         rule("acme.example", "in"),
         rule("*.acme.example", "in"),
         rule("203.0.113.0/24", "in"),
         rule("https://portal.acme.example/login", "in"),
-        rule("*.legacy.acme.example", "out"),
-        rule("status.acme.example", "out"),
+        ...(rulesParam === "in" ? [] : [rule("*.legacy.acme.example", "out"), rule("status.acme.example", "out")]),
       ],
       [globex.id]: [rule("*.globex.example", "in")],
     },
@@ -219,22 +225,23 @@ function details(id: number) {
     ({ stage, seq, hosts, state, attempts, out_count: out, finished_at: at, error: state === "failed" ? "exit status 2" : null });
   const probe: ChunkRow[] = [[96, "done"], [91, "done"], [0, "failed"], [88, "done"], [94, "done"], [90, "done"], [87, "done"], [0, "running"], [0, "pending"], [0, "pending"]]
     .map(([out, st], i) => chunk("probe", i + 1, i === 9 ? 67 : 100, st as string, st === "failed" ? 3 : st === "pending" ? 0 : 1, out as number, st === "done" || st === "failed" ? now - 1800 + i * 200 : null));
+  const empty = new URLSearchParams(location.search).get("details") === "empty";
   return {
     engagement: "acme.example",
     app_version: "0.1.0",
     details: {
       run: h,
-      tools: [
+      tools: empty ? [] : [
         { stage: "enumerate", tool: "subfinder", version: "2.17.0" },
         { stage: "resolve", tool: "dnsx", version: "1.3.1" },
         { stage: "probe", tool: "httpx", version: "1.12.0" },
       ],
-      args: [
+      args: empty ? [] : [
         { stage: "enumerate", tool: "subfinder", command: "subfinder -silent -json -cs -config <temp config> -pc <temp provider config> -t 10 -timeout 30 -duc -nc" },
         { stage: "resolve", tool: "dnsx", command: "dnsx -silent -json -a -aaaa -cname -or -r <resolvers, 8> -t 50 -rl 300 -retry 2 -duc -nc" },
         { stage: "probe", tool: "httpx", command: "httpx -silent -json -probe -sc -title -server -td -ct -cl -rt -ip -cdn -location -ob -p 80,443 -r <resolvers, 8> -t 25 -rl 100 -timeout 10 -duc -nc" },
       ],
-      chunks: [chunk("enumerate", 1, 1, "done", 1, 1284, now - 2400), chunk("resolve", 1, 1000, "done", 1, 712, now - 2100), chunk("resolve", 2, 284, "done", 1, 179, now - 2000), ...probe],
+      chunks: empty ? [] : [chunk("enumerate", 1, 1, "done", 1, 1284, now - 2400), chunk("resolve", 1, 1000, "done", 1, 712, now - 2100), chunk("resolve", 2, 284, "done", 1, 179, now - 2000), ...probe],
       caps: CAPS,
       profile_json: JSON.stringify({ name: "default", version: 1, enumerate: { tool: "subfinder", all: false, threads: 10, timeout: 30, rate: 0 }, bruteforce: { enabled: false }, resolve: { tool: "dnsx", threads: 50, rate: 300, retry: 2, records: ["a", "aaaa", "cname"] }, probe: { enabled: true, tool: "httpx", threads: 25, rate: 100, timeout: 10, ports: [80, 443], follow_redirects: false }, chunk: { resolve_size: 1000, probe_size: 100, wait_s: 2, parallel: 2 } }, null, 2),
     },
@@ -625,6 +632,8 @@ export function handler(cmd: string, a: any = {}): unknown {
     case "data_info":
       return { folder: "C:\\Users\\pentester\\AppData\\Roaming\\Reconio", engagements: st.engagements.map((e) => ({ id: e.id, name: e.name, size_bytes: 196608 })) };
     case "plugin:app|version": return "0.1.0";
+    case "system_prefs": return { reduce_transparency: new URLSearchParams(location.search).get("transparency") === "reduce" };
+    case "app_ready": return null;
     case "data_folder_reveal":
     case "engagement_reveal_folder": return null;
     case "run_profiles": return PROFILES;

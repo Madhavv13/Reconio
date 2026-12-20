@@ -15,7 +15,7 @@ import { DroppedScreen } from "./screens/dropped/Dropped";
 import { ThirdPartyScreen } from "./screens/third-party/ThirdParty";
 import { ResultsScreen } from "./screens/results/Results";
 import { ExportScreen } from "./screens/export/ExportScreen";
-import { isActiveRun, onboardingDone, resultsCounts, type ExportPreset, type ResultCounts, type RunView, type View } from "./ipc";
+import { appReady, isActiveRun, onboardingDone, resultsCounts, type ExportPreset, type ResultCounts, type RunView, type View } from "./ipc";
 import { Onboarding } from "./screens/onboarding/Onboarding";
 import { NewEngagement } from "./screens/engagement-new/NewEngagement";
 import { ScopeScreen } from "./screens/scope/ScopeScreen";
@@ -107,6 +107,13 @@ function Shell() {
   useEffect(() => {
     onboardingDone().then(setOnboarded);
   }, []);
+
+  // NFR-P1: once the first screen has painted, tell the core, which records the start-up time.
+  useEffect(() => {
+    if (!loaded || onboarded === null) return;
+    const id = requestAnimationFrame(() => requestAnimationFrame(() => void appReady().catch(() => {})));
+    return () => cancelAnimationFrame(id);
+  }, [loaded, onboarded]);
 
   // If the last engagement is gone (deleted), open the most recent remaining one.
   useEffect(() => {

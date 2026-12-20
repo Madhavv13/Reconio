@@ -178,6 +178,11 @@ function DataSection() {
           <span className="field-hint">Every engagement has its own folder and database here.</span>
         </div>
       </div>
+      {d && d.engagements.length === 0 ? (
+        <div className="state" style={{ padding: "var(--space-6)" }}>
+          <div className="state-text">No engagements yet, so nothing is stored. Open the engagement switcher in the sidebar and choose New engagement.</div>
+        </div>
+      ) : (
       <TableWrap label="Storage per engagement">
       <table className="dt">
         <thead><tr><th>Engagement</th><th>State</th><th className="num">Size</th></tr></thead>
@@ -188,6 +193,7 @@ function DataSection() {
         </tbody>
       </table>
       </TableWrap>
+      )}
     </Panel>
   );
 }

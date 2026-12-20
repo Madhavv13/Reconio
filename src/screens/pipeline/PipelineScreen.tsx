@@ -172,7 +172,7 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
                   {scope?.roots.length ? (
                     scope.roots.map((r) => <RootRow key={r} root={r} view={scope} />)
                   ) : (
-                    <div className="scope-row" style={{ borderBottom: 0 }}><span className="meta muted">{scope ? "No root domain in scope." : "Loading root domains"}</span></div>
+                    <div className="scope-row" style={{ borderBottom: 0 }}><span className="meta muted">{scope ? "No root domain in scope. Add a domain rule in Scope, then come back to run." : "Loading root domains"}</span></div>
                   )}
                 </div>
                 <span className="field-hint">Every root domain must pass scope check 1. Change roots in Scope.</span>
@@ -286,7 +286,7 @@ function IdleView({ onEditScope, onCustomize, onDetails, onThirdParty }: Nav) {
             </TableWrap>
           ) : (
             <div className="state" style={{ padding: "var(--space-6)" }}>
-              <div className="state-text">Finished, stopped and interrupted runs are listed here.</div>
+              <div className="state-text">Nothing has run in this engagement yet. Finished, stopped and interrupted runs are listed here, so start one above.</div>
             </div>
           )}
         </section>

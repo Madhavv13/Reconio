@@ -86,6 +86,13 @@ export const dataInfo = () => call<DataInfo>("data_info");
 /** Shows the data folder in the file manager. Rust picks the path; the webview cannot name one. */
 export const dataFolderReveal = () => call<void>("data_folder_reveal");
 
+// ---------- the machine and the process (NFR-A4, NFR-P1) ----------
+import type { SystemPrefs } from "./bindings/SystemPrefs";
+export type { SystemPrefs };
+export const systemPrefs = () => call<SystemPrefs>("system_prefs");
+/** The first screen is interactive: the core records the start-up time (docs/PERF.md). */
+export const appReady = () => call<void>("app_ready");
+
 // ---------- runs (RUN) ----------
 import type { RunView } from "./bindings/RunView";
 import type { RunSummary } from "./bindings/RunSummary";
