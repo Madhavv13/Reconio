@@ -44,9 +44,9 @@ export function UpdatesPanel({ s, save }: { s: S; save: (n: S) => Promise<boolea
     <Panel title="Updates">
       <div className="panel-body stack">
         {notSetUp ? (
-          <div className="callout" role="status"><Info {...ic} /><div><div className="callout-title">Updates are not set up in this build</div><div className="muted">{st?.message} Reconio makes no connection to check for one.</div></div></div>
+          <div className="callout"><Info {...ic} /><div><div className="callout-title">Updates are not set up in this build</div><div className="muted">{st?.message} Reconio makes no connection to check for one.</div></div></div>
         ) : (
-          st && <p className="meta muted" role="status">{st.message}</p>
+          st && <p className="meta muted">{st.message}</p>
         )}
         {error && <span className="field-error" role="alert">{error}</span>}
         {st?.available_version && (

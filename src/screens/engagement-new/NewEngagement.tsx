@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight } from "lucide-react";
 import { useEngagement } from "../../state/engagement";
 import { programCheck, programSet, type AppError, type ProgramIssue } from "../../ipc";
@@ -42,8 +42,22 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
   const [programFailed, setProgramFailed] = useState<string | null>(null);
   const programBox = useRef<HTMLDivElement>(null);
   const preview = usePreview(texts.in, texts.out, true, setError);
+  const nameField = useRef<HTMLInputElement>(null);
+  const failure = useRef<HTMLDivElement>(null);
+
+  // After a refusal focus goes to what it is about: the name field for a name problem, else the
+  // message. The Create button keeps focus while it works, so focus is there until then (2.4.3).
+  const refusedBySubmit = useRef(false);
+  useEffect(() => {
+    // Only a refusal of Create takes focus; a preview error appears while the user types.
+    if (!error || !refusedBySubmit.current) return;
+    refusedBySubmit.current = false;
+    const nameProblem = error.code === "name_taken" || error.code === "invalid";
+    (nameProblem ? nameField.current : failure.current)?.focus();
+  }, [error]);
 
   const submit = async () => {
+    if (busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -67,6 +81,7 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
       }
       onCreated();
     } catch (e) {
+      refusedBySubmit.current = true;
       setError(e as AppError);
     } finally {
       setBusy(false);
@@ -74,7 +89,8 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
   };
 
   const nameError = error && (error.code === "name_taken" || error.code === "invalid") ? error.message : null;
-  const ready = authorized && name.trim().length > 0 && !busy;
+  // Not ready while the form is incomplete (disabled); busy only ignores clicks, so focus stays put.
+  const ready = authorized && name.trim().length > 0;
 
   const card = (
     <section className={onboarding ? "panel onb-card" : "panel"} style={onboarding ? { width: 820 } : undefined}>
@@ -89,6 +105,7 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
             <input
               className="input"
               id="e-name"
+              ref={nameField}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="acme.example"
@@ -162,7 +179,7 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
           </div>
         )}
         {error && !nameError && (
-          <div className="callout callout-err" role="alert">
+          <div className="callout callout-err" role="alert" tabIndex={-1} ref={failure}>
             <span>{error.message}</span>
           </div>
         )}
@@ -175,7 +192,7 @@ export function NewEngagement({ onCreated, onCancel, onBack, footerExtra }: Prop
         {programFailed ? (
           <button type="button" className="btn btn-primary" onClick={onCreated}>Open engagement</button>
         ) : (
-          <button type="button" className="btn btn-primary" disabled={!ready} onClick={submit}>
+          <button type="button" className="btn btn-primary" disabled={!ready} aria-disabled={busy || undefined} onClick={submit}>
             {busy ? "Creating" : "Create engagement"}
           </button>
         )}
