@@ -28,6 +28,9 @@ export type Command = {
   enabled?: boolean;
   /** Why the command is unavailable right now, shown in the palette next to the greyed label. */
   why?: string;
+  /** Called when its shortcut is pressed while the command is unavailable, so the key does not
+   *  fail silently (4.1.3): say why, or take the user to where the reason is shown. */
+  onRefused?: () => void;
   /** An icon for the palette; the group's icon is used when there is none. */
   icon?: LucideIcon;
   /** False lists it in Settings → Keyboard only, not in the palette. */
@@ -147,12 +150,21 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
       if (!modified && inField) return;
       const seq = pending && Date.now() - at < SEQ_MS ? [pending, chord] : null;
       const plainOk = singleKeyShortcuts();
-      const cmds = store.all().filter((c) => c.keys && c.enabled !== false && !(inField && c.typing === false) && (plainOk || !isSingleKey(c.keys)));
+      const usable = store.all().filter((c) => c.keys && !(inField && c.typing === false) && (plainOk || !isSingleKey(c.keys)));
+      const cmds = usable.filter((c) => c.enabled !== false);
       const match = (want: string[]) => cmds.find((c) => {
         const k = parseKeys(c.keys!);
         return k.length === want.length && k.every((x, i) => x === want[i]);
       });
       const hit = (seq && match(seq)) || match([chord]);
+      if (!hit) {
+        const refused = usable.find((c) => c.enabled === false && c.onRefused && parseKeys(c.keys!).length === 1 && parseKeys(c.keys!)[0] === chord);
+        if (refused) {
+          e.preventDefault();
+          refused.onRefused!();
+          return;
+        }
+      }
       if (hit) {
         e.preventDefault();
         pending = null;

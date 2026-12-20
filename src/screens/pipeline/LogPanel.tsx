@@ -1,6 +1,9 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, Copy, FileText, Search } from "lucide-react";
-import { runOpenLog, type Level, type LogLine } from "../../ipc";
+import { runOpenLog, type Level } from "../../ipc";
+import { useRunLog } from "../../state/run";
+import type { LogEntry } from "../../state/logStore";
+import { countRender } from "../../ui/renderCount";
 import { Segmented } from "../../ui/Segmented";
 import { announce } from "../../ui/a11y";
 import { copyText } from "../../ui/clipboard";
@@ -22,9 +25,24 @@ function clock(ms: number) {
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
 }
 
+/** One log line. Memoised on the line itself, so a batch of new lines draws only the new rows. */
+const LogRow = memo(function LogRow({ l }: { l: LogEntry }) {
+  return (
+    <div className={`log-line${CLS[l.level]}`}>
+      <span className="log-time">{clock(l.t)}</span>
+      <span className="log-tool">{l.tool}</span>
+      <span className="log-lvl">{l.level}</span>
+      <span className="log-msg">{l.msg}</span>
+    </div>
+  );
+});
+
 // The live log (RUN-10): timestamp, tool, level and message; level filter, search, copy, stick
 // to bottom and an "N new lines" button. The DOM keeps at most 2,000 lines; the file has all.
-export function LogPanel({ lines, total, runId }: { lines: LogLine[]; total: number; runId: number }) {
+// It reads the log itself (useRunLog), so lines arriving re-render this panel and nothing else.
+export function LogPanel({ runId }: { runId: number }) {
+  countRender("LogPanel");
+  const { lines, count: total } = useRunLog();
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [stick, setStick] = useState(true);
@@ -105,14 +123,10 @@ export function LogPanel({ lines, total, runId }: { lines: LogLine[]; total: num
           {visible.length === 0 ? (
             <div className="log-line"><span className="log-msg muted" style={{ gridColumn: "1 / -1" }}>{lines.length ? "No lines match." : "Waiting for the first log line."}</span></div>
           ) : (
-            visible.map((l, i) => (
-              <div key={i} className={`log-line${CLS[l.level]}`}>
-                <span className="log-time">{clock(l.t)}</span>
-                <span className="log-tool">{l.tool}</span>
-                <span className="log-lvl">{l.level}</span>
-                <span className="log-msg">{l.msg}</span>
-              </div>
-            ))
+            // seq is assigned when a line is received and only grows: trimming the oldest lines
+            // never changes the key of a row that stays, so the DOM keeps those rows (and the
+            // user's text selection in them).
+            visible.map((l) => <LogRow key={l.seq} l={l} />)
           )}
         </div>
         {newLines > 0 && (

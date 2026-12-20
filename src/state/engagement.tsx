@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
-  engagementActive, engagementCreate, engagementDelete, engagementList, engagementOpen, engagementUpdate,
+  asAppError, engagementActive, engagementCreate, engagementDelete, engagementList, engagementOpen, engagementUpdate,
   type ActiveEngagement, type Engagement, type NewEngagement,
 } from "../ipc";
 
@@ -9,6 +9,10 @@ type Ctx = {
   list: Engagement[] | null;
   active: ActiveEngagement | null;
   loaded: boolean;
+  /** Why the first load failed (the engagement list or the active engagement), else null. */
+  loadError: string | null;
+  /** Tries the first load again, after `loadError`. */
+  retryLoad: () => Promise<void>;
   open: (id: string) => Promise<void>;
   create: (input: NewEngagement) => Promise<ActiveEngagement>;
   update: (name: string, client: string | null, notes: string | null) => Promise<void>;
@@ -23,6 +27,7 @@ export function EngagementProvider({ children }: { children: ReactNode }) {
   const [list, setList] = useState<Engagement[] | null>(null);
   const [active, setActive] = useState<ActiveEngagement | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     const [l, a] = await Promise.all([engagementList(), engagementActive()]);
@@ -31,15 +36,28 @@ export function EngagementProvider({ children }: { children: ReactNode }) {
     setLoaded(true);
   }, []);
 
-  useEffect(() => {
-    refresh();
+  // The first load, and Retry after it fails. A failure is kept for the shell to show; it must not
+  // leave the window blank.
+  const load = useCallback(async () => {
+    try {
+      await refresh();
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(asAppError(e).message);
+    }
   }, [refresh]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const value = useMemo<Ctx>(
     () => ({
       list,
       active,
       loaded,
+      loadError,
+      retryLoad: load,
       refresh,
       open: async (id) => {
         setActive(await engagementOpen(id));
@@ -62,7 +80,7 @@ export function EngagementProvider({ children }: { children: ReactNode }) {
         await refresh();
       },
     }),
-    [list, active, loaded, refresh],
+    [list, active, loaded, loadError, load, refresh],
   );
 
   return <EngagementContext.Provider value={value}>{children}</EngagementContext.Provider>;
